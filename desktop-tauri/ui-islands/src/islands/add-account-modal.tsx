@@ -48,6 +48,7 @@ import {
   AddAccountSettingsProvider, useAddAccountSettings, type AddPaneId,
 } from './add-account-settings'
 import { AccountSettingsIcon } from './accounts-settings-fields'
+import { ChannelPanelProvider } from './channel-dialog'
 import { providerFeatures } from './accounts-features'
 import { isOpencodeZenProvider } from './accounts-domain'
 import { customUserAgentEditable, userAgentEditable } from './add-account-user-agent'
@@ -251,7 +252,11 @@ function AddAccountFormContent({
   }
 
   return (
-    <DialogContent keepMounted overlayForceRender className='acct-settings-dialog acct-add-form-dialog'>
+    <ChannelPanelProvider open={state.step === 'form' && activePane === 'basic'}
+      scope={`${state.provider}:${state.providerHint}:${state.presetKey}:${state.showToken}`}>
+    {({ hostRef, activeId, ...handlers }) => <DialogContent keepMounted overlayForceRender
+      data-channel-dialog data-panel-open={Boolean(activeId)} {...handlers}
+      className='acct-settings-dialog acct-add-form-dialog'>
       <DialogHeader className='acct-dlg-header'>
         <ProviderMark provider={state.provider} label={customLabel || providerLabel} />
         <div className='acct-dlg-identity'>
@@ -335,6 +340,7 @@ function AddAccountFormContent({
               </div>
             </div>
           </div>
+          <div ref={hostRef} className='channel-dialog-panel' hidden={!activeId} />
         </div>
       </DialogBody>
       {/* 表单动作始终挂在固定底栏宿主，在任何分栏下都可直接提交或返回 */}
@@ -356,7 +362,8 @@ function AddAccountFormContent({
           />
         )}
       </DialogFooter>
-    </DialogContent>
+    </DialogContent>}
+    </ChannelPanelProvider>
   )
 }
 

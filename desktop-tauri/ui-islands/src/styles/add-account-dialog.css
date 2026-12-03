@@ -24,6 +24,22 @@
 .acct-add-dialog [data-slot='dialog-body'] { flex: 1; min-height: 0; padding: 0 22px 20px; gap: 0; overflow-y: auto; }
 .acct-add-form-dialog [data-slot='dialog-body'] { flex: 1; min-height: 0; padding: 0; gap: 0; overflow: hidden; }
 
+/* Group Key/model operations share the dialog without replacing account settings. */
+.acct-settings-dialog.acct-add-form-dialog[data-panel-open='true'] { width: min(1280px, calc(100vw - 40px)); }
+@media (max-width: 900px) {
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg { flex-direction: column; }
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-rail { flex: none; border-right: 0; border-bottom: 1px solid var(--hairline); padding: 6px 10px; }
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-nav { flex: none; min-height: 32px; flex-direction: row; gap: 2px; overflow-y: hidden; overflow-x: auto; }
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-nav [data-slot='nav-item'] { width: auto; min-width: 76px; flex: none; height: 28px; min-height: 28px; padding: 0 10px; }
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-nav-label,
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-rail-context { display: none; }
+  .acct-add-form-dialog[data-panel-open='true'] .acct-dlg-main { flex: 1; }
+  .acct-add-form-dialog[data-channel-dialog] .channel-dialog-panel { width: auto; flex: 2.5; min-height: 0; border-left: 0; border-top: 1px solid var(--hairline); padding: 12px 16px; }
+}
+@media (max-width: 767px) {
+  .acct-settings-dialog.acct-add-form-dialog[data-panel-open='true'] { width: calc(100vw - 24px); }
+}
+
 /* ── 底栏：各段落的主按钮与说明都落在这里 ───────────────────── */
 
 .acct-add-form-dialog [data-slot='dialog-footer'] { padding: 11px 16px; background: var(--surface); border-color: var(--hairline); }

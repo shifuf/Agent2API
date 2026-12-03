@@ -19,16 +19,18 @@ export function useChannelPanel() {
   return context
 }
 
-/** The form stays centered; group operations expand a panel inside the same dialog. */
-export function ChannelDialogContent({ title, description, children, footer, sidebar, open = true, scope = '', keepMounted = false }: {
-  title: React.ReactNode
-  description?: React.ReactNode
-  children: React.ReactNode
-  footer: React.ReactNode
-  sidebar?: React.ReactNode
+type ChannelPanelLayout = {
+  hostRef: React.Dispatch<React.SetStateAction<HTMLDivElement | null>>
+  activeId: string | null
+  onPointerDownCapture: React.PointerEventHandler<HTMLElement>
+  onKeyDownCapture: React.KeyboardEventHandler<HTMLElement>
+}
+
+/** Share panel lifetime and focus handling with account forms that have their own layout. */
+export function ChannelPanelProvider({ children, open = true, scope = '' }: {
+  children: (layout: ChannelPanelLayout) => React.ReactNode
   open?: boolean
   scope?: string
-  keepMounted?: boolean
 }) {
   const [host, setHost] = React.useState<HTMLDivElement | null>(null)
   const [activeId, setActiveId] = React.useState<string | null>(null)
@@ -55,12 +57,13 @@ export function ChannelDialogContent({ title, description, children, footer, sid
   const context = React.useMemo(() => ({ host, activeId, openPanel, closePanel, releasePanel, intent }), [host, activeId, openPanel, closePanel, releasePanel])
 
   return <ChannelPanelContext.Provider value={context}>
-    <DialogContent overlayForceRender keepMounted={keepMounted} data-channel-dialog
-      data-panel-open={Boolean(activeId)} data-has-sidebar={Boolean(sidebar)} className='acct-add-form-dialog channel-dialog'
-      onPointerDownCapture={event => {
+    {children({
+      hostRef: setHost,
+      activeId,
+      onPointerDownCapture: event => {
         if (event.target instanceof Element && event.target.closest('[data-channel-panel]')) intent.current++
-      }}
-      onKeyDownCapture={event => {
+      },
+      onKeyDownCapture: event => {
         if (event.target instanceof Element && event.target.closest('[data-channel-panel]')) intent.current++
         // A nested editor owns its own Escape handling, even though portals bubble through React.
         if (event.key === 'Escape' && activeId && event.target instanceof Element
@@ -69,7 +72,26 @@ export function ChannelDialogContent({ title, description, children, footer, sid
           event.stopPropagation()
           closePanel()
         }
-      }}>
+      },
+    })}
+  </ChannelPanelContext.Provider>
+}
+
+/** The form stays centered; group operations expand a panel inside the same dialog. */
+export function ChannelDialogContent({ title, description, children, footer, sidebar, open = true, scope = '', keepMounted = false }: {
+  title: React.ReactNode
+  description?: React.ReactNode
+  children: React.ReactNode
+  footer: React.ReactNode
+  sidebar?: React.ReactNode
+  open?: boolean
+  scope?: string
+  keepMounted?: boolean
+}) {
+  return <ChannelPanelProvider open={open} scope={scope}>
+    {({ hostRef, activeId, ...handlers }) => <DialogContent overlayForceRender keepMounted={keepMounted} data-channel-dialog
+      data-panel-open={Boolean(activeId)} data-has-sidebar={Boolean(sidebar)} className='acct-add-form-dialog channel-dialog'
+      {...handlers}>
       <DialogHeader>
         <div className='min-w-0 flex-1'>
           <DialogTitle>{title}</DialogTitle>
@@ -79,9 +101,9 @@ export function ChannelDialogContent({ title, description, children, footer, sid
       <div className='channel-dialog-workspace'>
         {sidebar && <aside className='channel-dialog-sidebar'>{sidebar}</aside>}
         <DialogBody className='channel-dialog-form'>{children}</DialogBody>
-        <div ref={setHost} className='channel-dialog-panel' hidden={!activeId} />
+        <div ref={hostRef} className='channel-dialog-panel' hidden={!activeId} />
       </div>
       <DialogFooter><div className='acct-add-foot-host'>{footer}</div></DialogFooter>
-    </DialogContent>
-  </ChannelPanelContext.Provider>
+    </DialogContent>}
+  </ChannelPanelProvider>
 }
