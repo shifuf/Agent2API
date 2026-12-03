@@ -53,6 +53,7 @@ mod route_completion;
 mod route_affinity;
 mod route_rules_runtime;
 mod route_health;
+pub(crate) use route_health::FrozenChannel;
 mod account_admission;
 pub mod aggregate;
 pub mod cancellation;
@@ -379,6 +380,14 @@ impl UpstreamService {
 
     pub fn clear_route_sticky(&self, id: Option<&str>, model: Option<&str>) -> usize {
         self.route.sticky_clear(id, model)
+    }
+
+    pub(crate) fn route_frozen_channels(&self, now: i64) -> Vec<FrozenChannel> {
+        self.route.health.snapshot(now)
+    }
+
+    pub(crate) fn recover_route_channel(&self, entry: &FrozenChannel, now: i64) -> bool {
+        self.route.channel_recover(entry, now)
     }
 
     /// 账号级活跃连接计数句柄（`api::accounts` 的 `/api/accounts/connections` 读它）。

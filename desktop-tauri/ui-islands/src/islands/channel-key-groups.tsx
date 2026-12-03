@@ -1,13 +1,15 @@
 import * as React from 'react'
 import { createPortal } from 'react-dom'
-import { Alert, Button, Checkbox, Dialog, Input, Label, Textarea } from '@ui'
+import { Alert, Button, Checkbox, Dialog, Input, Label } from '@ui'
+import { createKeyRow, pasteKeyRows, keyGroupPayload, type ChannelKeyRow } from '../../../ui-shared/channel-key-rows'
 import { shared, describeError } from './add-account-bridge'
 import { ChannelDialogContent, useChannelPanel } from './channel-dialog'
 import { t } from '../i18n'
 
 export type KeyGroupDraft = {
   id: string; name: string; enabled: boolean; apiKeys: string[]; accountIds: string[]; models: string[]
-  keys?: Array<{ accountId: string; tail?: string; name?: string }>
+  keyEntries?: ChannelKeyRow[]
+  keys?: Array<{ accountId: string; tail?: string; name?: string; enabled?: boolean }>
 }
 type ChannelRecord = { id: string; name?: string; baseUrl?: string; protocol?: string; keyGroups?: KeyGroupDraft[] }
 export type ChannelRequest = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<unknown>
@@ -15,18 +17,11 @@ export type ChannelRequest = (method: 'GET' | 'POST', path: string, body?: unkno
 const drafts = new Map<string, KeyGroupDraft[]>()
 const candidateDrafts = new Map<string, Record<string, string[]>>()
 const keyChoiceDrafts = new Map<string, Record<string, string>>()
-const emptyGroup = (): KeyGroupDraft => ({ id: globalThis.crypto?.randomUUID?.() || `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`, name: '', enabled: true, apiKeys: [], accountIds: [], models: [] })
+const emptyGroup = (): KeyGroupDraft => ({ id: globalThis.crypto?.randomUUID?.() || `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`, name: '', enabled: true, apiKeys: [], keyEntries: [createKeyRow()], accountIds: [], models: [] })
 const lines = (value: string): string[] => [...new Set(value.split(/[\n,]+/).map(value => value.trim()).filter(Boolean))]
 
-function LinesInput({ value, onChange, ...props }: Omit<React.ComponentProps<typeof Textarea>, 'value' | 'onChange'> & { value: string[]; onChange: (value: string[]) => void }) {
-  const [text, setText] = React.useState(value.join('\n'))
-  React.useEffect(() => {
-    if (lines(text).join('\n') !== value.join('\n')) setText(value.join('\n'))
-  }, [value, text])
-  return <Textarea {...props} value={text} onChange={event => { setText(event.target.value); onChange(lines(event.target.value)) }} />
-}
-
 export function readChannelGroups(id: string): KeyGroupDraft[] { return drafts.get(id) || [] }
+export function channelGroupsPayload(groups: KeyGroupDraft[]) { return groups.map(keyGroupPayload) }
 export function clearChannelGroups(id: string): void { drafts.delete(id); candidateDrafts.delete(id); keyChoiceDrafts.delete(id) }
 
 type ModelGroup = { row: KeyGroupDraft; candidates: string[]; label: string }
@@ -98,7 +93,8 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
   draftId: string; fieldPrefix?: string; providerId?: string; baseUrl: () => string; protocol: () => string; initial?: KeyGroupDraft[]
   request?: ChannelRequest
 }) {
-  const [rows, setRows] = React.useState<KeyGroupDraft[]>(() => drafts.get(draftId) || initial || [emptyGroup()])
+  const [rows, setRows] = React.useState<KeyGroupDraft[]>(() => (drafts.get(draftId) || initial || [emptyGroup()]).map(row => ({ ...row,
+    keyEntries: row.keyEntries || (row.apiKeys.length ? row.apiKeys.map(apiKey => ({ ...createKeyRow(), apiKey })) : [createKeyRow()]) })))
   const [candidates, setCandidates] = React.useState<Record<string, string[]>>(() => candidateDrafts.get(draftId) || {})
   const [busy, setBusy] = React.useState('')
   const [error, setError] = React.useState('')
@@ -132,6 +128,10 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
     drafts.set(draftId, next)
     return next
   })
+  const updateKeyRows = (row: KeyGroupDraft, entries: ChannelKeyRow[]) => {
+    if ((panelRow?.id === row.id && panel?.kind === 'models') || panel?.kind === 'all-models') closePanel()
+    update(row.id, { keyEntries: entries, apiKeys: entries.map(entry => entry.apiKey.trim()).filter(Boolean) })
+  }
   const moveKey = (accountId: string, from: KeyGroupDraft, targetId: string) => setRows(previous => {
     generation.current++
     const key = from.keys?.find(key => key.accountId === accountId)
@@ -225,29 +225,44 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
         candidates: candidates[panel.kind === 'all-models' ? panel.groupKeys?.[row.id] || '' : panel.cacheKey] || [] }))
     : []
   const modelCount = new Set(rows.flatMap(row => row.models)).size
-  return <div className='flex flex-col gap-3'>
-    <div className='flex items-center justify-between gap-2'><strong className='text-sm'>{t('API Key 分组')}</strong>
+  return <div className='channel-account-editor'>
+    <div className='channel-editor-title'><strong>{t('账号')}</strong>
       <Button variant='outline' size='sm' disabled={rows.length >= 64} onClick={() => { generation.current++; setRows(previous => [...previous, emptyGroup()]) }}>{t('添加分组')}</Button></div>
-    <p className='text-xs text-subtle'>{t('每组可填写多把 Key，模型在下方按分组配置。')}</p>
     {error && <Alert variant='destructive'>{error}</Alert>}
-    {rows.map((row, index) => <section key={row.id} data-channel-group={index} className='flex min-w-0 flex-col gap-2 rounded-md border border-border p-3'>
-      <div className='flex items-center gap-2'>
+    {rows.map((row, index) => <section key={row.id} data-channel-group={index} className='channel-account-group'>
+      <div className='channel-account-group-head' hidden={rows.length === 1 && !row.name && row.enabled}>
         <Checkbox checked={row.enabled} aria-label={t('启用分组')} onCheckedChange={enabled => update(row.id, { enabled: enabled === true })} />
         <span className='shrink-0 text-xs text-subtle'>{t('分组')} {index + 1}</span>
         <Input value={row.name} maxLength={100} aria-label={t('分组名称')} placeholder={t('分组名称')} onChange={event => update(row.id, { name: event.target.value })} />
         <Button variant='ghost' size='sm' disabled={rows.length === 1} onClick={() => { generation.current++; if (panelRow?.id === row.id || panel?.kind === 'all-models') closePanel(); setRows(previous => previous.filter(item => item.id !== row.id)) }}>{t('删除')}</Button>
       </div>
-      <div className='channel-group-actions'>
-        <span className='text-xs text-subtle'>{t('{n} 把 Key', { n: row.accountIds.length + row.apiKeys.length })}</span>
-        <Button variant='outline' size='sm' onClick={event => showPanel(row, 'keys', candidateKey(row), event.currentTarget)}>{t('查看分组 Key')}</Button>
+      {row.accountIds.map(id => {
+        const key = row.keys?.find(key => key.accountId === id)
+        return <div key={id} className='channel-key-row' data-saved-key-row={id}>
+          <Checkbox aria-label={t('启用账号')} checked={key?.enabled !== false} onCheckedChange={enabled => update(row.id, { keys: (row.keys || []).map(key => key.accountId === id ? { ...key, enabled: enabled === true } : key) })} />
+          <Input aria-label={t('账号名称')} value={key?.name || ''} maxLength={100} onChange={event => update(row.id, { keys: (row.keys || []).map(key => key.accountId === id ? { ...key, name: event.target.value } : key) })} />
+          <code className='channel-key-mask'>••••{key?.tail || ''}</code>
+          <Button variant='ghost' size='sm' onClick={() => update(row.id, { accountIds: row.accountIds.filter(accountId => accountId !== id), keys: row.keys?.filter(key => key.accountId !== id) })}>{t('移除')}</Button>
+        </div>
+      })}
+      {(row.keyEntries || []).map((key, keyIndex) => <div key={key.id} className='channel-key-row' data-key-row={key.id}>
+        <Checkbox aria-label={t('启用账号')} checked={key.enabled} onCheckedChange={enabled => updateKeyRows(row, row.keyEntries!.map(entry => entry.id === key.id ? { ...entry, enabled: enabled === true } : entry))} />
+        <Input aria-label={t('账号名称')} placeholder={t('名称（可选）')} maxLength={100} value={key.name}
+          onChange={event => updateKeyRows(row, row.keyEntries!.map(entry => entry.id === key.id ? { ...entry, name: event.target.value } : entry))} />
+        <Input id={keyIndex === 0 ? `${fieldPrefix}-${index}-keys` : undefined} aria-label='API Key' type='password' autoComplete='new-password' spellCheck={false} value={key.apiKey} placeholder='sk-…'
+          onChange={event => updateKeyRows(row, pasteKeyRows(row.keyEntries!, key.id, event.target.value))}
+          onPaste={event => { const text = event.clipboardData.getData('text'); if (lines(text).length > 1) { event.preventDefault(); updateKeyRows(row, pasteKeyRows(row.keyEntries!, key.id, text)) } }} />
+        <Button variant='ghost' size='sm' aria-label={t('移除账号')} disabled={row.keyEntries!.length === 1 && !row.accountIds.length}
+          onClick={() => updateKeyRows(row, row.keyEntries!.filter(entry => entry.id !== key.id))}>{t('移除')}</Button>
+      </div>)}
+      <div className='channel-account-add'>
+        <Button variant='ghost' size='sm' onClick={() => updateKeyRows(row, [...(row.keyEntries || []), createKeyRow()])}>＋ {t('添加另一个密钥')}</Button>
+        <Button variant='ghost' size='sm' onClick={event => showPanel(row, 'keys', candidateKey(row), event.currentTarget)}>{t('查看分组 Key')}</Button>
       </div>
-      <Label htmlFor={`${fieldPrefix}-${index}-keys`}>{t('API Key（每行一把）')}</Label>
-      <LinesInput id={`${fieldPrefix}-${index}-keys`} autoComplete='off' spellCheck={false} value={row.apiKeys}
-        onChange={apiKeys => { if ((panelRow?.id === row.id && panel?.kind === 'models') || panel?.kind === 'all-models') closePanel(); update(row.id, { apiKeys }) }} placeholder={row.accountIds.length ? t('追加 Key，留空保留已有 Key') : 'sk-…'} rows={2} />
     </section>)}
     <section className='mt-4 flex min-w-0 flex-col gap-3' data-channel-models>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <strong className='text-sm'>{t('支持的模型')} <span className='font-normal text-subtle'>({modelCount})</span></strong>
+      <div className='channel-editor-title'>
+        <strong>{t('模型')} <span className='font-normal text-subtle'>({modelCount})</span></strong>
         <Button variant='outline' size='sm' disabled={Boolean(busy) || !rows.some(row => row.apiKeys.length || row.accountIds.length)}
           onClick={event => void fetchAllModels(event.currentTarget)}>{busy === 'all' ? t('获取中…') : t('获取全部分组模型')}</Button>
       </div>
@@ -299,7 +314,7 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
                 value={panelRow.id} onChange={event => moveKey(id, panelRow, event.target.value)}>
                 {rows.map((group, i) => <option key={group.id} value={group.id}>{group.name || `${t('分组')} ${i + 1}`}</option>)}
               </select>}
-              <Button variant='ghost' size='sm' onClick={() => update(panelRow.id, { accountIds: panelRow.accountIds.filter(accountId => accountId !== id) })}>{t('移除')}</Button>
+              <Button variant='ghost' size='sm' onClick={() => update(panelRow.id, { accountIds: panelRow.accountIds.filter(accountId => accountId !== id), keys: panelRow.keys?.filter(key => key.accountId !== id) })}>{t('移除')}</Button>
             </div>
           })}
           {panelRow.apiKeys.map((key, index) => <div key={index} className='rounded border border-border p-2 text-xs'>
@@ -335,7 +350,7 @@ export function ChannelKeyGroupsDialog({ providerId, onClose, request, onSaved }
     try {
       const api = request || shared().wbProviders?.customRequest
       if (!api) throw new Error(t('接口尚未就绪'))
-      await api('POST', '/api/custom-providers/update', {id:providerId,keyGroups:readChannelGroups(draftId)})
+      await api('POST', '/api/custom-providers/update', {id:providerId,keyGroups:channelGroupsPayload(readChannelGroups(draftId))})
       if (onSaved) await onSaved()
       else {
         await shared().wbProviders?.refreshCustom?.()

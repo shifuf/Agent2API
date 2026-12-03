@@ -792,7 +792,10 @@ pub fn shim_js() -> &'static str {
     }
     var payload;
     try { payload = JSON.parse(text); } catch (e) {
-      throw new Error(text.trim() || '本地代理返回了空响应（HTTP ' + response.status + '）');
+      if (response.status === 524) {
+        throw new Error('网关或中转请求超时（HTTP 524，请求：' + requestPath + '）：未及时收到响应，请稍后重试或检查网关与中转状态。');
+      }
+      throw new Error(text.trim() || '网关或中转返回了空响应（HTTP ' + response.status + '，请求：' + requestPath + '）');
     }
     var ok = response.status >= 200 && response.status < 300;
     var success = typeof payload.success === 'boolean' ? payload.success : undefined;

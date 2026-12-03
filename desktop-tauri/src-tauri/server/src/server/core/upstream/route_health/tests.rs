@@ -73,3 +73,59 @@ fn sticky_failover_capacity_pressure_does_not_evict_frozen_members() {
     assert_eq!(health.frozen_until("entry", "a-0\0key", 1_001), Some(61_000));
     assert!(health.begin("entry", "new-member\0key", 61_000).is_ok());
 }
+
+#[test]
+fn frozen_snapshot_contains_only_active_members_and_never_account_candidates() {
+    let health = RouteHealth::default();
+    let one = health.begin("public-route", "member-a\0private-account-one", 1_000).unwrap();
+    health.failure(&one, 60, 1_001, || {});
+    assert!(health.snapshot(1_001).is_empty(), "one failure is not a freeze");
+    let two = health.begin("public-route", "member-a\0private-account-two", 1_002).unwrap();
+    health.failure(&two, 60, 1_002, || {});
+    let entries = health.snapshot(1_003);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].scope, "public-route");
+    assert_eq!(entries[0].member, "member-a");
+    assert_eq!(entries[0].failures, 2);
+    assert_eq!(entries[0].frozen_until, 61_002);
+    assert!(health.snapshot(61_002).is_empty(), "expired entries are not current freezes");
+}
+
+#[test]
+fn manual_recovery_is_exact_and_invalidates_old_success_and_failure_leases() {
+    let health = RouteHealth::default();
+    let old = health.begin("route", "member\0private-key", 1_000).unwrap();
+    health.failure(&old, 60, 1_001, || {});
+    health.failure(&old, 60, 1_002, || {});
+    let other = health.begin("other-route", "member\0private-key", 1_000).unwrap();
+    health.failure(&other, 60, 1_001, || {});
+    health.failure(&other, 60, 1_002, || {});
+    let snapshot = health.snapshot(1_003);
+    let entry = snapshot.iter().find(|entry| entry.scope == "route").unwrap();
+    assert!(!health.recover("route", "other-member", entry.generation, 1_003, || panic!("wrong member")));
+    assert!(!health.recover("route", "member", entry.generation + 1, 1_003, || panic!("stale generation")));
+    let cleared = AtomicUsize::new(0);
+    assert!(health.recover("route", "member", entry.generation, 1_003, || { cleared.fetch_add(1, Ordering::SeqCst); }));
+    assert_eq!(cleared.load(Ordering::SeqCst), 1);
+    assert_eq!(health.failed_candidate("route", "member\0another-key"), None);
+    assert_eq!(health.frozen_until("route", "member\0another-key", 1_004), None);
+    assert_eq!(health.frozen_until("other-route", "member\0another-key", 1_004), Some(61_002));
+    assert!(!health.success(&old, 1_004, || panic!("old lease must not bind affinity")));
+    assert_eq!(health.failure(&old, 60, 1_004, || panic!("old lease must not freeze again")).failures, 0);
+    let fresh = health.begin("route", "member\0another-key", 1_005).unwrap();
+    assert_eq!(health.failure(&fresh, 60, 1_006, || {}).failures, 1);
+    health.failure(&fresh, 60, 1_007, || {});
+    assert!(!health.recover("route", "member", entry.generation, 1_008, || panic!("stale listing must not clear new freeze")));
+    assert_eq!(health.frozen_until("route", "member\0private-key", 1_008), Some(61_007));
+}
+
+#[test]
+fn manual_recovery_does_not_reset_unfrozen_or_expired_failure_chains() {
+    let health = RouteHealth::default();
+    let lease = health.begin("route", "member\0key", 1_000).unwrap();
+    health.failure(&lease, 10, 1_001, || {});
+    assert!(!health.recover("route", "member", lease.generation, 1_002, || panic!("not frozen")));
+    health.failure(&lease, 10, 1_002, || {});
+    let entry = &health.snapshot(1_003)[0];
+    assert!(!health.recover("route", "member", entry.generation, 11_002, || panic!("already expired")));
+}

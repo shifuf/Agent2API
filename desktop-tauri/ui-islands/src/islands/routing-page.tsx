@@ -11,6 +11,7 @@ import { adoptAccountSorting } from './accounts-sort'
 import { GroupSettingsDialog } from './accounts-group-settings'
 import { RoutingSettingsDialog } from './routing-settings'
 import { RoutingStickyDialog } from './routing-sticky'
+import { RoutingHealthDialog } from './routing-health-dialog'
 import { TitleRouteSettings } from './routing-title-dialog'
 import { VisionAssistSettings } from './routing-vision-dialog'
 import { callJson } from './assistant-api'
@@ -51,7 +52,7 @@ export function RoutingPage() {
   busyRef.current = pageEditor.busy
   const dirtyCount = editor.dirtyCount + groups.dirtyCount
   const [modal, setModal] = React.useState<
-    | { kind: 'sticky' }
+    | { kind: 'sticky' | 'health' }
     | { kind: 'account' | 'sort'; id: string }
     | { kind: 'protection'; workspace: RoutingWorkspace }
     | { kind: 'create' }
@@ -175,12 +176,13 @@ export function RoutingPage() {
       <span className='routing-page-policy'>{mode === 'config'
         ? workspace && !groupOverview ? `${groups.draft && strategy === 'provider' ? t('成员内轮询') : strategyLabel(strategy)} · ${t('粘滞 {mode}', { mode: stickyLabel(sticky) })}` : ''
         : t('历史只读，不影响当前配置')}</span>
-      <div className='routing-page-actions'>
+      <div className='routing-page-actions flex-wrap'>
         {mode === 'config' ? <><TitleRouteSettings /><VisionAssistSettings api={callJson} /></> : null}
         {mode === 'config' ? <div className='routing-overview-tabs'><Button variant='ghost' size='sm' data-active={groupOverview ? '' : undefined} aria-pressed={groupOverview} onClick={() => { setGroupOverview(true); void groups.load() }}>{t('路由组概览')}</Button>
           <Button variant='ghost' size='sm' data-active={!groupOverview ? '' : undefined} aria-pressed={!groupOverview} onClick={() => openScope('')}>{t('全局网关设置')}</Button></div> : null}
         {mode === 'replay' ? <Button variant='ghost' size='sm' onClick={() => host().wbApp?.showPage('requests')}><RouteIcon name='requests' />{t('请求日志')}</Button> : null}
         <Button variant='ghost' size='sm' onClick={() => setModal({ kind: 'sticky' })}><RouteIcon name='lock' />{t('会话粘滞')}</Button>
+        <Button variant='ghost' size='sm' onClick={() => setModal({ kind: 'health' })}><RouteIcon name='lock' />{t('渠道冻结')}</Button>
         {mode === 'replay'
           ? <Button variant='ghost' size='sm' disabled={replay.loading} onClick={() => void refreshReplay()}><RouteIcon name='refresh' />{t('刷新')}</Button>
           : <Button variant='ghost' size='sm' disabled={editor.loading || pageEditor.busy || groups.loading || groups.busy} onClick={() => void reloadConfig()}><RouteIcon name='refresh' />{t('重新读取')}</Button>}
@@ -224,6 +226,7 @@ export function RoutingPage() {
       disabled={pageEditor.busy || editor.loading || groups.busy || groups.loading} onClose={() => setModal(null)}
       onCreateGroup={group => { const created = groups.create(group); if (created) setGroupOverview(false); return created }} /> : null}
     {modal?.kind === 'sticky' ? <RoutingStickyDialog model={mode === 'config' ? scopeModel : replay.model} onClose={close} /> : null}
+    {modal?.kind === 'health' ? <RoutingHealthDialog model={mode === 'config' ? groupOverview ? undefined : scopeModel : replay.model} onClose={close} /> : null}
     {modal?.kind === 'protection' ? <RoutingSettingsDialog protectionOnly workspace={modal.workspace} onClose={close} /> : null}
     {modal?.kind === 'sort' ? <GroupSettingsDialog key={modal.id} provider={modal.id} onClose={close}
       accounts={workspace?.accounts} sorting={sorting}

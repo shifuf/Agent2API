@@ -25,6 +25,17 @@ if (!scenarioFilter) {
   }
   process.exit(exitCode)
 }
+if (scenarioFilter === 'policy candidate failover') {
+  // Each affinity mode has independent policy state. Keep catalog maintenance
+  // and accumulated provider records out of another mode's timing contract.
+  let exitCode = 0
+  for (const mode of ['auto', 'strict', 'off']) {
+    const run = spawn(process.execPath, [path.resolve(process.argv[1]), executable, `policy candidate failover ${mode}`],
+      { stdio: 'inherit', windowsHide: true })
+    const [code] = await once(run, 'exit'); if (code !== 0) exitCode = 1
+  }
+  process.exit(exitCode)
+}
 const directory = await mkdtemp(path.join(os.tmpdir(), 'agent2api-sticky-failover-'))
 const adminKey = 'isolated-sticky-failover-admin'
 const calls = [], passed = [], failed = [], modes = new Map(), releases = new Map()
@@ -46,7 +57,7 @@ const upstream = http.createServer(async (request, response) => {
   calls.push({ channel, key, model: body.model, topic })
   const mode = modes.get(channel)
   if (mode?.status) {
-    response.writeHead(mode.status, { 'Content-Type': 'application/json' })
+    response.writeHead(mode.status, { 'Content-Type': 'application/json', ...(mode.retryAfter ? { 'Retry-After': String(mode.retryAfter) } : {}) })
     response.end(JSON.stringify({ error: { message: 'isolated channel rejection', ...(mode.code ? { code: mode.code } : {}) } }))
     return
   }
@@ -183,10 +194,13 @@ try {
     AGENT2API_PANEL_PORT: '', AGENT2API_ADMIN_USER: '', AGENT2API_ADMIN_PASSWORD: '', AGENT2API_ADMIN_PASSWORD_HASH: '' }
   for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete env[key]
   child = spawn(executable, [], { cwd: directory, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  child.on('error', error => { output += `Spawn failure: ${error.stack}\n` })
   exited = once(child, 'exit')
   for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output = (output + chunk).slice(-160000) })
-  await until('gateway readiness', async () => { try { return await ok('/api/routing/groups') } catch { return false } })
-  await ok('/api/retry', { retryCount: 0, retryCrossProviderCount: 0, retryIntervalSeconds: 0, noRetryStatusCodes: [] }, { method: 'PUT' })
+  await until('gateway readiness', async () => { if (child.exitCode !== null) throw Error(`Gateway exited ${child.exitCode}: ${output}`); try { return await ok('/api/routing/groups') } catch { return false } }, 45000)
+  // Lifecycle cases intentionally traverse up to eight quota accounts. Zero
+  // switch budgets are checked separately in the explicit policy matrix.
+  await ok('/api/retry', { retryCount: 0, retryCrossProviderCount: 20, retryIntervalSeconds: 0, noRetryStatusCodes: [] }, { method: 'PUT' })
   await ok('/api/routing', { routingFailoverBackoff: false, routingSink: false, routingBreakerEnabled: false,
     routingBreakerTimeoutSeconds: 10 }, { method: 'PUT' })
   const providers = []
@@ -339,7 +353,15 @@ try {
     modes.set('b', 'fail')
     const start = calls.length
     assert.equal(await chat(value), 'c')
-    assert.deepEqual(sequence(start), ['b', 'b', 'c'])
+    assert.deepEqual(sequence(start), ['b', 'c'], 'A healthy C is attempted immediately after B fails')
+    assert(!(await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.some(entry => entry.memberId === 'b'), 'B is not frozen after its first failure')
+    const second = calls.length
+    assert.equal(await chat(value, 'cascade-second-session'), 'c')
+    assert.deepEqual(sequence(second), ['b', 'c'])
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.find(entry => entry.memberId === 'b')?.failures, 2)
+    const third = calls.length
+    assert.equal(await chat(value, 'cascade-third-session'), 'c')
+    assert.deepEqual(sequence(third), ['c'], 'Two actual failures freeze every future B attempt')
     modes.set('c', 'fail')
     const before = calls.length
     const exhausted = await request('/v1/chat/completions', chatBody(value.model), { session: value.id })
@@ -375,15 +397,6 @@ try {
     const second = calls.length
     assert.equal(await chat(value), 'b')
     assert.deepEqual(sequence(second), ['a', 'a', 'b'])
-  })
-
-  await scenario('the first sticky retry honors the upstream Retry-After header', async () => {
-    const value = await warm('retry-after')
-    modes.set('a', { remaining: 1, retryAfter: 1 })
-    const start = calls.length, started = performance.now()
-    assert.equal(await chat(value), 'a')
-    assert.deepEqual(sequence(start), ['a', 'a'])
-    assert(performance.now() - started >= 950, 'The retry cannot resend before the upstream cooldown')
   })
 
   await scenario('invalid request responses neither switch nor freeze the channel', async () => {
@@ -422,7 +435,15 @@ try {
     modes.set('b', 'fail')
     const start = calls.length
     assert.equal(await chat(value, value.id, 'next', key), 'c')
-    assert.deepEqual(sequence(start), ['b', 'b', 'c'])
+    assert.deepEqual(sequence(start), ['b', 'c'])
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.length, 0, 'One B failure neither freezes B nor escapes restricted providers')
+    const second = calls.length
+    assert.equal(await chat(value, 'key-scope-second-session', 'next', key), 'c')
+    assert.deepEqual(sequence(second), ['b', 'c'])
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.find(entry => entry.memberId === 'b')?.failures, 2)
+    const frozen = calls.length
+    assert.equal(await chat(value, 'key-scope-frozen-session', 'next', key), 'c')
+    assert.deepEqual(sequence(frozen), ['c'])
   })
 
   for (const mode of ['late-error', 'truncated']) {
@@ -695,11 +716,12 @@ try {
     const value = await save(group('overflow-attempts', { members: overflowMembers }))
     const start = calls.length
     assert.equal(await chat(value), 'overflow12')
-    assert.deepEqual(sequence(start), overflowMembers.flatMap((member, index) => index < 12 ? [member.id, member.id] : [member.id]))
+    assert.deepEqual(sequence(start), overflowMembers.map(member => member.id), 'Each failed account yields to the next eligible candidate')
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.length, 0, 'Each channel has only one actual failure')
     const bindings = await ok(`/api/routing/sticky?model=${encodeURIComponent(value.model)}`)
     assert.ok(bindings.entries.length > 0, 'The completed response must create affinity')
     assert.ok(bindings.entries.every(entry => entry.memberId === 'overflow12'),
-      `Affinity must target the successful channel after 25 sends: ${JSON.stringify(bindings.entries.map(entry => entry.memberId))}`)
+      `Affinity must target the successful channel after 13 sends: ${JSON.stringify(bindings.entries.map(entry => entry.memberId))}`)
   })
 
   await scenario('first content deadlines still freeze a channel after the attempt detail capacity', async () => {
@@ -713,7 +735,17 @@ try {
     modes.set('overflow12', 'slow-headers')
     const start = calls.length
     assert.equal(await chat(value), 'overflowlast')
-    assert.deepEqual(sequence(start), [...overflowSources.flatMap(member => [member.id, member.id]), 'overflowlast'])
+    assert.deepEqual(sequence(start), [...overflowSources.map(member => member.id), 'overflowlast'])
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)).entries.length, 0, 'A first-content timeout is the first actual failure of its member')
+    const second = calls.length
+    assert.equal(await chat(value, 'overflow-deadline-second-session'), 'overflowlast')
+    assert.deepEqual(sequence(second), [...overflowSources.map(member => member.id), 'overflowlast'])
+    const health = await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)
+    assert.equal(health.entries.length, overflowSources.length)
+    assert(health.entries.every(entry => entry.failures === 2), 'Two actual failures across requests freeze each member beyond the detail capacity')
+    const third = calls.length
+    assert.equal(await chat(value, 'overflow-deadline-frozen-session'), 'overflowlast')
+    assert.deepEqual(sequence(third), ['overflowlast'])
   })
 
   await scenario('a frozen channel can participate again after the configured timeout', async () => {
@@ -724,6 +756,44 @@ try {
     assert.equal(await chat(value, 'during-cooldown'), 'b')
     await delay(10100)
     assert.equal(await chat(value, 'after-cooldown'), 'a')
+  })
+
+  await scenario('the first sticky retry honors the upstream Retry-After header', async () => {
+    const value = await warm('retry-after')
+    const original = await ok('/api/routing/errors')
+    try {
+      await ok('/api/routing/errors', { settings: { ...original.settings, resends: 1, switches: 0, intervalSeconds: 0 }, revision: original.revision }, { method: 'PUT' })
+      modes.set('a', { remaining: 1, retryAfter: 1 })
+      const start = calls.length, started = performance.now()
+      assert.equal(await chat(value), 'a')
+      assert.deepEqual(sequence(start), ['a', 'a'])
+      assert.equal(calls[start].key, calls[start + 1].key, 'Retry-After gates only a resend to the same account')
+      assert(performance.now() - started >= 950, 'The exact-account resend cannot precede its upstream cooldown')
+    } finally {
+      const current = await ok('/api/routing/errors')
+      await ok('/api/routing/errors', { settings: original.settings, revision: current.revision }, { method: 'PUT' })
+    }
+  })
+
+  await scenario('exhausted request switch budget survives a first-content timeout and a newly healthy candidate', async () => {
+    const original = await ok('/api/routing/errors')
+    try {
+      await ok('/api/routing/errors', { settings: { ...original.settings, resends: 0, switches: 1, intervalSeconds: 0 }, revision: original.revision }, { method: 'PUT' })
+      const firstAccount = (await ok('/api/accounts')).accounts.find(account => account.provider === members[0].provider)?.id
+      assert(firstAccount)
+      const value = await save(group('shared-switch-deadline', { firstToken: 1, members: [{ ...members[0], accountScope: 'selected', accounts: [firstAccount] }, members[1]] }))
+      modes.set('a', 'fail'); modes.set('b', 'slow-headers')
+      const start = calls.length
+      const pending = request('/v1/chat/completions', chatBody(value.model), { session: value.id })
+      await until('A switched to B before the timeout', () => calls.slice(start).some(call => call.channel === 'b'))
+      modes.delete('b')
+      const result = await pending
+      assert.equal(result.status, 504, 'An outer timeout cannot replenish an already consumed switch budget')
+      assert.deepEqual(sequence(start), ['a', 'b'], 'One switch authorizes A to B, without replaying newly healthy B after the timeout')
+    } finally {
+      const current = await ok('/api/routing/errors')
+      await ok('/api/routing/errors', { settings: original.settings, revision: current.revision }, { method: 'PUT' })
+    }
   })
 
   // These exercise the real gateway's policy/affinity boundary. Each case has
@@ -743,26 +813,41 @@ try {
       { status: 501, stream: true, only: 'auto', channels: ['a', 'b'] },
       { status: 503, code: 'plugin_response_started', only: 'auto', channels: ['a'] },
       { status: 401, switches: 0, only: 'auto', channels: ['a'] },
+      { status: 503, switches: 0, only: 'auto', channels: ['a'] },
+      { status: 503, switches: 0, single: true, unavailable: true, only: 'auto', channels: ['a'] },
+      { status: 503, switches: 0, resends: 1, recover: true, exact: true, only: 'auto', channels: ['a', 'a'] },
+      { status: 503, resends: 1, allowSkip: false, recover: true, exact: true, only: 'auto', channels: ['a', 'a'] },
+      { status: 503, switches: 0, resends: 3, exact: true, frozen: true, only: 'auto', channels: ['a', 'a'] },
+      { status: 503, code: 'plugin_response_started', resends: 3, only: 'auto', channels: ['a'] },
+      { status: 503, action: 'return_error', resends: 3, only: 'auto', channels: ['a'] },
+      { status: 503, switches: 0, resends: 1, retryAfter: 2, waitBudget: 1, only: 'auto', channels: ['a'] },
+      { status: 503, switches: 0, resends: 1, interval: 1, disableExact: true, only: 'auto', channels: ['a'] },
       { status: 503, action: 'switch_provider', health: true, only: 'auto', channels: ['a', 'b'] },
+      { status: 504, action: 'switch_provider', timeout: true, only: 'auto', channels: ['a', 'b'] },
+      { status: 504, action: 'switch_provider', timeout: true, unavailable: true, only: 'auto', channels: ['a'] },
     ]) {
       if (test.only && test.only !== sticky) continue
-      const suffix = `${test.protocol || ''}${test.nested ? 'nested' : ''}${test.stream ? 'stream' : ''}${test.code === 'plugin_response_started' ? 'hardstop' : ''}${test.switches === 0 ? 'zero' : ''}${test.health ? 'health' : ''}`
+      const suffix = `${test.protocol || ''}${test.nested ? 'nested' : ''}${test.stream ? 'stream' : ''}${test.code === 'plugin_response_started' ? 'hardstop' : ''}${test.switches === 0 ? 'zero' : ''}${test.unavailable ? 'nonext' : ''}${test.health ? 'health' : ''}${test.timeout ? 'firsttimeout' : ''}${test.resends ? `retry${test.resends}` : ''}${test.allowSkip === false ? 'noskip' : ''}${test.recover ? 'recover' : ''}${test.frozen ? 'frozen' : ''}${test.waitBudget !== undefined ? 'waitbudget' : ''}${test.disableExact ? 'disabledexact' : ''}`
       await scenario(`policy candidate failover ${sticky} HTTP ${test.status}${suffix ? ' ' + suffix : ''}`, async () => {
         const tag = `policy${sticky}${test.status}${suffix}`
         const localMembers = []
+        let firstAccountId
         for (const channel of ['a', 'b']) {
           const source = `${tag}${channel}`
           const created = await ok('/api/custom-providers', { name: source, protocol: test.protocol || 'chat_completions',
             baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, keyGroups: [{ id: 'main', name: 'Main',
-              apiKeys: channel === 'a' ? [`${source}-one`, `${source}-two`] : [`${source}-one`],
+              apiKeys: channel === 'a' && !test.single ? [`${source}-one`, `${source}-two`] : [`${source}-one`],
               models: ['wire-fixture'], enabled: true }] })
           localMembers.push({ id: channel, provider: created.provider.id, model: 'wire-fixture',
-            accountScope: 'all', accounts: [], included: true, weight: 1 })
+            accountScope: 'all', accounts: [], included: !(test.unavailable && channel === 'b'), weight: 1 })
+          if (channel === 'a') firstAccountId = created.accounts[0].id
+          if (channel === 'a' && test.allowSkip === false) await ok(`/api/accounts/${created.accounts[0].id}`, { allowRouteSkip: false }, { method: 'PATCH' })
         }
         const original = await ok('/api/routing/errors')
         try {
-          const settings = { ...original.defaults, resends: 0, switches: test.switches ?? 5, intervalSeconds: 0,
+          const settings = { ...original.defaults, resends: test.resends ?? 0, switches: test.switches ?? 5, intervalSeconds: test.interval ?? 0,
             backoff: false, sink: false, breaker: false }
+          if (test.waitBudget !== undefined) settings.waitBudgetSeconds = test.waitBudget
           if (test.action) settings.rules.find(rule => rule.kind === 'transient').action = test.action
           await ok('/api/routing/errors', { settings, revision: original.revision }, { method: 'PUT' })
           const nested = test.nested ? await save(group(`${tag}child`, { sticky: 'strict', members: localMembers })) : null
@@ -770,12 +855,20 @@ try {
             ? [{ id: 'nested', group: nested.id, provider: '', model: '', included: true, accounts: [] }]
             : localMembers }))
           assert.equal(await chat(value), `${tag}a`, 'warm the selected channel before it fails')
-          modes.set(`${tag}a`, { status: test.status, code: test.code })
+          if (test.timeout) { value.firstToken = 1; await save(value) }
+          modes.set(`${tag}a`, test.timeout ? 'slow-headers' : test.recover ? { remaining: 1 } : { status: test.status, code: test.code, retryAfter: test.retryAfter })
           const start = calls.length
-          const response = await request('/v1/chat/completions', chatBody(value.model, 'ping', Boolean(test.stream)), { session: value.id })
+          const pending = request('/v1/chat/completions', chatBody(value.model, 'ping', Boolean(test.stream)), { session: value.id })
+          if (test.disableExact) {
+            await until('first exact account dispatched', () => calls.length > start)
+            await ok(`/api/accounts/${firstAccountId}`, { enabled: false }, { method: 'PATCH' })
+          }
+          const response = await pending
           assert.deepEqual(sequence(start), test.channels.map(channel => `${tag}${channel}`),
             'one client request must follow the selected error action through eligible candidates')
-          if (test.channels.at(-1) === 'a') assert.equal(response.status, test.status)
+          if (test.exact) assert.equal(calls[start].key, calls[start + 1].key, 'a resend must keep the exact account, without selecting another Key')
+          if (test.recover) { assert.equal(response.status, 200); assert.equal(response.body.choices[0].message.content, `${tag}a`) }
+          else if (test.channels.at(-1) === 'a') assert.equal(response.status, test.status)
           else {
             assert.equal(response.status, 200)
             if (test.stream) {
@@ -790,6 +883,10 @@ try {
             const frozen = calls.length
             assert.equal(await chat(value, `${tag}-frozen-session`), `${tag}b`)
             assert.deepEqual(sequence(frozen), [`${tag}b`], 'two actual transient failures must freeze A even when the policy skips its provider')
+          }
+          if (test.frozen) {
+            const health = await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)
+            assert.equal(health.entries.length, 1); assert.equal(health.entries[0].failures, 2)
           }
         } finally {
           const current = await ok('/api/routing/errors')

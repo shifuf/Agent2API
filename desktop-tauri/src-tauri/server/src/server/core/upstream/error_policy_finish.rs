@@ -70,7 +70,7 @@ fn protect_default_sticky_bad_request(
 }
 
 pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_>, providers: &[&str], keys: &rotate::CooldownKeys<'_>,
-    target: &RouteTarget, error: &mut GatewayError, tried: &mut Vec<String>, switches_left: &mut usize, switch_total: usize,
+    target: &RouteTarget, error: &mut GatewayError, tried: &mut Vec<String>, switches_left: &mut super::provider_loop::SharedSwitchBudget, switch_total: usize,
     sticky: StickyContext<'_>) -> bool {
     forget_sticky(service, ctx, sticky, target.attempt_key().as_deref());
     let model = error.routing_error.as_ref().map(|decision| decision.model.clone()).unwrap_or_else(|| {
@@ -119,11 +119,12 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     }
     if replay_or_started { return false; }
     if !decision.switches() { return false; }
-    // The outer sticky loop owns transient channel failures and quota rotation.
-    // Leave their lease active so it can settle the dispatched attempt before
-    // retrying; other errors follow the resolved policy inside this queue.
-    if ctx.routing.sticky_faults() && super::route_content::transient(error)
-        && !decision.skips_provider() { return false; }
+    if let Some(candidate) = target.attempt_key() {
+        let mut failed = ctx.routing.failed_candidates.lock().unwrap_or_else(|error| error.into_inner());
+        if !failed.contains(&candidate) { failed.push(candidate); }
+    }
+    // Try an eligible next candidate before the outer sticky loop considers
+    // waiting for this account. Its cooldown stays local to the failed account.
     if decision.scope == crate::server::config::error_policy::CooldownScope::Account {
         if let Some(id) = target.account_id.as_deref() {
             for candidate in rotate::scoped_accounts(service, providers, keys.request_model(), ctx.pinned_account, Some(&ctx.routing), None) {
@@ -136,25 +137,44 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     }
     if let Some(account) = target.account_id.as_deref() {
         if !rotate::allows_route_skip(service, account) {
+            if ctx.routing.sticky_faults() { error.routing_retry_same_account = true; }
             ctx.telemetry.note_error_policy(json!({ "reason": "当前账号已关闭失败换号" })); return false;
         }
     }
-    if ctx.pinned_account.is_some() || ctx.routing.requires_account() {
-        ctx.telemetry.note_error_policy(json!({ "reason": "本次请求明确指定账号，未更换指定对象" })); return false;
+    if ctx.routing.retry_exact || ctx.pinned_account.is_some() || ctx.routing.requires_account() {
+        if ctx.routing.sticky_faults() { error.routing_retry_same_account = true; }
+        ctx.telemetry.note_error_policy(json!({ "reason": "本次请求只允许原账号，未更换指定对象" })); return false;
     }
     if decision.skips_provider() {
         error_policy::exclude_provider(service, providers, keys.request_model(), &target.provider, tried, ctx.pinned_account, &ctx.routing);
     }
+    {
+        // Keep policy exclusions across an outer first-content retry. This list
+        // is internal request state, not the bounded public attempt history.
+        let mut failed = ctx.routing.failed_candidates.lock().unwrap_or_else(|error| error.into_inner());
+        for candidate in tried.iter() { if !failed.contains(candidate) { failed.push(candidate.clone()); } }
+    }
     if let Some(id) = target.attempt_key() { tried.retain(|other| other != &id); tried.push(id); }
     let Some(next) = rotate::pick_next_account(service, providers, keys, tried, ctx.pinned_account, &ctx.routing) else {
+        if ctx.routing.sticky_faults() && switches_left.remaining() == 0 {
+            if switch_total == 0 { error.routing_retry_same_account = true; }
+            else { error.retry_forbidden = true; }
+        }
         ctx.telemetry.note_error_policy(json!({ "reason": "当前路由没有其他可用对象" })); return false;
     };
     if !super::provider_loop::take_switch(switches_left, switch_total) {
+        // The outer channel-health retry must not bypass an exhausted explicit
+        // switch budget after this queue has already found an eligible next.
+        if ctx.routing.sticky_faults() {
+            if switch_total == 0 { error.routing_retry_same_account = true; }
+            else { error.retry_forbidden = true; }
+        }
         ctx.telemetry.note_error_policy(json!({ "reason": "换账号次数已用尽，未继续发送" })); return false;
     }
     if ctx.routing.group.is_some() {
-        // A transient SwitchProvider action stays in this queue. Settle its
-        // actual dispatch before the next iteration replaces the active lease.
+        // Settle each actual channel failure once before the queue replaces its
+        // lease. The next selection rechecks health, including a newly frozen
+        // member whose third account was eligible when `next` was inspected.
         if ctx.routing.sticky_faults() && super::route_content::channel_fault(error) {
             let lease = ctx.routing.attempt_health.lock().unwrap_or_else(|error| error.into_inner()).take();
             if let Some(lease) = lease.filter(|lease| ctx.telemetry.active_attempt().is_some_and(|attempt|
@@ -174,7 +194,7 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
         });
     }
     logging::console_line("[Upstream]", &format!("统一错误规则「{}」：HTTP {}，顺延到 {}（换号 {}/{}）",
-        decision.rule.name, error.status_code, super::account_display(&next), switch_total - *switches_left, switch_total));
+        decision.rule.name, error.status_code, super::account_display(&next), switch_total.saturating_sub(switches_left.remaining()), switch_total));
     true
 }
 

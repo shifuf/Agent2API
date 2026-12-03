@@ -41,6 +41,7 @@ pub(crate) mod capacity_admission;
 pub(crate) mod runtime_capacity;
 pub mod accounts;
 pub mod routing_actions;
+pub mod routing_health;
 mod accounts_list;
 mod account_import_setup;
 pub mod accounts_batch;

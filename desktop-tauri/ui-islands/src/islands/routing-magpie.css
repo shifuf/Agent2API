@@ -96,6 +96,14 @@
 .routing-create-types { align-self: stretch; width: 100%; }
 .routing-create-types > [data-slot='segmented-item'] { flex: 1; justify-content: center; min-height: 34px; }
 .routing-create-summary { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ui-text-2, var(--text-3)); }
+/* The legacy create-dialog body clipped the taller source picker. Keep the
+   footer fixed, let the picker consume the remaining height, and allow the
+   body to scroll when a short viewport or selected chips require more room. */
+.routing-create-dialog.routing-source-create-dialog { height: min(760px,calc(100dvh - 48px)); }
+.routing-source-create-dialog > [data-slot='dialog-body'] { overflow-y: auto; overscroll-behavior: contain; }
+.routing-source-create-dialog > [data-slot='dialog-body'] > .routing-model-selection { flex: 1 1 auto; min-height: 260px; overflow: visible; border: 0; background: transparent; }
+.routing-source-create-dialog .routing-model-selection > :not(.routing-picker-list) { flex: none; }
+.routing-source-create-dialog .routing-picker-list { flex: 1 1 auto; min-height: 96px; touch-action: pan-y; }
 .routing-model-selection { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .routing-picker-tools { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: end; gap: 12px; }
 .routing-source-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }

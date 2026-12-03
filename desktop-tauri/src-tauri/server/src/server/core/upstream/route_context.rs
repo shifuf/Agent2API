@@ -20,6 +20,9 @@ pub(crate) struct RequestRouting {
     pub classifier_stack: Vec<String>,
     pub(super) vision_target: Option<String>,
     pub(super) retry_candidate: Option<String>,
+    pub(super) retry_exact: bool,
+    pub(super) switches_remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) failed_candidates: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(super) attempt_health: std::sync::Arc<std::sync::Mutex<Option<super::route_health::ChannelLease>>>,
     /// Shared by this request's clones: a fallback consumes a pool only on its
     /// first visit, while unvisited sibling pools retain their next position.
@@ -76,7 +79,9 @@ impl RequestRouting {
             scope: profiles.scope(model).to_string(), captured_at: crate::server::logging::now_ms(), group: None,
             account_id: None, require_account: false, strict_vision: false, vision_model: None, image_model: None,
             group_projection: Default::default(), vision_target: None, source_test: None, profiles: profiles.clone(), excluded: Vec::new(), rule_trace: Vec::new(), turn_id: String::new(),
-            account_snapshot: accounts.to_vec(), classifier_stack: Vec::new(), retry_candidate: None, attempt_health: Default::default(), rotation_cursors: Default::default(), configuration_profiles, configuration_settings: base, positions: ordered.iter().enumerate().filter_map(|(index, account)|
+            account_snapshot: accounts.to_vec(), classifier_stack: Vec::new(), retry_candidate: None, retry_exact: false,
+            switches_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), failed_candidates: Default::default(),
+            attempt_health: Default::default(), rotation_cursors: Default::default(), configuration_profiles, configuration_settings: base, positions: ordered.iter().enumerate().filter_map(|(index, account)|
                 routing::account_id(account).map(|id| (id.to_string(), index))).collect() }
     }
 

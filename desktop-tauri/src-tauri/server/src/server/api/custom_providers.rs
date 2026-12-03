@@ -27,7 +27,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 use crate::server::core::account_store::custom_accounts::key_groups;
@@ -418,9 +418,50 @@ pub async fn set_custom_models(State(_state): State<ServerState>, body: Bytes) -
 /// 由前端并进编辑副本让用户确认后再调 /models 保存（两步式的理由见模块头）。
 /// 会**真打上游**（一次 GET），所以挂 protected；失败正文截断并遮蔽当前 Key。
 pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) -> Response {
+    // Leave margin before clients/intermediaries that abandon management calls
+    // at 15 seconds. Credential lookup and proxy preparation share this budget.
+    let work = async move {
+        let prepared = match tokio::task::spawn_blocking(move || prepare_model_fetch(state, body)).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(response)) => return response,
+            Err(error) => return errors::management_error(500, format!("模型列表请求准备失败: {error}")),
+        };
+        match custom_providers::fetch_models_with_options_budget(
+            &prepared.protocol, &prepared.base_url, &prepared.api_key,
+            prepared.proxy.as_ref(), &prepared.user_agent,
+        ).await {
+            Ok(models) => {
+                if let Some((provider_id, label)) = &prepared.log_provider {
+                    let message = format!(
+                        "✅ 拉取模型清单「{label}」（{provider_id}）成功，共 {} 个模型（未保存，待确认）", models.len(),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || logging::log("[CustomProvider]", &message)).await;
+                }
+                ok_json(json!({"models": models}))
+            }
+            Err(error) if error.code.as_deref() == Some("model_fetch_timeout") => error.into_response(),
+            Err(error) => errors::management_error(error.status_code, error.message),
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_millis(custom_providers::FETCH_MODELS_TIMEOUT_MS), work).await {
+        Ok(response) => response,
+        Err(_) => custom_providers::model_fetch_timeout().into_response(),
+    }
+}
+
+struct PreparedModelFetch {
+    protocol: String,
+    base_url: String,
+    api_key: String,
+    proxy: Option<crate::server::core::proxies::ResolvedProxy>,
+    user_agent: String,
+    log_provider: Option<(String, String)>,
+}
+
+fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelFetch, Response> {
     let object = match body_object(&body) {
         Ok(object) => object,
-        Err(response) => return response,
+        Err(response) => return Err(response),
     };
     if object.contains_key("baseUrl") || object.contains_key("accountId") || object.contains_key("apiKey") {
         let provider_id = object.get("providerId").and_then(Value::as_str).unwrap_or("");
@@ -432,26 +473,26 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
             .or_else(|| provider.as_ref().and_then(|provider| provider.get("baseUrl")).and_then(Value::as_str)).unwrap_or("");
         let credential = if let Some(id) = object.get("accountId").and_then(Value::as_str) {
             if provider_id.is_empty() || state.store().custom_account_provider(id).as_deref() != Some(provider_id) {
-                return errors::management_error(400, "该 Key 不属于当前渠道");
+                return Err(errors::management_error(400, "该 Key 不属于当前渠道"));
             }
             match state.store().custom_credential_by_id(id) {
                 Some(value) => Some(value),
-                None => return errors::management_error(404, "Key 账号不存在"),
+                None => return Err(errors::management_error(404, "Key 账号不存在")),
             }
         } else { None };
         let api_key = object.get("apiKey").and_then(Value::as_str)
             .or_else(|| credential.as_ref().map(|credential| credential.api_key.as_str())).unwrap_or("");
-        if api_key.chars().count() > 8192 { return errors::management_error(400, "API Key 过长"); }
+        if api_key.chars().count() > 8192 { return Err(errors::management_error(400, "API Key 过长")); }
         let resolved_url = credential.as_ref().and_then(|value| value.base_url_override.as_deref()).unwrap_or(base_url);
         if let Some(message) = credential.as_ref().and_then(|value| value.proxy_error.as_ref()) {
-            return errors::management_error(400, message);
+            return Err(errors::management_error(400, message));
         }
         let user_agent = credential.as_ref().map(|value| crate::server::core::user_agent::override_value(provider_id, &value.user_agent)).unwrap_or("");
-        return match custom_providers::fetch_models_with_options(protocol, resolved_url, api_key,
-            credential.as_ref().and_then(|value| value.proxy.as_ref()), user_agent).await {
-            Ok(models) => ok_json(json!({"models":models})),
-            Err(message) => errors::management_error(502, message),
-        };
+        return Ok(PreparedModelFetch {
+            protocol: protocol.to_string(), base_url: resolved_url.to_string(), api_key: api_key.to_string(),
+            proxy: credential.as_ref().and_then(|value| value.proxy.clone()), user_agent: user_agent.to_string(),
+            log_provider: None,
+        });
     }
     let provider_id = object
         .get("providerId")
@@ -460,24 +501,21 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
         .unwrap_or("")
         .to_string();
     if provider_id.is_empty() {
-        return errors::management_error(400, "缺少提供商 id");
+        return Err(errors::management_error(400, "缺少提供商 id"));
     }
-    if custom_providers::get(&provider_id).is_none() {
-        return errors::management_error(404, format!("自定义提供商不存在: {provider_id}"));
-    }
-    let label = custom_providers::label_of(&provider_id);
-    match custom_providers::fetch_upstream_models(&provider_id, state.store()).await {
-        Ok(models) => {
-            logging::log(
-                "[CustomProvider]",
-                &format!(
-                    "✅ 拉取模型清单「{}」（{provider_id}）成功，共 {} 个模型（未保存，待确认）",
-                    label.as_deref().unwrap_or(&provider_id),
-                    models.len(),
-                ),
-            );
-            ok_json(json!({ "models": models }))
-        }
-        Err(message) => errors::management_error(502, message),
-    }
+    let provider = custom_providers::get(&provider_id)
+        .ok_or_else(|| errors::management_error(404, format!("自定义提供商不存在: {provider_id}")))?;
+    let base_url = provider.get("baseUrl").and_then(Value::as_str).unwrap_or("");
+    if base_url.is_empty() { return Err(errors::management_error(502, "该提供商没有配置 baseUrl，无法拉取模型清单")); }
+    let credential = state.store().first_custom_credential(&provider_id).ok_or_else(|| errors::management_error(
+        502, "请先添加账号：拉取模型清单需要一条启用且可用（填了 apiKey，或声明了无需鉴权）的账号",
+    ))?;
+    if let Some(message) = &credential.proxy_error { return Err(errors::management_error(502, message)); }
+    Ok(PreparedModelFetch {
+        protocol: provider.get("protocol").and_then(Value::as_str).unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS).to_string(),
+        base_url: credential.base_url_override.as_deref().unwrap_or(base_url).to_string(),
+        user_agent: crate::server::core::user_agent::override_value(&provider_id, &credential.user_agent).to_string(),
+        api_key: credential.api_key, proxy: credential.proxy,
+        log_provider: Some((provider_id.clone(), custom_providers::label_of(&provider_id).unwrap_or(provider_id))),
+    })
 }

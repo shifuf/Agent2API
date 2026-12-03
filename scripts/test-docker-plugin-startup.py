@@ -6,6 +6,7 @@ accounts. The test runs without network or published ports and uses fresh data.
 """
 
 import json
+import concurrent.futures
 import pathlib
 import shutil
 import subprocess
@@ -52,6 +53,38 @@ def verify_start(container, expected):
     raise AssertionError("Installed plugins failed readiness/stability deadline")
 
 
+def verify_management_reads(container):
+    """Read installed-plugin and log state through a real disposable panel session."""
+    def request(path, token=None, body=None):
+        args = ["exec", container, "curl", "-fsS", "--max-time", "10",
+                "-w", "\n%{http_code}", "http://127.0.0.1:3065" + path]
+        if token:
+            args.extend(["-H", "x-panel-token: " + token])
+        if body is not None:
+            args.extend(["-H", "Content-Type: application/json", "--data", json.dumps(body)])
+        started = time.monotonic()
+        response = docker(*args)
+        text, status = response.stdout.rsplit("\n", 1)
+        assert int(status) == 200, "Management read failed: " + path
+        return json.loads(text), time.monotonic() - started
+
+    setup, _ = request("/api/panel/setup?auth-mode=body", body={
+        "username": "signed-plugin-fixture", "password": "signed-fixture-password-local",
+    })
+    token = setup.get("data", setup)["accessToken"]
+    paths = ["/api/plugins", "/api/plugins/startup", "/api/logs?limit=1",
+             "/api/logs?limit=200&aggregate=true", "/api/logs/stats", "/health"]
+    elapsed = []
+    for _ in range(4):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            futures = [pool.submit(request, path, token) for path in paths]
+            elapsed.extend(future.result()[1] for future in futures)
+    state = json.loads(docker("inspect", container).stdout)[0]["State"]
+    assert state["Running"] and not state["OOMKilled"]
+    assert max(elapsed) < 5, "Concurrent plugin/log reads stalled"
+    return len(elapsed), max(elapsed)
+
+
 def main():
     image, plugin_path = sys.argv[1:]
     plugins = pathlib.Path(plugin_path).resolve(strict=True)
@@ -75,7 +108,9 @@ def main():
         docker("stop", "--time", "15", container)
         second = verify_start(container, expected)
         assert first != second, "Restart must create a fresh boot"
-        print("PASS: " + str(len(expected)) + " installed plugins ready; two stable boots")
+        count, elapsed = verify_management_reads(container)
+        print("PASS: " + str(len(expected)) + " installed plugins ready; two stable boots; "
+              + str(count) + " authenticated concurrent management reads; max " + str(round(elapsed, 3)) + "s")
     finally:
         if container:
             docker("stop", "--time", "15", container, check=False)

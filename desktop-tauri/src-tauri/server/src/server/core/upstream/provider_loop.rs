@@ -182,16 +182,41 @@ impl RetryBudget {
 /// 唯一落点（请求日志的尝试链只显示试过谁，不回答为什么停在那个数）。
 ///
 /// 所有失败顺延都计入同一份上限，429 也不例外。
-pub(super) fn take_switch(switches_left: &mut usize, total: usize) -> bool {
-    if *switches_left == 0 {
+pub(super) trait SwitchCounter {
+    fn take(&mut self) -> bool;
+}
+impl SwitchCounter for usize {
+    fn take(&mut self) -> bool { if *self == 0 { false } else { *self -= 1; true } }
+}
+pub(super) fn take_switch(switches_left: &mut impl SwitchCounter, total: usize) -> bool {
+    if !switches_left.take() {
         logging::console_line(
             "[Upstream]",
             &format!("⚠️ 换账号次数已用尽（最多 {total} 个），不再顺延，返回本次错误"),
         );
         return false;
     }
-    *switches_left -= 1;
     true
+}
+
+// Atomic consumption persists immediately, including nested vision dispatches
+// and cancellation dropping a queue future. No lock is held across await.
+pub(super) struct SharedSwitchBudget {
+    shared: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+impl SharedSwitchBudget {
+    fn capture(shared: std::sync::Arc<std::sync::atomic::AtomicUsize>, total: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        let _ = shared.compare_exchange(usize::MAX, total, Ordering::AcqRel, Ordering::Acquire);
+        Self { shared }
+    }
+    pub(super) fn remaining(&self) -> usize { self.shared.load(std::sync::atomic::Ordering::Acquire) }
+}
+impl SwitchCounter for SharedSwitchBudget {
+    fn take(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.shared.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1)).is_ok()
+    }
 }
 
 /// 失败之后往队列的下一个账号**顺延**：动作 3 与「构造期本地失败」共用的一条路。
@@ -224,7 +249,7 @@ fn defer_to_next_account(
     model: &str,
     stage: &str,
     status_code: i32,
-    switches_left: &mut usize,
+    switches_left: &mut SharedSwitchBudget,
     switch_total: usize,
     pinned: Option<&str>,
     request_routing: &super::route_context::RequestRouting,
@@ -551,7 +576,8 @@ pub(super) async fn forward_with_providers(
     );
     if ctx.routing.group.is_none() {
         let started = std::time::Instant::now();
-        let outcome = crate::server::core::plugin_host::account_egress::scope(ctx.telemetry, attempt_queue(service, &ctx, &provider_ids, slot, connections)).await?;
+        let work = Box::pin(attempt_queue(service, &ctx, &provider_ids, slot, connections));
+        let outcome = crate::server::core::plugin_host::account_egress::scope(ctx.telemetry, work).await?;
         return super::route_content::deliver(outcome, ctx.telemetry.clone(), started, None, None, ctx.stream, None).await;
     }
     let client_stream = ctx.stream;
@@ -563,6 +589,9 @@ pub(super) async fn forward_with_providers(
     let conv_key = ctx.routing.conversation_key(ctx.client_headers, ctx.body);
     let mut rounds = 0usize;
     let sticky_faults = ctx.routing.sticky_faults();
+    // Only the no-switch boundary uses this request-wide exact-account resend
+    // budget. The normal candidate queue keeps its own shared switch budget.
+    let mut same_account_budget = RetryBudget::from_snapshot(ctx.error_policy.clone());
     let max_rounds = if sticky_faults {
         // Quota failures exclude accounts without freezing their channel. Count
         // candidates so a large account pool cannot exhaust the outer budget
@@ -581,7 +610,10 @@ pub(super) async fn forward_with_providers(
         ctx.telemetry.clear_active_attempt();
         *ctx.routing.attempt_health.lock().unwrap_or_else(|error| error.into_inner()) = None;
         let _pending_attempt = super::route_completion::PendingAttempt::new(service, &ctx.routing, ctx.telemetry.clone());
-        let result = super::route_content::during_send(crate::server::core::plugin_host::account_egress::scope(ctx.telemetry, attempt_queue(service, &ctx, &provider_ids, slot, connections)),
+        // Heap the queue before task-local and timeout wrappers are constructed;
+        // nested vision forwarding must not copy its large future on the stack.
+        let work = Box::pin(attempt_queue(service, &ctx, &provider_ids, slot, connections));
+        let result = super::route_content::during_send(crate::server::core::plugin_host::account_egress::scope(ctx.telemetry, work),
             &ctx.routing, ctx.telemetry, patience_until).await;
         let snapshot = ctx.telemetry.snapshot();
         let active_attempt = ctx.telemetry.active_attempt();
@@ -636,7 +668,73 @@ pub(super) async fn forward_with_providers(
                             attempt.candidate_id == lease.candidate && attempt.dispatch.dispatched())) {
                         if let Some(failure) = ctx.routing.with_current_configuration(||
                             service.route.channel_failure(lease, ctx.routing.settings.breaker_timeout_seconds, logging::now_ms())) {
+                            if error.routing_error.is_none() {
+                                let decision = super::error_policy::for_error_with(&ctx.error_policy, snapshot.provider.as_deref().unwrap_or(""), &snapshot.upstream_model, &error, false);
+                                super::error_policy::attach(&mut error, &decision);
+                            }
                             if !super::route_content::transient(&error) || rounds >= max_rounds { return Err(error); }
+                            let switch_total = ctx.error_policy.settings.switches as usize;
+                            if ctx.routing.retry_exact || ctx.pinned_account.is_some() || ctx.routing.requires_account()
+                                || switch_total == 0 || !rotate::allows_route_skip(service, &lease.candidate) {
+                                error.routing_retry_same_account = true;
+                            }
+                            if error.routing_retry_same_account {
+                                if failure.frozen_until.is_some() || !error.routing_error.as_ref().is_some_and(|decision| decision.retries()) {
+                                    return Err(error);
+                                }
+                                let wait_ms = error.retry_after_secs.unwrap_or(0).saturating_mul(1000)
+                                    .max(ctx.error_policy.settings.interval_seconds.saturating_mul(1000));
+                                if !same_account_budget.take_retry(wait_ms) { return Err(error); }
+                                ctx.routing.retry_candidate = Some(lease.candidate.clone());
+                                ctx.routing.retry_exact = true;
+                                if wait_ms > 0 {
+                                    ctx.telemetry.note_attempt_retry("禁止换号，按预算重试原账号", Some(error.status_code as i64), wait_ms);
+                                    let wait = Duration::from_millis(wait_ms);
+                                    if let Some(cancel) = ctx.telemetry.cancel_token() {
+                                        tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = cancel.cancelled() => return Err(cancellation::cancelled_error()) }
+                                    } else { tokio::time::sleep(wait).await; }
+                                }
+                                ctx.telemetry.clear_uncommitted_error();
+                                continue;
+                            }
+                            // First-content failures are discovered outside the
+                            // queue. Carry every failed dispatch (not the bounded
+                            // public attempt log) forward before choosing a next.
+                            let failed = {
+                                let mut failed = ctx.routing.failed_candidates.lock().unwrap_or_else(|error| error.into_inner());
+                                if !failed.contains(&lease.candidate) { failed.push(lease.candidate.clone()); }
+                                if let Some(decision) = error.routing_error.as_ref() {
+                                    for account in &ctx.routing.group_projection.accounts {
+                                        let matches = if decision.skips_provider() {
+                                            crate::server::core::routing::provider_of(account) == snapshot.provider.as_deref().unwrap_or("")
+                                        } else if decision.scope == config::error_policy::CooldownScope::Account {
+                                            crate::server::core::routing::account_id(account) == Some(snapshot.account_id.as_str())
+                                        } else { false };
+                                        if matches {
+                                            let candidate = crate::server::core::routing_groups::attempt_key(account);
+                                            if !failed.contains(&candidate) { failed.push(candidate); }
+                                        }
+                                    }
+                                }
+                                failed.clone()
+                            };
+                            let mut next_routing = ctx.routing.clone();
+                            for failed in &failed {
+                                if !next_routing.excluded.contains(failed) { next_routing.excluded.push(failed.clone()); }
+                            }
+                            let keys = rotate::CooldownKeys::new(&model);
+                            let mut switches_left = SharedSwitchBudget::capture(ctx.routing.switches_remaining.clone(), switch_total);
+                            if rotate::pick_next_account(service, &provider_ids, &keys, &failed, ctx.pinned_account, &next_routing).is_some() {
+                                if !take_switch(&mut switches_left, switch_total) { error.retry_forbidden = true; return Err(error); }
+                                ctx.routing.excluded = next_routing.excluded;
+                                ctx.routing.retry_candidate = None;
+                                ctx.telemetry.clear_uncommitted_error();
+                                continue;
+                            }
+                            if switches_left.remaining() == 0 { error.retry_forbidden = true; return Err(error); }
+                            // An explicit switch action cannot replay the failed
+                            // provider/account when no eligible next remains.
+                            if error.routing_error.as_ref().is_some_and(|decision| !decision.retries()) { return Err(error); }
                             if failure.frozen_until.is_some() {
                                 debug_assert!(failure.failures >= 2);
                                 ctx.routing.retry_candidate = None;
@@ -659,6 +757,7 @@ pub(super) async fn forward_with_providers(
                         }
                     }
                 }
+                if error.routing_retry_same_account { return Err(error); }
                 ctx.routing.retry_candidate = None;
                 if !super::route_content::transient(&error) || rounds >= max_rounds || ctx.routing.settings.sticky == config::StickyMode::Strict { return Err(error); }
                 for attempt in snapshot.attempts_detail.iter().skip(previous_attempts) {
@@ -805,10 +904,10 @@ async fn attempt_queue(
     // 试到第 10 个，而用户填的那个数字要等跨家才生效。
     let mut budget = RetryBudget::from_snapshot(ctx.error_policy.clone());
     if ctx.routing.sticky_faults() { budget.total = 0; budget.remaining = 0; }
-    // Channel faults still return to the outer two-failure loop. Other policy
-    // actions (auth, balance, unsupported, etc.) need their normal switch budget.
+    // All allowed candidate switches share this queue's budget. If no eligible
+    // next remains, channel faults return to the outer two-failure/wait loop.
     let switch_total = ctx.error_policy.settings.switches as usize;
-    let mut switches_left = switch_total;
+    let mut switches_left = SharedSwitchBudget::capture(ctx.routing.switches_remaining.clone(), switch_total);
     let mut decision = ctx.telemetry.route_decision().unwrap_or_else(|| json!({}));
     decision["errorPolicyConfig"] = json!({ "revision": config::error_policy::revision(&ctx.error_policy),
         "resends": budget.total, "switches": switch_total, "waitBudgetSeconds": ctx.error_policy.settings.wait_budget_seconds });

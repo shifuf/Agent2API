@@ -58,7 +58,9 @@ try {
   assert.equal(response.status, 200)
   const value = await response.json()
   const providerId = (value.data || value).provider.id
-  browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE })
+  browser = process.env.BROWSER_CDP_URL
+    ? await chromium.connectOverCDP(process.env.BROWSER_CDP_URL)
+    : await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE })
   for (const width of [1440, 800, 390]) {
     const mobile = width === 390
     const label = `desktop ${width}px`
@@ -82,7 +84,7 @@ try {
       assert.equal(await page.getByText('界面渲染异常，请重试或关闭后重新打开。', { exact: true }).count(), 0)
       await page.locator('#custom-name-input:visible').waitFor()
     }
-    await page.goto(base)
+    await page.goto(base, { waitUntil: 'domcontentloaded' })
     await page.locator('.nav-item[data-page="accounts"]').click()
     await page.setViewportSize({ width, height: mobile ? 844 : 1000 })
     for (const entry of ['__new__', 'preset:openai']) {
@@ -100,6 +102,23 @@ try {
         await page.locator('[data-channel-panel="keys"]').waitFor({ state: 'hidden' })
         await healthy()
         assert.equal(await page.getByRole('button', { name: '查看分组 Key', exact: true }).first().evaluate(node => node === document.activeElement), true)
+      })
+      await check(`${label} ${entry} multiple Keys have independent names on the same row`, async () => {
+        const first = page.locator('[data-key-row]').first()
+        await first.getByRole('textbox', { name: '账号名称', exact: true }).fill('Personal')
+        await first.locator('input[aria-label="API Key"]').fill('first-fixture-key')
+        await page.getByRole('button', { name: /添加另一个密钥/ }).click()
+        const second = page.locator('[data-key-row]').nth(1)
+        await second.getByRole('textbox', { name: '账号名称', exact: true }).fill('Team')
+        await second.locator('input[aria-label="API Key"]').fill('second-fixture-key')
+        for (const row of [first, second]) {
+          const name = await row.getByRole('textbox', { name: '账号名称', exact: true }).boundingBox()
+          const credential = await row.locator('input[aria-label="API Key"]').boundingBox()
+          assert(name && credential && Math.abs(name.y - credential.y) < 3, 'Name and Key must stay on one line')
+        }
+        assert.equal(await first.getByRole('textbox', { name: '账号名称', exact: true }).inputValue(), 'Personal')
+        await page.screenshot({ path: path.join(home, `key-rows-${width}-${entry.replace(':', '-')}.png`) })
+        await second.getByRole('button', { name: '移除账号', exact: true }).click()
       })
       await check(`${label} ${entry} explicit model fetch and confirmation remain usable`, async () => {
         await page.locator('#custom-baseurl-input').fill(`http://127.0.0.1:${upstream.address().port}/v1`)
@@ -162,7 +181,7 @@ try {
     const page = await context.newPage()
     page.setDefaultTimeout(6000)
     page.on('pageerror', error => errors.push({ label: 'mobile app', error: error.stack }))
-    await page.goto(base + '/m')
+    await page.goto(base + '/m', { waitUntil: 'domcontentloaded' })
     await page.locator('nav[aria-label="主导航"]').getByRole('button', { name: '账号', exact: true }).click()
     await page.getByRole('button', { name: '添加', exact: true }).click()
     await page.getByPlaceholder('备注名称（选填）').waitFor()

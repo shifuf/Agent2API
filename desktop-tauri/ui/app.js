@@ -1127,7 +1127,6 @@ function refresh({ force = true } = {}) {
         const validIds = new Set(accounts.accounts.map(account => account.id));
         window.wbAccountsView?.refreshCaches(validIds);
         renderGateway();
-        renderModels();
         renderProxyStatus();
         renderTopbarStatus();
         if (accounts !== previousAccounts) renderAccountsView();

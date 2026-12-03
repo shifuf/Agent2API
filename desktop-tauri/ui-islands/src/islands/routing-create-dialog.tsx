@@ -28,7 +28,7 @@ export function RoutingCreateDialog({ choices, accounts, reserved, disabled, onC
     }
     onClose()
   }
-  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className='routing-create-dialog'>
+  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className='routing-create-dialog routing-source-create-dialog'>
     <DialogHeader><span className='routing-dialog-symbol'><RouteIcon name='route' size={22} /></span>
       <div className='routing-dialog-heading'><DialogTitle>{t('新建路由组')}</DialogTitle>
         <DialogDescription>{t('设置对外模型 ID，再选择提供此路由的上游模型。')}</DialogDescription></div>

@@ -191,7 +191,11 @@ fn select_target_account_sync(
     }
     if let Some(candidate) = &request_routing.retry_candidate {
         let channel = crate::server::core::routing_groups::member_key(candidate);
-        if accounts.iter().any(|account| crate::server::core::routing_groups::member_key(&crate::server::core::routing_groups::attempt_key(account)) == channel) {
+        if request_routing.retry_exact {
+            // A disappeared, frozen, disabled or cooled exact retry target must
+            // never widen back to its sibling Keys or to another route member.
+            accounts.retain(|account| crate::server::core::routing_groups::attempt_key(account) == *candidate);
+        } else if accounts.iter().any(|account| crate::server::core::routing_groups::member_key(&crate::server::core::routing_groups::attempt_key(account)) == channel) {
             accounts.retain(|account| crate::server::core::routing_groups::member_key(&crate::server::core::routing_groups::attempt_key(account)) == channel);
         }
     }

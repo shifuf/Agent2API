@@ -370,6 +370,12 @@ impl RouteState {
         })
     }
 
+    pub(super) fn channel_recover(&self, entry: &super::route_health::FrozenChannel, now: i64) -> bool {
+        self.health.recover(&entry.scope, &entry.member, entry.generation, now, || {
+            self.sticky.forget_channel(&entry.scope, &entry.member);
+        })
+    }
+
     pub(super) fn conversation_source(headers: &HeaderMap, body: &serde_json::Value) -> &'static str {
         if Self::explicit_conversation_id(headers, body)
             .is_none_or(|value| value.chars().count() > Self::EXPLICIT_ID_MAX_CHARS)

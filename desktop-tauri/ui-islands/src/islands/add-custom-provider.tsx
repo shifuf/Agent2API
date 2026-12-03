@@ -31,6 +31,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  SegmentedControl,
 } from '@ui'
 
 import {
@@ -47,7 +48,7 @@ import { balanceSpecOf, type BalanceFieldKey } from './balance-query'
 import { DuplicateProviderDialog } from './add-provider-duplicate-dialog'
 import { presetOfProvider, sameProviderEndpoint } from './add-provider-metadata'
 import { t } from '../i18n'
-import { ChannelKeyGroups, ChannelKeyGroupsDialog, clearChannelGroups, readChannelGroups, type KeyGroupDraft } from './channel-key-groups'
+import { ChannelKeyGroups, ChannelKeyGroupsDialog, clearChannelGroups, readChannelGroups, channelGroupsPayload, type KeyGroupDraft } from './channel-key-groups'
 
 /** 展示名长度上限（与后端 custom_providers::MAX_NAME_CHARS 一致，前端先挡一次） */
 const MAX_NAME_CHARS = 64
@@ -376,25 +377,19 @@ export function CustomProviderBlock({
           <div className='add-field'>
             <Label htmlFor={PROTOCOL_ID}>{t('协议')}</Label>
             {/* 协议换了下方的 Base URL 提示跟着换，因此这里受控 */}
-            <Select
-              value={protocol}
+            <SegmentedControl
+              aria-label={t('协议')}
+              value={protocol} className='channel-protocol-tabs'
               onValueChange={next => {
                 const value = String(next)
                 setProtocol(value)
                 setDraftValue(PROTOCOL_ID, value)
                 setBaseHintOverride('')
               }}
-            >
-              {/* .add-field 的网格规则只认原生 select（`> select`），触发器要自己带位置 */}
-              <SelectTrigger id={PROTOCOL_ID} className='col-start-2 row-start-1 w-full'>
-                <SelectValue>{options.find(item => item.value === protocol)?.label || protocol}</SelectValue>
-              </SelectTrigger>
-              <SelectContent>
-                {options.map(item => (
-                  <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              options={options.map(item => ({ value: item.value, label: item.value === 'chat_completions' ? t('OpenAI 兼容')
+                : item.value === 'responses' ? 'OpenAI Responses' : item.value === 'anthropic' ? t('Anthropic 兼容') : item.label }))}
+            />
+            <input id={PROTOCOL_ID} type='hidden' value={protocol} readOnly />
           </div>
           <div className='add-field'>
             <Label htmlFor={BASEURL_ID}>
@@ -578,14 +573,14 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
     if (balanceQuery) payload.balanceQuery = balanceQuery
     // 两个凭证字段互斥（后端也这么归一）：勾了无需鉴权就不带 apiKey 上去
     if (noAuth) payload.noAuth = true
-    else payload.keyGroups = readChannelGroups(createDraftId(context.presetKey))
+    else payload.keyGroups = channelGroupsPayload(readChannelGroups(createDraftId(context.presetKey)))
     context.setHint('')
     try {
       if (target && !noAuth) {
         const existing = await shared().wbProviders?.customRequest?.('GET', '/api/custom-providers') as {providers?:Array<{id:string;keyGroups?:KeyGroupDraft[]}>}
         const groups = existing.providers?.find(item => item.id === target.id)?.keyGroups || []
         payload.id = target.id
-        payload.keyGroups = [...groups.map(group => ({ ...group, apiKeys: [] })), ...readChannelGroups(createDraftId(context.presetKey))]
+        payload.keyGroups = channelGroupsPayload([...groups.map(group => ({ ...group, apiKeys: [] })), ...readChannelGroups(createDraftId(context.presetKey))])
       } else if (target && apiKey) payload.apiKey = apiKey
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', target ? noAuth ? '/api/accounts' : '/api/custom-providers/update' : '/api/custom-providers', payload,
@@ -640,7 +635,7 @@ async function submitExisting(context: FootContext): Promise<void> {
         const provider = result.providers?.find(item => item.id === providerId)
         if (!provider) throw new Error(t('渠道不存在'))
         payload.id = providerId
-        payload.keyGroups = [...(provider.keyGroups || []).map(group => ({ ...group, apiKeys: [] })), ...readChannelGroups(`append-channel-${providerId}`)]
+        payload.keyGroups = channelGroupsPayload([...(provider.keyGroups || []).map(group => ({ ...group, apiKeys: [] })), ...readChannelGroups(`append-channel-${providerId}`)])
       }
       const data = (await shared().wbProviders?.customRequest?.(
         'POST', noAuth ? '/api/accounts' : '/api/custom-providers/update', payload,

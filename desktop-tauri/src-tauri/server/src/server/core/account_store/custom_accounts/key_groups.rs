@@ -7,13 +7,79 @@ use crate::server::logging;
 use crate::server::core::account_store::read_rows;
 
 #[derive(Clone, Debug)]
+pub struct KeyEntry {
+    pub api_key: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountEdit {
+    pub account_id: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
 pub struct KeyGroup {
     pub id: String,
     pub name: String,
-    pub api_keys: Vec<String>,
+    pub key_entries: Vec<KeyEntry>,
     pub account_ids: Vec<String>,
+    pub account_edits: Vec<AccountEdit>,
     pub models: Vec<String>,
     pub enabled: bool,
+}
+
+fn optional_name(object: &serde_json::Map<String, Value>, field: &str) -> Result<Option<String>, String> {
+    object.get("name").map(|value| {
+        let name = value.as_str().ok_or_else(|| format!("{field}.name 必须是字符串"))?.trim();
+        if name.chars().count() > super::MAX_NAME_CHARS { return Err(format!("{field}.name 最多 {} 个字符", super::MAX_NAME_CHARS)); }
+        Ok(name.to_string())
+    }).transpose()
+}
+
+fn optional_enabled(object: &serde_json::Map<String, Value>, field: &str) -> Result<Option<bool>, String> {
+    object.get("enabled").map(|value| value.as_bool().ok_or_else(|| format!("{field}.enabled 必须是布尔值"))).transpose()
+}
+
+fn key_entries(object: &serde_json::Map<String, Value>) -> Result<Vec<KeyEntry>, String> {
+    let legacy = strings(object.get("apiKeys"), "apiKeys", super::MAX_API_KEY_LENGTH)?;
+    let Some(value) = object.get("keyEntries") else {
+        return Ok(legacy.into_iter().map(|api_key| KeyEntry { api_key, name: None, enabled: None }).collect());
+    };
+    if !legacy.is_empty() { return Err("apiKeys 与 keyEntries 不能同时提供 Key".into()); }
+    let values = value.as_array().ok_or("keyEntries 必须是数组")?;
+    if values.len() > 512 { return Err("keyEntries 最多 512 项".into()); }
+    let mut result = Vec::new();
+    for value in values {
+        let entry = value.as_object().ok_or("keyEntries 每项必须是对象")?;
+        let api_key = entry.get("apiKey").and_then(Value::as_str).ok_or("keyEntries.apiKey 必须是字符串")?.trim();
+        if api_key.chars().count() > super::MAX_API_KEY_LENGTH { return Err("keyEntries.apiKey 过长".into()); }
+        let name = optional_name(entry, "keyEntries")?.filter(|name| !name.is_empty());
+        let enabled = optional_enabled(entry, "keyEntries")?;
+        if api_key.is_empty() { continue; }
+        result.push(KeyEntry { api_key: api_key.to_string(), name, enabled });
+    }
+    Ok(result)
+}
+
+fn account_edits(object: &serde_json::Map<String, Value>, account_ids: &[String]) -> Result<Vec<AccountEdit>, String> {
+    let Some(value) = object.get("keys") else { return Ok(Vec::new()) };
+    let values = value.as_array().ok_or("keys 必须是数组")?;
+    if values.len() > 512 { return Err("keys 最多 512 项".into()); }
+    let mut used = HashSet::new();
+    let mut result = Vec::new();
+    for value in values {
+        let entry = value.as_object().ok_or("keys 每项必须是对象")?;
+        let id = entry.get("accountId").and_then(Value::as_str).ok_or("keys.accountId 必须是字符串")?.trim();
+        if !account_ids.iter().any(|account_id| account_id == id) { return Err("keys 只能修改该分组 accountIds 中保留的账号".into()); }
+        if !used.insert(id.to_string()) { return Err("keys 不能重复修改同一账号".into()); }
+        let name = optional_name(entry, "keys")?;
+        if name.as_ref().is_some_and(|name| name.is_empty()) { return Err("keys.name 备注名不能为空".into()); }
+        result.push(AccountEdit { account_id: id.to_string(), name, enabled: optional_enabled(entry, "keys")? });
+    }
+    Ok(result)
 }
 
 fn strings(value: Option<&Value>, field: &str, max_len: usize) -> Result<Vec<String>, String> {
@@ -44,10 +110,11 @@ pub fn parse_groups(value: &Value) -> Result<Vec<KeyGroup>, String> {
         if id.len() > 128 || !used_ids.insert(id.clone()) { return Err("Key 分组 ID 重复或过长".into()); }
         let name = object.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
         if name.chars().count() > 100 { return Err("Key 分组名称过长".into()); }
-        let api_keys = strings(object.get("apiKeys"), "apiKeys", super::MAX_API_KEY_LENGTH)?;
+        let key_entries = key_entries(object)?;
         let account_ids = strings(object.get("accountIds"), "accountIds", 128)?;
-        if api_keys.is_empty() && account_ids.is_empty() { return Err("每个 Key 分组至少需要一把 Key".into()); }
-        for key in &api_keys { if !used_keys.insert(key.clone()) { return Err("同一把 Key 不能属于多个分组".into()); } }
+        let account_edits = account_edits(object, &account_ids)?;
+        if key_entries.is_empty() && account_ids.is_empty() { return Err("每个 Key 分组至少需要一把 Key".into()); }
+        for entry in &key_entries { if !used_keys.insert(entry.api_key.clone()) { return Err("同一把 Key 不能重复或属于多个分组".into()); } }
         for id in &account_ids { if !used_accounts.insert(id.clone()) { return Err("同一账号不能属于多个分组".into()); } }
         if !object.contains_key("models") { return Err("每个 Key 分组必须显式选择 models".into()); }
         let models = strings(object.get("models"), "models", 128)?;
@@ -56,7 +123,7 @@ pub fn parse_groups(value: &Value) -> Result<Vec<KeyGroup>, String> {
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err("enabled 必须是布尔值".into()),
         };
-        result.push(KeyGroup { id, name, api_keys, account_ids, models, enabled });
+        result.push(KeyGroup { id, name, key_entries, account_ids, account_edits, models, enabled });
     }
     Ok(result)
 }
@@ -132,11 +199,22 @@ impl AccountStore {
             for id in &group.account_ids {
                 let record = existing.iter().find(|record| record.id() == id)
                     .ok_or_else(|| AccountStoreError::bad_request("分组引用的账号不存在或属于其他渠道"))?;
-                members.push(record.clone());
+                let mut record = record.clone();
+                if let Some(edit) = group.account_edits.iter().find(|edit| edit.account_id == *id) {
+                    if let Some(name) = &edit.name {
+                        if record.name() != *name {
+                            record.set("name", name.clone().into());
+                            record.set("nameCustom", true.into());
+                        }
+                    }
+                    if let Some(enabled) = edit.enabled { record.set("enabled", enabled.into()); }
+                }
+                members.push(record);
             }
-            for key in &group.api_keys {
-                if let Some(record) = existing.iter().find(|record| record.fields().get("apiKey").and_then(Value::as_str) == Some(key.as_str())) {
-                    members.push(record.clone());
+            for entry in &group.key_entries {
+                let key = &entry.api_key;
+                let mut record = if let Some(record) = existing.iter().find(|record| record.fields().get("apiKey").and_then(Value::as_str) == Some(key.as_str())) {
+                    record.clone()
                 } else {
                     let id = identity::new_id(provider, key).map_err(AccountStoreError::bad_request)?;
                     if self.with_conn(&guard, |conn| sql::load_by_id(conn, &id))?.is_some() {
@@ -148,7 +226,10 @@ impl AccountStore {
                     let mut fields = serde_json::Map::new();
                     fields.insert("id".into(), id.into());
                     fields.insert("provider".into(), provider.into());
-                    fields.insert("name".into(), format!("{} · {}", if group.name.is_empty() { &group.id } else { &group.name }, token_tail_of(key)).into());
+                    let tail = token_tail_of(key);
+                    let label = if group.name.is_empty() { &group.id } else { &group.name };
+                    let label = super::truncate_chars(label, super::MAX_NAME_CHARS.saturating_sub(tail.chars().count() + 3));
+                    fields.insert("name".into(), format!("{label} · {tail}").into());
                     fields.insert("apiKey".into(), key.clone().into());
                     fields.insert("tokenTail".into(), token_tail_of(key).into());
                     fields.insert("priority".into(), priority.into());
@@ -160,8 +241,16 @@ impl AccountStore {
                         super::normalize_balance_query_patch(&mut normalized, query).map_err(AccountStoreError::bad_request)?;
                         fields.insert("balanceQuery".into(), Value::Object(normalized));
                     }
-                    members.push(StoredAccount::from_map(fields));
+                    StoredAccount::from_map(fields)
+                };
+                if let Some(name) = &entry.name {
+                    if record.name() != *name {
+                        record.set("name", name.clone().into());
+                        record.set("nameCustom", true.into());
+                    }
                 }
+                if let Some(enabled) = entry.enabled { record.set("enabled", enabled.into()); }
+                members.push(record);
             }
             for mut record in members {
                 if !used.insert(record.id().to_string()) { return Err(AccountStoreError::bad_request("同一把 Key 不能重复或属于多个分组")); }
@@ -205,7 +294,7 @@ impl AccountStore {
                 });
             if let Some(ids) = groups[index].get_mut("accountIds").and_then(Value::as_array_mut) { ids.push(record.id().into()); }
             if let Some(keys) = groups[index].get_mut("keys").and_then(Value::as_array_mut) {
-                keys.push(json!({"accountId":record.id(),"tail":value.get("tokenTail"),"name":record.name()}));
+                keys.push(json!({"accountId":record.id(),"tail":value.get("tokenTail"),"name":record.name(),"enabled":record.enabled()}));
             }
         }
         groups
@@ -295,5 +384,137 @@ mod tests {
         let records = store.with_conn(&guard, |conn| load_channel_accounts(conn, "custom-a")).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].to_value(), original);
+    }
+
+    fn records(store: &AccountStore) -> Vec<Value> {
+        let guard = store.guard();
+        store.with_conn(&guard, |conn| load_channel_accounts(conn, "custom-a")).unwrap()
+            .into_iter().map(|record| record.to_value()).collect()
+    }
+
+    #[test]
+    fn new_key_entries_persist_names_and_disabled_sql_projection() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-entry-metadata");
+        let store = AccountStore::with_db(Some(db.clone()));
+        let groups = parse_groups(&json!([{"id":"g", "name":"Group", "models":["m"], "keyEntries":[
+            {"apiKey":"  credential-a-123456789  ","name":"  First account  ","enabled":false},
+            {"apiKey":"credential-b-987654321","name":"Second account"},
+            {"apiKey":"   ","name":"Empty draft","enabled":false}
+        ]}])).expect("named key entries must be accepted");
+        let public = store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        let saved = records(&store);
+        assert_eq!(saved.len(), 2, "Blank rows must not create credentialless accounts");
+        assert_eq!(saved[0]["apiKey"], "credential-a-123456789");
+        assert_eq!(saved[0]["name"], "First account");
+        assert_eq!(saved[0]["nameCustom"], true);
+        assert_eq!(saved[0]["enabled"], false);
+        assert_eq!(saved[1]["name"], "Second account");
+        assert_eq!(saved[1]["enabled"], true);
+        let disabled: i64 = db.with(|conn| conn.query_row("SELECT enabled FROM accounts WHERE id=?1", [saved[0]["id"].as_str().unwrap()], |row| row.get(0))).unwrap().unwrap();
+        assert_eq!(disabled, 0, "SQL enabled projection must agree with the stored account");
+        let groups = store.custom_key_groups_public("custom-a");
+        assert_eq!(groups[0]["keys"][0]["enabled"], false);
+        assert_eq!(groups[0]["keys"][1]["enabled"], true);
+        for value in [json!(public), json!(groups)] {
+            let serialized = value.to_string();
+            assert!(!serialized.contains("credential-a-123456789"));
+            assert!(!serialized.contains("apiKey"));
+        }
+    }
+
+    #[test]
+    fn legacy_append_preserves_existing_account_name_enabled_and_other_fields() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-entry-legacy-append");
+        let old = json!({"id":"old","provider":"custom-a","apiKey":"credential-old","name":"Original",
+            "enabled":false,"priority":1,"proxy":{"source":"direct"},"unknown":"keep",
+            "keyGroup":{"id":"g","name":"Group","models":["m"],"enabled":true}});
+        db.with(|conn| sql::put(conn, &StoredAccount::from_value(old.clone()).unwrap())).unwrap().unwrap();
+        let store = AccountStore::with_db(Some(db));
+        let groups = parse_groups(&json!([{"id":"g","name":"Group","models":["m"],
+            "accountIds":["old"],"apiKeys":["credential-new"]}])).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        let saved = records(&store);
+        let original = saved.iter().find(|account| account["id"] == "old").unwrap();
+        for field in ["id","apiKey","name","enabled","priority","proxy","unknown","keyGroup"] {
+            assert_eq!(original[field], old[field], "Append must preserve {field}");
+        }
+        assert_eq!(saved.len(), 2);
+    }
+
+    #[test]
+    fn retained_keys_apply_only_explicit_name_and_enabled_edits() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-entry-existing-edits");
+        let old = json!({"id":"old","provider":"custom-a","apiKey":"credential-old","name":"Original","enabled":false,"priority":1,"unknown":"keep"});
+        db.with(|conn| sql::put(conn, &StoredAccount::from_value(old).unwrap())).unwrap().unwrap();
+        let store = AccountStore::with_db(Some(db));
+        let groups = parse_groups(&json!([{"id":"g","models":["m"],"accountIds":["old"],
+            "keys":[{"accountId":"old","name":"  Renamed  "}]}])).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        assert_eq!(records(&store)[0]["name"], "Renamed");
+        assert_eq!(records(&store)[0]["nameCustom"], true);
+        assert_eq!(records(&store)[0]["enabled"], false);
+        let groups = parse_groups(&json!([{"id":"g","models":["m"],"accountIds":["old"],
+            "keys":[{"accountId":"old","enabled":true}]}])).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        assert_eq!(records(&store)[0]["name"], "Renamed");
+        assert_eq!(records(&store)[0]["enabled"], true);
+        assert_eq!(records(&store)[0]["unknown"], "keep");
+    }
+
+    #[test]
+    fn key_entries_reject_conflicting_or_duplicate_credentials() {
+        assert!(parse_groups(&json!([{"models":["m"],"apiKeys":["a"],"keyEntries":[{"apiKey":"b","name":"Wrong key"}]}])).is_err(), "Conflicting key representations must not silently drop metadata");
+        assert!(parse_groups(&json!([{"models":["m"],"accountIds":["old"],"keyEntries":[{"apiKey":"a","name":"First"},{"apiKey":" a ","name":"Second"}]}])).is_err(), "Duplicate credential rows must not arbitrarily select a name");
+        assert!(parse_groups(&json!([
+            {"id":"a","models":["m"],"accountIds":["old"],"keyEntries":[{"apiKey":"a"}]},
+            {"id":"b","models":["m"],"accountIds":["other"],"keyEntries":[{"apiKey":"a"}]}
+        ])).is_err(), "A key cannot belong to multiple groups");
+    }
+
+    #[test]
+    fn key_metadata_validates_types_lengths_and_retained_references() {
+        for entries in [json!({}), json!([{"apiKey":123}]), json!([{"apiKey":"a","name":true}]),
+            json!([{"apiKey":"a","name":"字".repeat(101)}]), json!([{"apiKey":"a","enabled":"false"}]),
+            json!([{"apiKey":"a".repeat(super::super::MAX_API_KEY_LENGTH + 1)}])] {
+            assert!(parse_groups(&json!([{"accountIds":["old"],"models":[],"keyEntries":entries}])).is_err(), "Invalid new key metadata must be rejected");
+        }
+        for keys in [json!({}), json!([{"accountId":"missing","name":"Rename"}]),
+            json!([{"accountId":"old","name":true}]), json!([{"accountId":"old","name":"字".repeat(101)}]),
+            json!([{"accountId":"old","name":"  "}]), json!([{"accountId":"old","enabled":null}]), json!([{"accountId":"old"},{"accountId":"old"}])] {
+            assert!(parse_groups(&json!([{"accountIds":["old"],"models":[],"keys":keys}])).is_err(), "Invalid retained metadata must not be ignored");
+        }
+    }
+
+    #[test]
+    fn blank_entry_name_defaults_within_account_name_limit() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-entry-default-name");
+        let store = AccountStore::with_db(Some(db));
+        let groups = parse_groups(&json!([{"id":"g","name":"字".repeat(100),"models":[],
+            "keyEntries":[{"apiKey":"credential-default-123456789","name":"  "}]}])).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        let saved = records(&store);
+        let name = saved[0]["name"].as_str().unwrap();
+        assert!(!name.is_empty(), "Blank new names use a readable generated default");
+        assert!(name.chars().count() <= 100, "Generated names obey the same limit as explicit names");
+        assert!(name.ends_with("6789"), "Default names retain a credential summary");
+        assert!(saved[0].get("nameCustom").is_none());
+    }
+
+    #[test]
+    fn sqlite_failure_rolls_back_removals_and_metadata_changes() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-entry-transaction-rollback");
+        let old = json!({"id":"old","provider":"custom-a","apiKey":"credential-old","name":"Original","enabled":true,"priority":1});
+        let removed = json!({"id":"removed","provider":"custom-a","apiKey":"credential-removed","name":"Keep on failure","enabled":true,"priority":2});
+        db.with(|conn| {
+            sql::put(conn, &StoredAccount::from_value(old.clone()).unwrap())?;
+            sql::put(conn, &StoredAccount::from_value(removed.clone()).unwrap())?;
+            conn.execute_batch("CREATE TRIGGER reject_new_key BEFORE INSERT ON accounts WHEN NEW.id NOT IN ('old','removed') BEGIN SELECT RAISE(ABORT,'test write failure'); END;")
+        }).unwrap().unwrap();
+        let store = AccountStore::with_db(Some(db));
+        let groups = parse_groups(&json!([{"id":"g","models":["m"],"accountIds":["old"],
+            "keys":[{"accountId":"old","name":"Must roll back","enabled":false}],
+            "keyEntries":[{"apiKey":"credential-new","name":"New"}]}])).unwrap();
+        assert!(store.save_custom_key_groups("custom-a", &groups, &json!({})).is_err());
+        assert_eq!(records(&store), vec![old, removed], "A failing later insert must roll back earlier deletion and updates");
     }
 }

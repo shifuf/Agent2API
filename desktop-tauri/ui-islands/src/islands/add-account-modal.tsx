@@ -256,7 +256,7 @@ function AddAccountFormContent({
       scope={`${state.provider}:${state.providerHint}:${state.presetKey}:${state.showToken}`}>
     {({ hostRef, activeId, ...handlers }) => <DialogContent keepMounted overlayForceRender
       data-channel-dialog data-panel-open={Boolean(activeId)} {...handlers}
-      className='acct-settings-dialog acct-add-form-dialog'>
+      className={`acct-settings-dialog acct-add-form-dialog${isCustom ? ' channel-account-dialog' : ''}`}>
       <DialogHeader className='acct-dlg-header'>
         <ProviderMark provider={state.provider} label={customLabel || providerLabel} />
         <div className='acct-dlg-identity'>

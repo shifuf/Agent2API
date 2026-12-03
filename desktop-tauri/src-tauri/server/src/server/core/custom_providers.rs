@@ -199,7 +199,14 @@ pub const BALANCE_SCHEMES: &[&str] = &[
 
 /// 拉取上游模型清单的总超时（毫秒）。清单接口是一次性的管理动作，
 /// 不参与对话转发的长连接口径（egress 的 read_timeout 是给 SSE 的）。
-const FETCH_MODELS_TIMEOUT_MS: u64 = 15_000;
+pub(crate) const FETCH_MODELS_TIMEOUT_MS: u64 = 10_000;
+const FETCH_MODELS_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn model_fetch_timeout() -> crate::server::errors::GatewayError {
+    crate::server::errors::GatewayError::with_status(
+        504, "获取模型超时（10 秒）：上游未及时返回完整模型列表，请稍后重试或检查上游地址与代理。",
+    ).with_code("model_fetch_timeout")
+}
 
 /// 读全量条目（容错：非数组 / 坏条目一律丢弃）。
 ///
@@ -1119,15 +1126,42 @@ pub(crate) async fn fetch_models_with_options(
     proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
     user_agent: &str,
 ) -> Result<Vec<String>, String> {
+    fetch_models_with_options_budget(protocol, base_url, api_key, proxy, user_agent)
+        .await.map_err(|error| error.message)
+}
+
+pub(crate) async fn fetch_models_with_options_budget(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
+    user_agent: &str,
+) -> Result<Vec<String>, crate::server::errors::GatewayError> {
+    match tokio::time::timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS),
+        fetch_models_response(protocol, base_url, api_key, proxy, user_agent)).await {
+        Ok(result) => result.map_err(|message| crate::server::errors::GatewayError::with_status(502, message)),
+        Err(_) => Err(model_fetch_timeout()),
+    }
+}
+
+async fn fetch_models_response(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
+    user_agent: &str,
+) -> Result<Vec<String>, String> {
     if !valid_protocol(protocol) { return Err("不支持的协议".into()); }
     let base_url = normalize_base_url(base_url)?;
     let url = if protocol == PROTOCOL_ANTHROPIC && !base_url.ends_with("/v1") {
         format!("{base_url}/v1/models")
     } else { format!("{base_url}/models") };
-    let client = egress::client_for(proxy);
-    let mut builder = client
-        .get(&url)
-        .timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS));
+    // Constructing an uncached proxy client can perform synchronous work. Keep
+    // it off the runtime worker so the encompassing deadline remains pollable.
+    let proxy = proxy.cloned();
+    let client = tokio::task::spawn_blocking(move || egress::client_for(proxy.as_ref()))
+        .await.map_err(|error| format!("模型列表请求准备失败: {error}"))?;
+    let mut builder = client.get(&url);
     // 凭证为空（无需鉴权的账号）时**一个鉴权头都不发**：空 Bearer 对严格的上游
     // 等同凭证错误，与「这家不要凭证」的语义正好相反（见函数头的说明）
     let api_key = api_key.trim();
@@ -1140,7 +1174,7 @@ pub(crate) async fn fetch_models_with_options(
             builder.header("Authorization", format!("Bearer {api_key}"))
         };
     }
-    let response = crate::server::core::user_agent::AccountRequest::with_user_agent(
+    let mut response = crate::server::core::user_agent::AccountRequest::with_user_agent(
         builder, user_agent,
     ).send().await.map_err(|error| {
         format!(
@@ -1155,7 +1189,16 @@ pub(crate) async fn fetch_models_with_options(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let text = response.text().await.unwrap_or_default();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        format!("读取上游模型列表失败（请求地址：{url}）: {}", egress::describe_error_detail(&error))
+    })? {
+        if chunk.len() > FETCH_MODELS_MAX_BYTES.saturating_sub(bytes.len()) {
+            return Err(format!("模型列表响应超过 8 MiB 上限（请求地址：{url}），请检查上游是否返回了异常正文"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     let text = if api_key.is_empty() { text } else { text.replace(api_key, "[redacted]") };
     let is_html = crate::server::core::auth_http::looks_like_html(&content_type, &text);
     if !response_ok(status) {

@@ -24,6 +24,25 @@
 [data-channel-dialog] .channel-panel-list { flex: 1; min-height: 0; overflow: auto; }
 [data-channel-dialog] .channel-panel-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
 [data-channel-dialog] .channel-group-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+/* Magpie's compact account rows: names stay beside their credential. */
+.channel-account-editor { display: flex; flex-direction: column; min-width: 0; gap: 12px; }
+.channel-editor-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.channel-account-group { border: 1px solid var(--hairline); border-radius: var(--radius-md); overflow: hidden; }
+.channel-account-group-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--hairline); background: var(--surface-2); }
+.channel-account-group-head[hidden] { display: none; }
+.channel-account-group-head [data-slot='input'] { min-width: 0; flex: 1; }
+.channel-key-row { display: grid; grid-template-columns: 18px minmax(100px, 1fr) minmax(140px, 1.5fr) auto; align-items: center; gap: 8px; padding: 8px 10px; }
+.channel-key-row + .channel-key-row { border-top: 1px solid var(--hairline); }
+.channel-key-row [data-slot='input'] { width: 100%; min-width: 0; height: 28px; }
+.channel-key-mask { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-3); font-size: 11px; }
+.channel-account-add { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 5px 8px; border-top: 1px solid var(--hairline); }
+.channel-account-editor .channel-model-row { border-style: solid; font-size: 12px; }
+.channel-account-editor .channel-model-preview code { border: 1px solid var(--hairline); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--primary); }
+@media (max-width: 480px) {
+  .channel-key-row { grid-template-columns: 18px minmax(68px, 1fr) minmax(90px, 1.25fr) auto; gap: 5px; padding: 8px; }
+  .channel-key-row button { padding-left: 5px; padding-right: 5px; font-size: 11px; }
+}
 @media (max-width: 900px) {
   .channel-dialog-sidebar { width: 155px; }
   .channel-dialog[data-panel-open='true'] .channel-dialog-workspace { flex-direction: column; }

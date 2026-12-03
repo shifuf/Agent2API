@@ -40,7 +40,7 @@ export function RoutingModelPicker({ choices, selected, onChange, disabled = fal
         placeholder={t('搜索模型')} aria-label={t('搜索模型')} onChange={event => setModelSearch(event.currentTarget.value)} /></div>
     </div>
     <div className='routing-picker-caption'><span>{t('仅显示已登录、有账号且已获取模型的来源。')}</span><span>{t('{n} 个模型', { n: models.length })}</span></div>
-    <div className='routing-model-choice-list routing-picker-list'>
+    <div className='routing-model-choice-list routing-picker-list' tabIndex={0} aria-label={t('可选上游模型')}>
       {models.map(choice => {
         const key = routeModelKey(choice), checked = picked.has(key)
         return <label key={key} className='routing-group-picker-row routing-choice-row' data-checked={checked ? '' : undefined}>

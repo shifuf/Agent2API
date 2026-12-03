@@ -37,6 +37,9 @@ pub const QUOTA_LIMIT_CODE: i64 = 6004;
 pub struct GatewayError {
     pub message: String,
     pub(crate) retry_forbidden: bool,
+    /// Candidate switching is blocked, but the resolved policy may still allow
+    /// a budgeted resend to the exact same account. Internal, never serialized.
+    pub(crate) routing_retry_same_account: bool,
     pub status_code: i32,
     pub upstream_code: Option<i64>,
     pub code: Option<String>,
@@ -72,6 +75,7 @@ impl GatewayError {
         Self {
             message: message.into(),
             retry_forbidden: false,
+            routing_retry_same_account: false,
             status_code: 500,
             upstream_code: None,
             code: None,
@@ -90,6 +94,7 @@ impl GatewayError {
         Self {
             message: message.into(),
             retry_forbidden: false,
+            routing_retry_same_account: false,
             status_code: status,
             upstream_code: None,
             code: None,

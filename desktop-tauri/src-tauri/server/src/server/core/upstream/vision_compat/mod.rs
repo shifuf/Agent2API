@@ -87,11 +87,11 @@ pub(super) async fn before_target(service: &UpstreamService, ctx: &ProviderConte
 pub(super) async fn forward(service: &UpstreamService, ctx: ProviderContext<'_>, slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard) -> Result<ForwardOutcome, GatewayError> {
     if ctx.vision.is_none() {
-        return super::provider_loop::forward_with_providers(service, ctx, slot, connections).await;
+        return Box::pin(super::provider_loop::forward_with_providers(service, ctx, slot, connections)).await;
     }
     ctx.telemetry.set_vision_enabled(true);
     let mut provisional_slot = None;
-    let result = super::provider_loop::forward_with_providers(service, ctx.clone(), &mut provisional_slot, connections).await;
+    let result = Box::pin(super::provider_loop::forward_with_providers(service, ctx.clone(), &mut provisional_slot, connections)).await;
     let result = match result {
         Ok(outcome) if ctx.telemetry.vision_enabled() && ctx.vision.as_ref().is_some_and(|vision| !vision.triggered.load(Ordering::Acquire))
             && !matches!(&outcome, ForwardOutcome::Native(response)

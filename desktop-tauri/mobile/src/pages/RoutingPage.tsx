@@ -9,6 +9,7 @@ import { RoutingGroupOptions, RoutingMemberOptions } from '../../../ui-islands/s
 import { RoutingMemberDialog, RoutingMemberAccounts } from '../../../ui-islands/src/islands/routing-group-dialogs'
 import { RoutingGroupForm } from '../../../ui-islands/src/islands/routing-group-form'
 import { RoutingCreateDialog } from '../../../ui-islands/src/islands/routing-create-dialog'
+import { RoutingHealthDialog } from '../../../ui-islands/src/islands/routing-health-dialog'
 import { RoutingChoiceBrand, RoutingModelRate } from '../../../ui-islands/src/islands/routing-model-source'
 import type { RouteGroup, RoutingWorkspace } from '../../../ui-islands/src/islands/routing-types'
 import { RoutingPreviewPanel } from '../../../ui-islands/src/islands/routing-preview-panel'
@@ -23,6 +24,7 @@ const visionApi: VisionApi = (method, path, body) => apiCall(path, { method, bod
 export function RoutingPage() {
   const [workspace, setWorkspace] = React.useState<RoutingWorkspace | null>(null)
   const [creating, setCreating] = React.useState(false)
+  const [healthOpen, setHealthOpen] = React.useState(false)
   const [view, setView] = React.useState('')
   const [dialog, setDialog] = React.useState<'add' | string | null>(null)
   const refresh = React.useCallback(() => { void fetchRoutingWorkspace().then(setWorkspace).catch(error => store.toast(String(error), 'err')) }, [])
@@ -38,6 +40,7 @@ export function RoutingPage() {
   const mutate = (patch: Partial<RouteGroup>) => editor.update(next => Object.assign(next, patch))
   const member = group?.members.find(item => item.id === dialog)
   return <div className='routing-magpie-mobile'>
+    <div className='routing-magpie-toolbar'><Button variant='outline' size='sm' onClick={() => setHealthOpen(true)}>{t('渠道冻结')}</Button></div>
     {!group ? <><TitleRouteSettings api={titleRoutesApi} /><VisionAssistSettings api={visionApi} /></> : null}
     {!group ? <RoutingGroupsDashboard editor={editor} onOpen={open} onCreate={() => setCreating(true)} /> : <section className='routing-magpie-mobile-editor' data-mobile-routing-editor>
       <div className='routing-magpie-toolbar'><Button variant='outline' onClick={() => setView('')}>{t('返回路由组')}</Button>
@@ -71,5 +74,6 @@ export function RoutingPage() {
       groups={Object.values(editor.drafts).filter(draft => draft.baseline).map(draft => draft.group)} currentId={group.id} routeKind={group.kind || 'chat'}
       onAdd={members => editor.update(next => next.members.push(...members))} onClose={() => setDialog(null)} /> : null}
     {member ? <RoutingMemberAccounts member={member} accounts={accounts} onSave={ids => editor.update(next => { const row = next.members.find(item => item.id === member.id); if (row) row.accounts = ids })} onClose={() => setDialog(null)} /> : null}
+    {healthOpen ? <RoutingHealthDialog model={group?.model} onClose={() => { setHealthOpen(false); refresh() }} /> : null}
   </div>
 }
