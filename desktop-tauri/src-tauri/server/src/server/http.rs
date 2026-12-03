@@ -1083,8 +1083,12 @@ pub fn panel_router(state: ServerState) -> Router {
                 // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
                 // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
                 // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
-                if let Some(response) = panel_boot_redirect(&request) {
-                    return response;
+                if let Some(location) = panel_boot_login_location(&request) {
+                    match panel_auth_for_request().await {
+                        Ok(true) => return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response(),
+                        Ok(false) => {},
+                        Err(response) => return response,
+                    }
                 }
                 if let Some(dir) = ui_dir {
                     super::static_files::serve(request, dir).await
@@ -1276,7 +1280,7 @@ async fn cors_gateway(request: Request, next: Next) -> Response {
 /// 正确的头（shim 从 localStorage 取），由它自己判真正是否登录。
 /// 这个标记是**一次性**的：登录页跳过来时自己带上，服务端不记任何状态 ——
 /// 恶意方带这个参数只是拿到一张 index.html，`/api/*` 的准入一步都没放松。
-fn panel_boot_redirect(request: &Request) -> Option<Response> {
+fn panel_boot_login_location(request: &Request) -> Option<&'static str> {
     // 只拦面板首页本身：静态资源（app.js / ui.css / i18n/*）与登录页必须照常出，
     // 否则登录页会白屏，首页也永远加载不完。
     //
@@ -1299,9 +1303,6 @@ fn panel_boot_redirect(request: &Request) -> Option<Response> {
     //     `x-api-key`），而顶层导航带不了自定义头 —— 在这里判「没会话」会把
     //     它们全推去登录页，而登录页的会话探测同样不带 Key，等于把人锁在外面。
     //     那种形态下的 401 走的是下面「未注册闸门」分支，本来就不记日志。
-    if !crate::server::access::panel_auth_enabled() {
-        return None;
-    }
     if crate::server::access::session_valid(request.headers()) {
         return None;
     }
@@ -1316,8 +1317,14 @@ fn panel_boot_redirect(request: &Request) -> Option<Response> {
     // 302（不是 301）：浏览器不缓存这次判定 —— 登录之后同一个地址必须立刻能进面板。
     // 手机端带上 `next=/m`，登录页据此回到手机面板而不是桌面面板
     // （白名单校验在 login.html 的 postLoginTarget 里）。
-    let location = if is_mobile { "/login?next=%2Fm" } else { "/login" };
-    Some((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
+    Some(if is_mobile { "/login?next=%2Fm" } else { "/login" })
+}
+
+// The administrator record shares SQLite's connection with background writers.
+// A busy database must not park an HTTP worker during normal panel navigation.
+async fn panel_auth_for_request() -> Result<bool, Response> {
+    tokio::task::spawn_blocking(crate::server::access::panel_auth_enabled).await
+        .map_err(|_| errors::management_error(503, "暂时无法检查管理员状态，请重试"))
 }
 
 /// 写入三个 CORS 头 + 一个 Private Network Access 许可（值固定，不会失败；
@@ -1377,7 +1384,10 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     }
 
     // 管理员会话与不受限 Key 都可以准入管理面；模型入口仍单独校验所选 Key。
-    let panel_auth = crate::server::access::panel_auth_enabled();
+    let panel_auth = match panel_auth_for_request().await {
+        Ok(enabled) => enabled,
+        Err(response) => return response,
+    };
     if panel_auth && path.starts_with("/api/") {
         if panel_session {
             return next.run(request).await;

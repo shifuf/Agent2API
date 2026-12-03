@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::TaskState;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Run {
     started_at: i64,
@@ -20,7 +20,7 @@ pub(super) enum Status {
     Interrupted,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Trigger {
     Manual,

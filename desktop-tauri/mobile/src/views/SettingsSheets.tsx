@@ -456,21 +456,27 @@ const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
 export function LogsSheet({ onClose }: { onClose: () => void }) {
   const [level, setLevel] = useState<LogLevelFilter>('all')
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [refresh, setRefresh] = useState(0)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [debugMode, setDebugMode] = useState(false)
 
-  const load = async (lvl = level) => {
-    try {
-      const page = await fetchLogs({ level: lvl, limit: 60 })
-      setLogs(page.entries || [])
-    } catch {
-      /* ignore */
-    }
-  }
-
   useEffect(() => {
-    void load(level)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [level])
+    const controller = new AbortController()
+    setLoading(true)
+    setError('')
+    fetchLogs({ level, limit: 60 }, controller.signal)
+      .then(page => {
+        if (!controller.signal.aborted) setLogs(page.entries || [])
+      })
+      .catch(reason => {
+        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason))
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [level, refresh])
 
   useEffect(() => {
     fetchDebugMode()
@@ -514,18 +520,22 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <button
             type='button'
             className='fc-btn is-sm is-pill'
-            onClick={() => void load()}
+            onClick={() => setRefresh(value => value + 1)}
           >
             刷新
           </button>
-          {logs.length > 0 ? (
+          {!loading && !error && logs.length > 0 ? (
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
               onClick={async () => {
-                await clearLogs().catch(() => {})
-                setLogs([])
-                store.toast('已清空运行日志', 'success')
+                try {
+                  await clearLogs()
+                  setRefresh(value => value + 1)
+                  store.toast('已清空运行日志', 'success')
+                } catch (reason) {
+                  store.toast(reason instanceof Error ? reason.message : String(reason), 'danger')
+                }
               }}
             >
               清空
@@ -534,7 +544,11 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
         </>
       }
     >
-      {logs.length === 0 ? (
+      {loading ? (
+        <EmptyBlock icon='terminal' title='正在加载日志…' />
+      ) : error ? (
+        <EmptyBlock icon='terminal' title='读取日志失败' description={error} />
+      ) : logs.length === 0 ? (
         <EmptyBlock icon='terminal' title='暂无运行日志' />
       ) : (
         logs.map((entry, idx) => {

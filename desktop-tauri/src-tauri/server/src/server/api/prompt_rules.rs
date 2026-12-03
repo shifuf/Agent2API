@@ -111,7 +111,14 @@ struct PreviewSettings {
 
 pub async fn preview_settings(headers: HeaderMap, body: Bytes) -> Response {
     if !crate::server::access::session_valid(&headers) { return errors::management_error(403, "需要管理员登录"); }
-    let payload = match parse_body(&body).and_then(|value| serde_json::from_value::<PreviewSettings>(value)
+    match tokio::task::spawn_blocking(move || preview(&body)).await {
+        Ok(response) => response,
+        Err(error) => errors::management_error(500, error.to_string()),
+    }
+}
+
+fn preview(body: &[u8]) -> Response {
+    let payload = match parse_body(body).and_then(|value| serde_json::from_value::<PreviewSettings>(value)
         .map_err(|error| GatewayError::bad_request(format!("命中测试内容不完整：{error}")))) {
         Ok(payload) => payload,
         Err(error) => return errors::management_error(error.status_code, error.message),

@@ -79,7 +79,7 @@ pub fn init_file_sink() {
 /// 路径由 `Db` 唯一持有，日志库只是它的一个使用者。
 /// 接 `Option<Db>` 是因为 `ServerState::bootstrap` 手里就是 `Option<Db>`
 /// （库打不开时仍要能启动）：`None` 时日志库照常装起来，但写入静默丢弃、
-/// 读取返回空 —— 降级细节见 `LogStore` 各方法的说明。
+/// 日志列表会报告数据库不可用。
 ///
 /// 保留天数走**回调**（每次裁剪时动态取 `config::retention_settings()`）：
 /// 于是设置页改完天数，下一次写日志 / 显式 prune 就生效，不需要重启进程

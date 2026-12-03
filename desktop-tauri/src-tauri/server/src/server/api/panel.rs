@@ -288,6 +288,11 @@ fn issue_response(session: access::IssuedSession, tokens_in_body: bool) -> Respo
 ///
 /// 挂 public：打开登录页时用户还没有任何凭证。
 pub async fn panel_status(State(state): State<ServerState>) -> Response {
+    tokio::task::spawn_blocking(move || panel_status_sync(&state)).await
+        .unwrap_or_else(|_| management_error(503, "暂时无法读取面板状态，请重试"))
+}
+
+fn panel_status_sync(state: &ServerState) -> Response {
     let current = config::current();
     let enabled = current.captcha_enabled(state.local_panel);
     let oauth = crate::server::core::panel_oauth::PanelOauthSettings::from_raw(current.raw()).public_status_json();
@@ -295,7 +300,7 @@ pub async fn panel_status(State(state): State<ServerState>) -> Response {
         let mut status = config::captcha::CaptchaSettings::from_config(&current).public_json(enabled);
         status["registered"] = serde_json::json!(access::admin_registered());
         status["oauth"] = oauth;
-        status["oauthProviders"] = super::panel_oauth::providers(&state);
+        status["oauthProviders"] = super::panel_oauth::providers(state);
         return ok_json(status);
     }
     let settings = match panel_turnstile::load(state.db()) {
@@ -305,7 +310,7 @@ pub async fn panel_status(State(state): State<ServerState>) -> Response {
     };
     ok_json(serde_json::json!({
         "registered": access::admin_registered(),
-        "oauthProviders":super::panel_oauth::providers(&state),
+        "oauthProviders":super::panel_oauth::providers(state),
         "oauth": oauth,
         "turnstileWidgetOrigin": settings.widget_origin,
         "captchaEnabled":enabled, "captchaProvider":settings.provider, "turnstileSiteKey":if enabled && settings.provider == Provider::Turnstile {Some(settings.site_key)} else {None},
@@ -486,14 +491,17 @@ pub async fn panel_change_password(headers: HeaderMap, body: Bytes) -> Response 
 ///
 /// 只回用户名与「是否由环境变量播种」这类展示信息，**绝不回哈希**。
 pub async fn panel_account() -> Response {
-    let Some(username) = access::admin_username() else {
+    let Ok(username) = tokio::task::spawn_blocking(access::admin_username).await else {
+        return management_error(503, "暂时无法读取管理员账号，请重试");
+    };
+    let Some(username) = username else {
         return ok_json(serde_json::json!({ "registered": false }));
     };
     ok_json(serde_json::json!({
         "registered": true,
         "username": username,
         // 环境变量只在首次播种时参与；库里有记录就完全以库为准（改密码有效）
-        "loginEnabled": access::panel_auth_enabled(),
+        "loginEnabled": true,
     }))
 }
 

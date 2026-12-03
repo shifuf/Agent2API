@@ -52,7 +52,7 @@ pub(crate) mod calendar;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,7 @@ enum FailureBackoff {
     UpstreamOnly,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TaskState {
     pub last_attempt_at: i64,
@@ -175,16 +175,21 @@ fn database() -> Result<&'static Db, String> {
 }
 
 pub fn read(key: &str) -> Result<TaskState, String> {
-    Ok(read_all()?.get(key).cloned().unwrap_or_default())
+    Ok(snapshot()?.get(key).cloned().unwrap_or_default())
 }
 
 pub fn read_all() -> Result<HashMap<String, TaskState>, String> {
+    snapshot().map(Arc::unwrap_or_clone)
+}
+
+pub(super) fn snapshot() -> Result<Arc<HashMap<String, TaskState>>, String> {
     let mut states = storage::read_all()?;
     let now = logging::now_ms();
-    for (key,state) in &mut states {
-        if maintenance_history::expired(state,now) {
-            *state=change(key,|current|maintenance_history::recover(current,logging::now_ms()))?;
-        }
+    let expired: Vec<_> = states.iter().filter(|(_, state)| maintenance_history::expired(state, now))
+        .map(|(key, _)| key.clone()).collect();
+    for key in expired {
+        let current = change(&key, |state| maintenance_history::recover(state, logging::now_ms()))?;
+        Arc::make_mut(&mut states).insert(key, current);
     }
     Ok(states)
 }

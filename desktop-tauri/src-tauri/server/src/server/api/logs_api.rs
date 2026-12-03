@@ -142,16 +142,17 @@ pub async fn query_logs(State(state): State<ServerState>, Query(params): Query<P
 
     let query = match log_query(&params) { Ok(query) => query, Err(response) => return response };
     let result = tokio::task::spawn_blocking(move || {
-        let mut result = store.query(&query);
+        let mut result = store.query(&query)?;
         for entry in &mut result.entries { fill_usage_context(state.store(), entry); }
         for group in &mut result.groups {
             fill_usage_context(state.store(), &mut group.entry);
             for entry in &mut group.entries { fill_usage_context(state.store(), entry); }
         }
-        result
+        Some(result)
     }).await;
     let result = match result {
-        Ok(value) => value,
+        Ok(Some(value)) => value,
+        Ok(None) => return crate::server::errors::management_error(503, "无法读取运行日志数据库，请重试"),
         Err(error) => {
             logging::log("[Logs]", &format!("❌ 日志查询任务失败: {error}"));
             return crate::server::errors::management_error(500, "日志查询失败");

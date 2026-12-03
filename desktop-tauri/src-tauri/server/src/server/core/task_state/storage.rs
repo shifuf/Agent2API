@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
 
-use super::{database, TaskState};
+use super::{database, Db, TaskState};
 use crate::server::logging;
 
 const KV_KEY: &str = "backgroundTaskState";
@@ -11,6 +12,10 @@ const KV_KEY: &str = "backgroundTaskState";
 const RECOVERY_KEY: &str = "backgroundTaskStateRecovery";
 
 type States = HashMap<String, TaskState>;
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;
 
 #[derive(Default)]
 struct StoredStates {
@@ -24,16 +29,18 @@ struct Damage {
     error: String,
 }
 
-fn read_states(conn: &Connection) -> Result<StoredStates, String> {
-    let text: Option<String> = conn
-        .query_row("SELECT value FROM kv WHERE key = ?1", [KV_KEY], |row| row.get(0))
+fn load_text(conn: &Connection) -> Result<Option<String>, String> {
+    conn.query_row("SELECT value FROM kv WHERE key = ?1", [KV_KEY], |row| row.get(0))
         .optional()
-        .map_err(|error| format!("读取任务状态失败: {error}"))?;
-    let Some(text) = text else { return Ok(StoredStates::default()) };
-    let mut stored = match serde_json::from_str::<States>(&text) {
+        .map_err(|error| format!("读取任务状态失败: {error}"))
+}
+
+fn decode_states(text: Option<&str>) -> StoredStates {
+    let Some(text) = text else { return StoredStates::default() };
+    let mut stored = match serde_json::from_str::<States>(text) {
         Ok(states) => StoredStates { states, ..StoredStates::default() },
         Err(error) => {
-            let states = match serde_json::from_str::<serde_json::Map<String, Value>>(&text) {
+            let states = match serde_json::from_str::<serde_json::Map<String, Value>>(text) {
                 Ok(entries) => entries
                     .into_iter()
                     .filter_map(|(key, value)| {
@@ -42,7 +49,7 @@ fn read_states(conn: &Connection) -> Result<StoredStates, String> {
                     .collect(),
                 Err(_) => States::new(),
             };
-            StoredStates { states, damaged: Some(Damage { raw: text, error: error.to_string() }), migrated: false }
+            StoredStates { states, damaged: Some(Damage { raw: text.to_owned(), error: error.to_string() }), migrated: false }
         }
     };
     for (key, state) in &mut stored.states {
@@ -50,7 +57,7 @@ fn read_states(conn: &Connection) -> Result<StoredStates, String> {
             stored.migrated |= state.use_source_backoff();
         }
     }
-    Ok(stored)
+    stored
 }
 
 fn source_managed(key: &str) -> bool {
@@ -97,21 +104,78 @@ fn log_recovery(message: Option<String>) {
     }
 }
 
-pub(super) fn read_all() -> Result<States, String> {
-    let db = database()?;
-    let stored = db
-        .with(read_states)
-        .ok_or_else(|| "任务状态数据库不可用".to_string())??;
-    if stored.damaged.is_none() && !stored.migrated {
-        return Ok(stored.states);
+#[derive(Clone, Copy, PartialEq)]
+struct Revision {
+    local: u64,
+    external: i64,
+    restore: u64,
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    revision: Revision,
+    text: Option<Arc<String>>,
+    states: Arc<States>,
+}
+
+#[derive(Default)]
+struct SnapshotCache(Mutex<Option<Snapshot>>);
+
+impl SnapshotCache {
+    fn read(&self, db: &Db) -> Result<Arc<States>, String> {
+        enum Read {
+            Unchanged(Arc<States>),
+            Loaded(Revision, Option<String>),
+        }
+        let previous = self.0.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        let read = db.with(|conn| {
+            let revision = Revision {
+                local: conn.total_changes(),
+                external: conn.pragma_query_value(None, "data_version", |row| row.get(0))
+                    .map_err(|error| format!("读取任务状态版本失败: {error}"))?,
+                restore: crate::server::db::query_cache_generation(),
+            };
+            if let Some(cached) = previous.as_ref().filter(|item| item.revision == revision) {
+                return Ok::<_, String>(Read::Unchanged(Arc::clone(&cached.states)));
+            }
+            Ok(Read::Loaded(revision, load_text(conn)?))
+        }).ok_or("任务状态数据库不可用")??;
+        let (revision, text) = match read {
+            Read::Unchanged(states) => return Ok(states),
+            Read::Loaded(revision, text) => (revision, text),
+        };
+        // 任意表的写入都会改变 revision；只有此行的内容改变时才重新解析。
+        let states = match previous {
+            Some(cached) if cached.text.as_deref() == text.as_ref() => cached.states,
+            _ => {
+                let stored = decode_states(text.as_deref());
+                if stored.damaged.is_some() || stored.migrated {
+                    return repair(db);
+                }
+                Arc::new(stored.states)
+            }
+        };
+        {
+            let mut cached = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            *cached = Some(Snapshot { revision, text: text.map(Arc::new), states: Arc::clone(&states) });
+        }
+        Ok(states)
     }
+}
+
+pub(super) fn read_all() -> Result<Arc<States>, String> {
+    static CACHE: OnceLock<SnapshotCache> = OnceLock::new();
+    CACHE.get_or_init(SnapshotCache::default).read(database()?)
+}
+
+fn repair(db: &Db) -> Result<Arc<States>, String> {
     let (states, recovered) = db
         .with_mut(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|error| format!("锁定任务状态失败: {error}"))?;
             // 读锁交还后其他实例可能已修复或更新，必须在写事务内重新读取。
-            let stored = read_states(&tx)?;
+            let stored = decode_states(load_text(&tx)?.as_deref());
             let recovered = preserve_damage(&tx, &stored)?;
             if recovered.is_some() || stored.migrated {
                 write_states(&tx, &stored.states)?;
@@ -121,7 +185,7 @@ pub(super) fn read_all() -> Result<States, String> {
         })
         .ok_or_else(|| "任务状态数据库不可用".to_string())??;
     log_recovery(recovered);
-    Ok(states)
+    Ok(Arc::new(states))
 }
 
 pub(super) fn change(
@@ -129,23 +193,26 @@ pub(super) fn change(
     mutate: impl FnOnce(&mut TaskState),
 ) -> Result<TaskState, String> {
     let (result, recovered) = database()?
-        .with_mut(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| format!("锁定任务状态失败: {error}"))?;
-            let mut stored = read_states(&tx)?;
-            let recovered = preserve_damage(&tx, &stored)?;
-            let state = stored.states.entry(key.to_string()).or_default();
-            if source_managed(key) {
-                state.use_source_backoff();
-            }
-            mutate(state);
-            let result = state.clone();
-            write_states(&tx, &stored.states)?;
-            tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
-            Ok::<_, String>((result, recovered))
-        })
+        .with_mut(|conn| change_in(conn, key, mutate))
         .ok_or_else(|| "任务状态数据库不可用".to_string())??;
     log_recovery(recovered);
     Ok(result)
+}
+
+fn change_in(conn: &mut Connection, key: &str, mutate: impl FnOnce(&mut TaskState)) -> Result<(TaskState, Option<String>), String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("锁定任务状态失败: {error}"))?;
+    let mut stored = decode_states(load_text(&tx)?.as_deref());
+    let recovered = preserve_damage(&tx, &stored)?;
+    let previous = stored.states.get(key).cloned();
+    let state = stored.states.entry(key.to_string()).or_default();
+    if source_managed(key) {
+        state.use_source_backoff();
+    }
+    mutate(state);
+    if previous.as_ref() != Some(&*state) || stored.migrated || recovered.is_some() {
+        write_states(&tx, &stored.states)?;
+    }
+    tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
+    Ok((stored.states.remove(key).unwrap_or_default(), recovered))
 }

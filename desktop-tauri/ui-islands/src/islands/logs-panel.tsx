@@ -284,7 +284,7 @@ function LogsPanel() {
         <CardContent className='panel-body event-log-body'>
           {filters.view === 'debug' && !data.debugEnabled ? <div className='event-log-note'>{t('调试采集未开启，仅显示已保留的记录。可在设置中开启调试模式。')}</div> : null}
           {error ? <div className='event-log-error' role='status'>{error}<Button variant='ghost' size='xs' onClick={() => void loadPanel()}>{t('重试')}</Button></div> : null}
-          <LogsList groups={groups} empty={empty} loading={loading} listRef={listRef} onDetail={setDetail} />
+          {!error || groups.length > 0 ? <LogsList groups={groups} empty={empty} loading={loading} listRef={listRef} onDetail={setDetail} /> : null}
         </CardContent>
         <TableFooter total={totalGroups} page={page} pageCount={pageCount} size={size} sizes={SERVER_PAGE_SIZES}
           disabled={loading || busy !== null} range={{ start: groups.length ? (page - 1) * size + 1 : 0, end: (page - 1) * size + groups.length }}

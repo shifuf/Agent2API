@@ -375,26 +375,15 @@ impl LogStore {
         result
     }
 
-    pub fn query(&self, query: &Query) -> QueryResult {
+    pub fn query(&self, query: &Query) -> Option<QueryResult> {
         let guard = self.guard();
         let key = format!("{query:?}");
         if let Some(cached) = self.cached_query(&guard, &key) {
-            return cached;
+            return Some(cached);
         }
         let plan = sql::FilterPlan::of(query);
         let limit = query.limit.unwrap_or(200).clamp(1, MAX_ENTRIES);
-        let fallback = QueryResult {
-            entries: Vec::new(),
-            groups: Vec::new(),
-            total: 0,
-            matched: 0,
-            grouped: 0,
-            offset: query.offset,
-            limit,
-            by_level: empty_level_map(),
-            last_id: 0,
-        };
-        let computed = self.with_conn(&guard, |conn| -> rusqlite::Result<QueryResult> {
+        let result = self.with_conn(&guard, |conn| -> rusqlite::Result<QueryResult> {
             let total = sql::count_all(conn)?;
             let last_id = sql::max_id(conn)?;
             let mut matched = 0;
@@ -425,12 +414,9 @@ impl LogStore {
                 by_level,
                 last_id,
             })
-        });
-        let Some(result) = computed else {
-            return fallback;
-        };
+        })?;
         self.store_query_cache(&guard, key, &result);
-        result
+        Some(result)
     }
 
     fn cached_query(&self, _guard: &MutexGuard<'_, ()>, key: &str) -> Option<QueryResult> {
@@ -637,4 +623,22 @@ pub struct NewEntry<'a> {
     pub message: &'a str,
     pub data: Option<&'a Value>,
     pub ts: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_logs_are_distinct_from_an_unavailable_database() {
+        let query = Query::default();
+        let unavailable = LogStore::with_db(None, || 7);
+        assert!(unavailable.query(&query).is_none());
+
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("log-query-empty");
+        let available = LogStore::with_db(Some(db), || 7);
+        let page = available.query(&query).expect("empty database is readable");
+        assert_eq!(page.total, 0);
+        assert!(page.entries.is_empty());
+    }
 }

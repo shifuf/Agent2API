@@ -40,6 +40,7 @@
 //! 界面上它仍在同一页展示，只是读改走 `/api/auto-checkin`。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -246,7 +247,7 @@ fn task_json(task: &TaskDef, state: Result<TaskState, String>) -> Value {
 pub fn list() -> Value {
     // 一次读出全部状态：本接口被「定时任务」页每 20 秒轮询一次，
     // 逐条任务各读一次库（四次读 + 四次解析）没有意义。
-    let states = task_state::read_all();
+    let states = task_state::snapshot();
     json!({
         "tasks": TASKS.iter().map(|task| task_from_states(task.id, &states)).collect::<Vec<_>>(),
     })
@@ -266,11 +267,11 @@ pub fn task_by_id(id: &str) -> Value {
 }
 
 pub fn tasks_by_ids(ids: &[&str]) -> Vec<Value> {
-    let states = task_state::read_all();
+    let states = task_state::snapshot();
     ids.iter().map(|id| task_from_states(id, &states)).collect()
 }
 
-fn task_from_states(id: &str, states: &Result<HashMap<String, TaskState>, String>) -> Value {
+fn task_from_states(id: &str, states: &Result<Arc<HashMap<String, TaskState>>, String>) -> Value {
     find(id).map(|task| {
         let state = match states {
             Ok(states) if task.runner == Runner::Backend => {
@@ -438,7 +439,7 @@ pub fn spawn(store: AccountStore, update: UpdateManager) {
             }
         }
         loop {
-            let Ok(states) = task_state::read_all() else {
+            let Ok(states) = task_state::snapshot() else {
                 tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
                 continue;
             };

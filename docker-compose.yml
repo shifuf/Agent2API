@@ -24,6 +24,8 @@ services:
     image: ${AGENT2API_IMAGE:-ghcr.io/shifuf/agent2api}:${AGENT2API_VERSION:-latest}
     container_name: agent2api
     restart: unless-stopped
+    # 网关最多等待 55 秒结束监听、关闭插件并提交统计。
+    stop_grace_period: 65s
     # 可选：给容器设内存上限。超限时内核杀掉进程，再由上面的 restart 策略拉起 ——
     # 表现为「重启一次」，而不是把宿主机（或同机其它服务）拖垮。小内存机器
     # （512M~1G 的 VPS / NAS）建议开，按实际并发量从 1g 起调。

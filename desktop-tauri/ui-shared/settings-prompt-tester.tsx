@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label } from '@ui'
+import { Badge, Button, Card, CardAction, CardContent, CardHeader, CardTitle, Input, Label } from '@ui'
 import type { Translate } from './assistant-read-types'
 import { SearchableSelect } from './searchable-select'
 import { configPayload, modeLabel, type PromptApi, type PromptConfigView, type PromptPreview, type PromptSample, type PromptView } from './settings-prompt-types'
@@ -10,28 +10,29 @@ export function PromptRuleTester({ api, config, view, t, onLocate }: {
   const [sample, setSample] = React.useState<PromptSample>(() => ({
     provider: view.providers[0]?.id || '', client: view.clients[0]?.id || 'other', model: view.models[0] || '',
   }))
-  const [result, setResult] = React.useState<PromptPreview | null>(null)
+  const [preview, setPreview] = React.useState<{
+    config: PromptConfigView; sample: PromptSample; result?: PromptPreview; error?: string
+  } | null>(null)
   const [busy, setBusy] = React.useState(false)
-  const [error, setError] = React.useState('')
-  const sequence = React.useRef(0)
-  const configKey = JSON.stringify(configPayload(config))
+  const current = preview?.config === config && preview.sample === sample ? preview : null
+  const result = current?.result
 
-  React.useEffect(() => {
-    const current = ++sequence.current
-    if (!sample.provider) { setResult(null); return }
+  async function runPreview() {
+    if (busy || !sample.provider) return
     setBusy(true)
-    const timer = window.setTimeout(() => {
-      void api.preview({ config: configPayload(config), sample }).then(next => {
-        if (current === sequence.current) { setResult(next); setError('') }
-      }).catch(failure => {
-        if (current === sequence.current) { setResult(null); setError(failure instanceof Error ? failure.message : String(failure)) }
-      }).finally(() => { if (current === sequence.current) setBusy(false) })
-    }, 300)
-    return () => { window.clearTimeout(timer); ++sequence.current }
-  }, [api, configKey, sample.provider, sample.client, sample.model])
+    setPreview(null)
+    try {
+      const result = await api.preview({ config: configPayload(config), sample })
+      setPreview({ config, sample, result })
+    } catch (failure) {
+      setPreview({ config, sample, error: failure instanceof Error ? failure.message : String(failure) })
+    } finally { setBusy(false) }
+  }
 
   return <Card className='sp-tester'>
-    <CardHeader className='sp-tester-head'><CardTitle>{t('命中测试')}</CardTitle></CardHeader>
+    <CardHeader className='sp-tester-head'><CardTitle>{t('命中测试')}</CardTitle>
+      <CardAction><Button variant='outline' size='sm' disabled={busy || !sample.provider} onClick={() => void runPreview()}>{t('预览')}</Button></CardAction>
+    </CardHeader>
     <CardContent className='sp-tester-body'>
       <div className='sp-tester-inputs'>
         <div><Label htmlFor='sp-sample-provider'>{t('提供商')}</Label>
@@ -52,14 +53,14 @@ export function PromptRuleTester({ api, config, view, t, onLocate }: {
             }} />
         </div>
       </div>
-      <div className='sp-tester-result' aria-live='polite'>
-        {error ? <span className='sp-error'>{error}</span> : busy ? <span className='sp-muted'>{t('匹配中…')}</span> : result ? <>
+      {(current || busy || !sample.provider) && <div className='sp-tester-result' aria-live='polite'>
+        {current?.error ? <span className='sp-error'>{current.error}</span> : busy ? <span className='sp-muted'>{t('匹配中…')}</span> : result ? <>
           <span className={result.ruleId ? 'sp-match-dot' : 'sp-match-dot is-fallback'} />
           <span className='sp-match-name'>{result.ruleId ? t('规则 {index} · {name}', { index: (result.index ?? 0) + 1, name: result.name || t('未命名规则') }) : t('兜底 · 未命中任何规则')}</span>
           <Badge variant={result.ruleId ? 'brand' : 'outline'} shape='tag'>{modeLabel(result.mode, t)}</Badge>
           {result.ruleId ? <Button variant='ghost' size='xs' className='ml-auto' onClick={() => onLocate(result.ruleId!)}>{t('定位')}</Button> : null}
         </> : <span className='sp-muted'>{t('请选择提供商')}</span>}
-      </div>
+      </div>}
     </CardContent>
   </Card>
 }
