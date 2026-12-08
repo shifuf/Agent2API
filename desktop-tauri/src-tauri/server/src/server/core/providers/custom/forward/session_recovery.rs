@@ -140,6 +140,13 @@ impl Attempt {
         if body.is_object() {
             body["prompt_cache_key"] = Value::String(self.entry.id.clone());
         }
+        // 星驰真正用来判定「105 轮」的是 input 里累计的助手轮次，而不是会话键；
+        // 换键只能换掉缓存命名空间，轮次照算。重发时保留 system/developer 与
+        // 最近若干轮，丢掉中间历史 —— 既保留客户端识别（系统提示词），又把
+        // 输入里的助手轮次降回上限以内。
+        if self.used {
+            compact_input(body);
+        }
     }
 
     pub(super) fn matches(&self, config: &Value) -> bool {
@@ -202,6 +209,40 @@ impl Attempt {
         let entry = cache.rotate(&self.entry, now)?;
         Some((Self { header: self.header.clone(), provider: self.provider.clone(), entry, used: true }, delay))
     }
+}
+
+/// 星驰的轮次上限按 `input` 里累计的助手轮次计；重发时保留系统提示词与最近
+/// 若干轮，丢掉中间历史。输入很短（<= 24 项）时不动，避免破坏正常请求。
+fn compact_input(body: &mut Value) {
+    const KEEP_TAIL: usize = 16;
+    const MIN_ITEMS: usize = 24;
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else { return };
+    if input.len() <= MIN_ITEMS { return; }
+    let mut system = Vec::new();
+    let mut rest = Vec::new();
+    for item in input.iter() {
+        if matches!(item.get("role").and_then(Value::as_str), Some("system" | "developer")) {
+            system.push(item.clone());
+        } else {
+            rest.push(item.clone());
+        }
+    }
+    let mut tail: Vec<Value> = rest.into_iter().rev().take(KEEP_TAIL).collect();
+    tail.reverse();
+    // 丢掉被截断的 function_call 对应的孤立输出，以及开头的助手/工具项，
+    // 让重发历史从一条用户消息开始。
+    while let Some(first) = tail.first() {
+        let role = first.get("role").and_then(Value::as_str).unwrap_or("");
+        let kind = first.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "function_call_output" || matches!(role, "assistant" | "tool") {
+            tail.remove(0);
+        } else {
+            break;
+        }
+    }
+    if tail.is_empty() { return; }
+    system.extend(tail);
+    *input = system;
 }
 
 /// Builtin evidence never follows reporting overrides. Missing client branding
