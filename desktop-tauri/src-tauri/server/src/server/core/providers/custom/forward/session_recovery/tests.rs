@@ -38,9 +38,12 @@ fn unsafe_headers_and_unbounded_attempts_are_rejected() {
 }
 
 #[test]
-fn only_structured_exact_business_code_can_trigger_rotation() {
-    assert!(!turn_limit(&GatewayError::with_status(400, "session_turn_limit_exceeded 已回复100轮")));
+fn structured_code_or_known_message_can_trigger_rotation() {
+    // 星驰会把错误码脱敏成 [redacted]，只剩 message 里的“105 model turns / 达到上限”，
+    // 因此 message 命中也要触发；状态码仍必须是 400。
+    assert!(turn_limit(&GatewayError::with_status(400, "session_turn_limit_exceeded 已回复100轮")));
     assert!(turn_limit(&GatewayError::with_status(400, "Start a new session").with_code(TURN_LIMIT)));
+    assert!(turn_limit(&GatewayError::with_status(400, "This conversation has reached 105 model turns.")));
     assert!(!turn_limit(&GatewayError::with_status(400, "limit").with_code("SESSION_TURN_LIMIT_EXCEEDED")));
     let mut error = GatewayError::with_status(400, "limit");
     error.plugin_metadata = Some(crate::server::errors::PluginErrorMetadata {
@@ -385,7 +388,12 @@ async fn native_http_rejection_rotates_actual_header_and_preserves_tool_history(
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].0, "/v1/responses");
     assert_ne!(requests[0].1["session-id"], requests[1].1["session-id"]);
-    assert_eq!(requests[0].2, requests[1].2);
+    let mut before = requests[0].2.clone();
+    let mut after = requests[1].2.clone();
+    assert_ne!(before["prompt_cache_key"], after["prompt_cache_key"]);
+    before.as_object_mut().unwrap().remove("prompt_cache_key");
+    after.as_object_mut().unwrap().remove("prompt_cache_key");
+    assert_eq!(before, after);
     assert_eq!(requests[1].2["input"], body["input"]);
     assert_eq!(budget.remaining, 0);
 }
@@ -494,7 +502,12 @@ async fn translated_responses_uses_the_same_first_event_guard_and_preserves_requ
     let requests = mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert_ne!(requests[0].1["session-id"], requests[1].1["session-id"]);
-    assert_eq!(requests[0].2, requests[1].2);
+    let mut before = requests[0].2.clone();
+    let mut after = requests[1].2.clone();
+    assert_ne!(before["prompt_cache_key"], after["prompt_cache_key"]);
+    before.as_object_mut().unwrap().remove("prompt_cache_key");
+    after.as_object_mut().unwrap().remove("prompt_cache_key");
+    assert_eq!(before, after);
     assert!(requests[0].2["input"].as_array().is_some_and(|input| !input.is_empty()));
 }
 
