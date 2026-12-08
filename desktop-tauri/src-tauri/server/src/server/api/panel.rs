@@ -301,7 +301,10 @@ fn panel_status_sync(state: &ServerState) -> Response {
         status["registered"] = serde_json::json!(access::admin_registered());
         status["oauth"] = oauth;
         status["oauthProviders"] = super::panel_oauth::providers(state);
-        return ok_json(status);
+        status["version"] = serde_json::json!(crate::server::core::update::CURRENT_VERSION);
+        let mut response=ok_json(status);
+        response.headers_mut().insert(axum::http::header::CACHE_CONTROL,axum::http::HeaderValue::from_static("no-store"));
+        return response;
     }
     let settings = match panel_turnstile::load(state.db()) {
         Ok(settings) => settings,
@@ -309,7 +312,7 @@ fn panel_status_sync(state: &ServerState) -> Response {
         Err(_) => Default::default(),
     };
     ok_json(serde_json::json!({
-        "registered": access::admin_registered(),
+        "registered": access::admin_registered(), "version": crate::server::core::update::CURRENT_VERSION,
         "oauthProviders":super::panel_oauth::providers(state),
         "oauth": oauth,
         "turnstileWidgetOrigin": settings.widget_origin,

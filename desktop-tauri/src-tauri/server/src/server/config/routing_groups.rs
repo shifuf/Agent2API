@@ -24,10 +24,11 @@ pub enum RoutingAccountScope { #[default] Selected, All }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum RoutingGroupKind { #[default] Chat, Image }
+pub enum RoutingGroupKind { #[default] Chat, Image, Embedding, Rerank, Decision }
 
 impl RoutingGroupKind {
     pub fn is_image(self) -> bool { self == Self::Image }
+    pub fn is_chat(self) -> bool { self == Self::Chat }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,6 +48,8 @@ pub struct RoutingMember {
     #[serde(default)] pub effort: String,
     #[serde(default)] pub levels: Vec<String>,
     #[serde(default)] pub fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_order_mode: Option<super::AccountOrderMode>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +63,8 @@ pub struct RoutingGroup {
     pub description: String,
     pub strategy: String,
     pub sticky: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
     pub members: Vec<RoutingMember>,
     #[serde(default = "enabled_default")] pub enabled: bool,
     #[serde(default)] pub auto: bool,
@@ -84,6 +89,9 @@ impl RoutingGroup {
         base.strategy = super::RouteStrategy::from_id(&self.strategy);
         base.sticky = super::StickyMode::from_id(&self.sticky);
         if let Some(sink) = self.sink { base.sink = sink; }
+        if let Some(priority) = &self.priority {
+            base.priority = super::RoutingPriority::from_id(priority);
+        }
         base
     }
 
@@ -104,7 +112,8 @@ impl RoutingGroup {
             if !providers.contains(&member.provider) { providers.push(member.provider.clone()); }
         }
         RoutingProfile { provider_scope: Some(super::RoutingProviderScope::Selected), providers,
-            strategy: Some(self.strategy.clone()), sticky: Some(self.sticky.clone()), ..Default::default() }
+            strategy: Some(self.strategy.clone()), sticky: Some(self.sticky.clone()),
+            priority: self.priority.clone(), ..Default::default() }
     }
 }
 
@@ -504,5 +513,11 @@ mod contract_tests {
         assert!(validate_graph(&caller, &groups).is_ok());
         caller.enabled = true;
         assert!(validate_graph(&caller, &groups).is_err());
+    }
+}
+
+impl RoutingMember {
+    pub fn order_mode(&self) -> super::AccountOrderMode {
+        self.account_order_mode.unwrap_or(super::AccountOrderMode::FollowGroup)
     }
 }

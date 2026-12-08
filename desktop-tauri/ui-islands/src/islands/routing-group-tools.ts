@@ -49,7 +49,7 @@ export function exportRoutingGroups(groups: RouteGroup[], available = groups): s
     const result: RouteGroup = { id: group.id, name: group.name, model: group.model, description: group.description, strategy: group.strategy, sticky: group.sticky,
       members: group.members.map(member => ({ id: member.id, provider: member.provider, model: member.model, included: member.included, accounts: [],
         group: member.group, accountScope: 'all', weight: member.weight, effort: member.effort, levels: member.levels, fast: member.fast })) }
-    for (const key of ['kind', 'enabled', 'match', 'pick', 'sink', 'firstToken', 'patience', 'classifier', 'classifierTimeout', 'effort', 'context', 'levels', 'family', 'unlists'] as const) {
+    for (const key of ['kind', 'priority', 'enabled', 'match', 'pick', 'sink', 'firstToken', 'patience', 'classifier', 'classifierTimeout', 'effort', 'context', 'levels', 'family', 'unlists'] as const) {
       if (group[key] !== undefined) Object.assign(result, { [key]: group[key] })
     }
     result.rules = group.rules?.filter(rule => !rule.folders?.length && !rule.exceptFolders?.length).map(rule => {

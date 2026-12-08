@@ -13,6 +13,17 @@ const RECOVERY_KEY: &str = "backgroundTaskStateRecovery";
 
 type States = HashMap<String, TaskState>;
 
+fn compact_operation_entry(key: &str, state: &mut TaskState) -> bool {
+    if !key.starts_with("pluginOperation:") { return false; }
+    let Some(pack) = state.value.as_mut().and_then(|v| v.get_mut("result"))
+        .and_then(|v| v.get_mut("pack")).and_then(Value::as_object_mut) else { return false; };
+    let mut changed = false;
+    for heavy in ["icon", "wasmOrigins", "wasmRequires", "description", "startup", "host", "ui"] {
+        changed |= pack.remove(heavy).is_some();
+    }
+    changed
+}
+
 #[cfg(test)]
 #[path = "storage_tests.rs"]
 mod tests;
@@ -56,6 +67,7 @@ fn decode_states(text: Option<&str>) -> StoredStates {
         if source_managed(key) {
             stored.migrated |= state.use_source_backoff();
         }
+        stored.migrated |= compact_operation_entry(key, state);
     }
     stored
 }
@@ -210,6 +222,7 @@ fn change_in(conn: &mut Connection, key: &str, mutate: impl FnOnce(&mut TaskStat
         state.use_source_backoff();
     }
     mutate(state);
+    compact_operation_entry(key, state);
     if previous.as_ref() != Some(&*state) || stored.migrated || recovered.is_some() {
         write_states(&tx, &stored.states)?;
     }

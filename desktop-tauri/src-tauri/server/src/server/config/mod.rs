@@ -71,6 +71,7 @@ pub(crate) mod captcha;
 pub(crate) mod compact_routes;
 pub(crate) mod error_policy;
 mod error_policy_types;
+pub(crate) mod parallel_policy;
 pub(crate) mod runtime_capacity;
 pub(crate) mod title_routes;
 pub(crate) mod client_identification;
@@ -91,6 +92,7 @@ mod sanitize_config;
 pub(crate) mod sql;
 mod types;
 mod update_policy;
+pub(crate) mod usage_schedule;
 
 pub use account_sort::{
     account_sort_settings, save_account_sort, validate_account_sort, AccountSortRule, AccountSortSettings,
@@ -99,11 +101,12 @@ pub use account_sort::{
 pub use assistant_config::*;
 pub use privacy_config::{set_privacy_settings, KEY_PRIVACY_REDACTION};
 pub(crate) use privacy_config::compile_raw as compile_privacy;
+pub use privacy_config::{save_privacy_settings, PrivacySaveError};
 pub use sanitize_config::{
     default_sanitize_providers, set_sanitize_settings, SanitizePatch, SanitizeSettings,
     KEY_SANITIZE_PROVIDERS, KEY_SANITIZE_RULES, MAX_SANITIZE_PROVIDERS,
 };
-pub use routing_groups::{RoutingAccountScope, RoutingGroup, RoutingMember};
+pub use routing_groups::{RoutingAccountScope, RoutingGroup, RoutingGroupKind, RoutingMember};
 pub use routing_rules::{RoutingRule, RoutingTimeWindow};
 pub use routing_profiles::{
     normalize_model as normalize_routing_model, routing_profiles, routing_snapshot, save_routing_profile,
@@ -112,11 +115,15 @@ pub use routing_profiles::{
     KEY_ROUTING_PROFILES,
 };
 pub(crate) use routing_profiles::from_raw as routing_profiles_from_raw;
-pub(crate) use routing_profiles::with_routing_snapshot;
+pub(crate) use routing_profiles::{with_routing_snapshot, with_completion_snapshot};
 pub use types::*;
 pub use update_policy::{
     set_update_channels, update_beta, update_channels, UpdateChannels, UpdateChannelsPatch,
     KEY_UPDATE_STABLE,
+};
+pub use usage_schedule::{
+    set_usage_schedule, usage_schedule_settings, DisabledAccountScheduleMode, UsageSchedulePatch,
+    UsageScheduleSettings, KEY_USAGE_SCHEDULE,
 };
 pub(crate) use update_policy::{sync_installed_update_channel, KEY_INSTALLED_UPDATE_VERSION};
 
@@ -153,6 +160,7 @@ pub struct RuntimeConfig {
     /// 失败请求就用新值，不重启进程），解析一次存下来最省事。
     retry: RetrySettings,
     error_policy: std::sync::Arc<error_policy::ErrorPolicySnapshot>,
+    parallel_policy: std::sync::Arc<parallel_policy::ParallelPolicySnapshot>,
     /// 上游请求的四项超时（设置页「通用 → 请求超时」区域）。
     ///
     /// 与 retry 同一理由：转发层**每次发送 / 每次分片**都要取它（改完设置
@@ -174,6 +182,8 @@ pub struct RuntimeConfig {
     /// 请求就生效，不重启进程），解析一次存下来最省事。默认开，见
     /// `KEY_IMAGE_COMPRESS_ENABLED` 的取舍说明。
     image_compress: ImageCompressSettings,
+    /// 余额自动查询全局调度策略（设置页「网关 → 余额自动查询调度」与账号页快捷入口）。
+    usage_schedule: UsageScheduleSettings,
     /// 账号路由的策略 / 粘性 / 退避 / 垫底 / 熔断（账号页「路由」区域）。
     ///
     /// 与 timeouts 同一理由：转发层**每次选路**都要取它（改完设置下一个
@@ -187,6 +197,7 @@ pub struct RuntimeConfig {
     vision_compat: std::sync::Arc<vision_compat::VisionSnapshot>,
     account_sort: std::sync::Arc<AccountSortSettings>,
     model_rules: std::sync::Arc<crate::server::core::model_rules::ModelRules>,
+    custom_providers: std::sync::Arc<Vec<Value>>,
     /// 事件日志的保存目录（原始配置值；None = 未设置，用配置目录）。
     /// 低频字段（启动 + 设置页读写），不值得为它发明解析层，存原始值即可。
     log_dir: Option<String>,
@@ -202,7 +213,7 @@ pub struct RuntimeConfig {
     debug_mode: bool,
     /// 规则在配置读取 / 保存时编译，请求间共享，同一次转发使用完整快照。
     sanitize: SanitizeSettings,
-    privacy: std::sync::Arc<crate::server::core::privacy::CompiledPrivacySettings>,
+    privacy: privacy_config::PrivacyConfigSnapshot,
     /// 开发者角色兼容开关（设置页「网关 → 开发者角色兼容」）。
     ///
     /// 与 `sanitize_fingerprints` 同一理由：转发层**每次发送前**都要判一次
@@ -278,7 +289,7 @@ pub struct RuntimeConfig {
     /// （见 `KEY_MODELS_DEV_ENABLED`）。低频读取（只在模型元数据刷新发起时问
     /// 一次），与 `captcha_enabled` 同一模式解析一次存下来。
     models_dev_enabled: bool,
-    /// 系统提示词设置（设置页「通用 → 系统提示词」）。
+    /// 系统提示词设置（设置页「网关 → 系统提示词」）。
     ///
     /// 与 `sanitize_fingerprints` 同一理由（转发层逐请求取一次，改完下一个请求
     /// 生效），另外多一件事：**提示词文件在构造快照时就读完**（见 `prompt_from`），
@@ -318,6 +329,10 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     pub(crate) fn error_policy_snapshot(&self) -> std::sync::Arc<error_policy::ErrorPolicySnapshot> {
         self.error_policy.clone()
+    }
+
+    pub(crate) fn parallel_policy_snapshot(&self) -> std::sync::Arc<parallel_policy::ParallelPolicySnapshot> {
+        self.parallel_policy.clone()
     }
 
     /// 当前是否存在启用的 Key 配置（含旧字段和环境变量）；不表示模型可免鉴权。
@@ -609,6 +624,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
     let queue = queue_from(&raw);
     let captcha_pool = captcha_pool_from(&raw);
     let image_compress = image_compress_from(&raw);
+    let usage_schedule = usage_schedule::from_raw(&raw);
     let routing = routing_from(&raw);
     RuntimeConfig {
         // 文件里有就用文件的，否则环境变量兜底（对应 `if (config.apiKey && !opts.apiKey)`）。
@@ -625,10 +641,12 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         scheduled,
         retry,
         error_policy: error_policy::from_raw(&raw),
+        parallel_policy: parallel_policy::from_raw(&raw),
         timeouts,
         queue,
         captcha_pool,
         image_compress,
+        usage_schedule,
         routing,
         routing_profiles: routing_profiles::from_raw(&raw),
         compact_routes: compact_routes::from_raw(&raw),
@@ -638,6 +656,7 @@ fn build(raw: Map<String, Value>) -> RuntimeConfig {
         vision_compat: vision_compat::from_raw(&raw),
         account_sort: account_sort::from_raw(&raw),
         model_rules: std::sync::Arc::new(crate::server::core::model_rules::ModelRules::from_raw(&raw)),
+        custom_providers: std::sync::Arc::new(crate::server::core::custom_providers::parse_items_from_raw(&raw)),
         log_dir: string_field(&raw, KEY_LOG_DIR),
         request_stats_dir: string_field(&raw, KEY_REQUEST_STATS_DIR),
         debug_dir: string_field(&raw, KEY_DEBUG_DIR),
@@ -997,6 +1016,11 @@ pub fn read_prompt_file(path: &str) -> Result<String, String> {
 /// 进程内全局配置快照：所有模块共用，避免每个请求都读盘
 static CONFIG: RwLock<Option<RuntimeConfig>> = RwLock::new(None);
 
+pub(crate) fn request_plugin_raw() -> Value {
+    CONFIG.read().unwrap_or_else(|error|error.into_inner()).as_ref()
+        .and_then(|config|config.raw.get(crate::server::core::request_plugins::xingchi::KEY)).cloned().unwrap_or(Value::Null)
+}
+
 /// 初始化全局配置（启动时调用一次；重复调用会重新读库，幂等）。
 ///
 /// ── 签名为什么从 `init()` 改成接 `Db` ───────────────────────
@@ -1125,6 +1149,13 @@ pub(crate) fn model_rules_snapshot() -> std::sync::Arc<crate::server::core::mode
         return rules;
     }
     std::sync::Arc::new(crate::server::core::model_rules::ModelRules::default())
+}
+
+pub(crate) fn custom_providers_snapshot() -> std::sync::Arc<Vec<Value>> {
+    if let Some(items) = CONFIG.read().ok().and_then(|config| config.as_ref().map(|config| config.custom_providers.clone())) {
+        return items;
+    }
+    std::sync::Arc::new(Vec::new())
 }
 
 /// 在配置读锁内跑一个**只读、短小**的闭包，只借出快照的 `raw` 表（**不克隆**）。
@@ -1401,6 +1432,12 @@ where
         != next.raw().get(crate::server::core::model_rules::KEY_MODEL_RULES) {
         next.model_rules = std::sync::Arc::new(crate::server::core::model_rules::ModelRules::from_raw(&next.raw));
     }
+    if previous.raw().get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS)
+        != next.raw().get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS) {
+        next.custom_providers = std::sync::Arc::new(
+            crate::server::core::custom_providers::parse_items_from_raw(&next.raw),
+        );
+    }
     let saved = save_raw(&next.raw);
     // 先算改动后的指纹再交出所有权：`next` 要移进内存快照
     let changed = before != synced_fingerprint(&next.raw);
@@ -1624,6 +1661,9 @@ pub(crate) fn update_raw_field_with(key: &str, mutate: impl FnOnce(&mut Value)) 
         if key == account_sort::KEY_ACCOUNT_SORT {
             config.account_sort = account_sort::from_raw(&config.raw);
         }
+        if key == usage_schedule::KEY_USAGE_SCHEDULE {
+            config.usage_schedule = usage_schedule::from_raw(&config.raw);
+        }
     })
 }
 
@@ -1658,6 +1698,12 @@ pub fn set_retention(patch: RetentionPatch) -> bool {
             &mut next.request_count,
         );
         apply(KEY_DAILY_RETENTION_DAYS, patch.daily_days, &mut next.daily_days);
+        if let Some(enabled) = patch.request_log_enabled {
+            config
+                .raw
+                .insert(KEY_REQUEST_LOG_ENABLED.to_string(), Value::Bool(enabled));
+            next.request_log_enabled = enabled;
+        }
         config.retention = next;
     })
 }
@@ -1814,6 +1860,54 @@ pub fn set_timeouts(patch: TimeoutPatch) -> bool {
         }
         config.timeouts = next;
     })
+}
+
+/// 下游流式连接是否启用心跳保活（默认开）。
+pub fn stream_keepalive_enabled() -> bool {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    })
+    .unwrap_or(true)
+}
+
+/// 心跳间隔（秒，夹在合法范围内）。
+pub fn stream_keepalive_seconds() -> i64 {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_SECONDS)
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+            .clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS)
+    })
+    .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+}
+
+/// 启用时返回心跳间隔，未启用返回 None。
+pub fn stream_keepalive_interval() -> Option<std::time::Duration> {
+    stream_keepalive_enabled()
+        .then(|| std::time::Duration::from_secs(stream_keepalive_seconds() as u64))
+}
+
+/// 一次原子写入心跳保活的开关与/或间隔；`None` 表示该项不动。返回是否写盘成功。
+pub fn set_stream_keepalive(enabled: Option<bool>, seconds: Option<i64>) -> bool {
+    let clamped = seconds.map(|value| value.clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS));
+    update_raw_fields(move |raw| {
+        if let Some(enabled) = enabled {
+            raw.insert(KEY_STREAM_KEEPALIVE_ENABLED.to_string(), Value::Bool(enabled));
+        }
+        if let Some(seconds) = clamped {
+            raw.insert(KEY_STREAM_KEEPALIVE_SECONDS.to_string(), Value::from(seconds));
+        }
+    })
+}
+
+pub fn set_stream_keepalive_enabled(enabled: bool) -> bool {
+    set_stream_keepalive(Some(enabled), None)
+}
+
+pub fn set_stream_keepalive_seconds(seconds: i64) -> bool {
+    set_stream_keepalive(None, Some(seconds))
 }
 
 // ─── 排队等待（queueMaxWaits / queueWaitSeconds）──────────────
@@ -1985,6 +2079,12 @@ pub fn set_routing(patch: RoutingPatch) -> bool {
                 .raw
                 .insert(KEY_ROUTING_STICKY.to_string(), Value::from(sticky.as_str()));
             next.sticky = sticky;
+        }
+        if let Some(priority) = patch.priority {
+            config
+                .raw
+                .insert(KEY_ROUTING_PRIORITY.to_string(), Value::from(priority.as_str()));
+            next.priority = priority;
         }
         let mut write_bool = |key: &str, value: bool, slot: &mut bool| {
             config.raw.insert(key.to_string(), Value::Bool(value));

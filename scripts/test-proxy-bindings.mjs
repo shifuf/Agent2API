@@ -42,6 +42,10 @@ function start() {
   stopped = once(child, 'exit')
 }
 async function stop() { if (child?.exitCode === null) { child.kill(); await stopped } }
+async function restartWithPanelSession() {
+  start(); await ready()
+  administrator = { ...await createFixturePanelSession(base, panelCredentials, 'login'), gatewayKey: environmentGatewayKey }
+}
 async function request(endpoint, body, key = administrator, method = body === undefined ? 'GET' : 'POST') {
   const headers = { 'Content-Type': 'application/json' }
   if (typeof key === 'string') headers.Authorization = `Bearer ${key}`
@@ -150,8 +154,12 @@ try {
 
   // Offline subscription fixtures still exercise production validation and the real database.
   const { DatabaseSync } = await import('node:sqlite')
-  const db = fixtureDb = new DatabaseSync(path.join(directory, 'agent2api.db'))
   const kernel = await ok('/api/subscriptions/kernel')
+  // WSL1 does not provide coherent cross-process WAL shared-memory access.
+  // Direct fixture SQLite operations must happen after confirmed server exit;
+  // all binding mutations and validation continue through the restarted real API.
+  await stop()
+  const db = fixtureDb = new DatabaseSync(path.join(directory, 'agent2api.db'))
   const providerId = 'sub_bindings_fixture'
   const subscriptionContent = JSON.stringify({ proxies: [{ name: 'live-node', type: 'http', server: '127.0.0.1', port: 8088 }],
     'proxy-groups': [{ name: 'exit-group', type: 'select', proxies: ['live-node'] }, { name: 'invalid-group', type: 'select', proxies: ['nonexistent-member'] }] })
@@ -164,13 +172,20 @@ try {
     subItem('group-exit', providerId, 'exit-group'), subItem('invalid-group-exit', providerId, 'invalid-group'), subItem('lazy-exit', providerId, 'live-node'))
   kv.run('proxyPool', JSON.stringify(rawPool))
   kv.run('subscriptions', JSON.stringify({ items: [{ id: providerId, name: 'Binding subscription', kind: 'local', enabled: true, content: subscriptionContent }] }))
+  db.close()
+  fixtureDb = null
+  await restartWithPanelSession()
   for (const id of ['orphan-exit', 'stale-exit', 'invalid-group-exit']) await unchangedAfter({ accountIds: ['retained-0'], proxyIds: [first, id] })
   saved = await ok('/api/proxies/bindings', { accountIds: ['retained-0', 'retained-2'], proxyIds: ['group-exit', 'lazy-exit'] })
   assert.equal(saved.items.find(row => row.id === 'group-exit').usedBy.length, 2, 'A subscription group shows every account bound to it')
-  kv.run('subscriptions', JSON.stringify({ items: [{ id: providerId, name: 'Binding subscription', enabled: false, content: subscriptionContent, kind: 'local' }] }))
-  await unchangedAfter({ accountIds: ['retained-0'], proxyIds: [first, 'group-exit'] })
-  db.close()
+  await stop()
+  fixtureDb = new DatabaseSync(path.join(directory, 'agent2api.db'))
+  fixtureDb.prepare('INSERT INTO kv (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run('subscriptions', JSON.stringify({ items: [{ id: providerId, name: 'Binding subscription', enabled: false, content: subscriptionContent, kind: 'local' }] }))
+  fixtureDb.close()
   fixtureDb = null
+  await restartWithPanelSession()
+  await unchangedAfter({ accountIds: ['retained-0'], proxyIds: [first, 'group-exit'] })
   console.log('PASS orphan, stale node, invalid group and paused subscription rejection; lazy nodes and group bindings')
 
   const unrestricted = (await ok('/api/keys', { name: 'Binding unrestricted gateway key' })).created
@@ -194,23 +209,28 @@ try {
   }
   const deniedWrite = { accountIds: ['retained-0'], proxyIds: [second] }
   assert.notDeepEqual(config(await account('retained-0')), { source: 'pool', proxyId: second }, 'The forbidden POST would change a real account if admitted')
-  const authorizationDb = new DatabaseSync(path.join(directory, 'agent2api.db'), { readOnly: true })
-  try {
-    const storedAccounts = () => authorizationDb.prepare('SELECT * FROM accounts ORDER BY id').all()
-    for (const { label, key } of forbiddenGatewayKeys) {
-      assert.equal(typeof key, 'string')
-      for (const method of ['GET', 'POST']) {
-        const before = storedAccounts()
-        const bindingsBefore = (await bindings()).accounts
-        const result = await request('/api/proxies/bindings', method === 'POST' ? deniedWrite : undefined, key, method)
-        assert.equal(result.status, 403, label + ' cannot ' + method + ' proxy bindings')
-        assert.ok(!result.body.accounts && !result.body.data?.accounts, 'A denied GET must not expose binding accounts')
-        assert.deepEqual(storedAccounts(), before, label + ' ' + method + ' leaves complete stored account rows unchanged')
-        assert.deepEqual((await bindings()).accounts, bindingsBefore, label + ' ' + method + ' leaves public bindings unchanged')
-        console.log('PASS ' + label + ' ' + method + ' denied with 403 and no account changes')
-      }
+  const storedAccounts = async () => {
+    await stop()
+    const authorizationDb = new DatabaseSync(path.join(directory, 'agent2api.db'), { readOnly: true })
+    let rows
+    try { rows = authorizationDb.prepare('SELECT * FROM accounts ORDER BY id').all() }
+    finally { authorizationDb.close() }
+    await restartWithPanelSession()
+    return rows
+  }
+  for (const { label, key } of forbiddenGatewayKeys) {
+    assert.equal(typeof key, 'string')
+    for (const method of ['GET', 'POST']) {
+      const before = await storedAccounts()
+      const bindingsBefore = (await bindings()).accounts
+      const result = await request('/api/proxies/bindings', method === 'POST' ? deniedWrite : undefined, key, method)
+      assert.equal(result.status, 403, label + ' cannot ' + method + ' proxy bindings')
+      assert.ok(!result.body.accounts && !result.body.data?.accounts, 'A denied GET must not expose binding accounts')
+      assert.deepEqual(await storedAccounts(), before, label + ' ' + method + ' leaves complete stored account rows unchanged')
+      assert.deepEqual((await bindings()).accounts, bindingsBefore, label + ' ' + method + ' leaves public bindings unchanged')
+      console.log('PASS ' + label + ' ' + method + ' denied with 403 and no account changes')
     }
-  } finally { authorizationDb.close() }
+  }
   const credentials = await ok('/api/accounts/retained-0/credentials')
   assert.equal(credentials.fields.find(field => field.key === 'accessToken').value, secrets[0])
   assert.equal(credentials.fields.find(field => field.key === 'refreshToken').value, secrets[1])
@@ -222,12 +242,14 @@ try {
     await checkBindingBrowser(base, administrator, process.env.PROXY_BINDING_SCREENSHOT_DIR || directory, forbiddenGatewayKeys)
   }
 } catch (error) {
-  console.error(error.message)
+  console.error(error.stack || error.message)
+  if (error.code) console.error('SQLite diagnostic:', JSON.stringify({ code: error.code, errcode: error.errcode, errstr: error.errstr }))
   console.error('Fixture server diagnostic output:\n' + output)
   process.exitCode = 1
 } finally {
   fixtureDb?.close()
   await stop()
+  await writeFile(path.join(directory, 'server.log'), output)
   if (process.env.KEEP_PROXY_BINDING_FIXTURE === '1') console.log(`Fixture: ${directory}`)
   else {
     assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir()) + path.sep) && path.basename(directory).startsWith('agent2api-bindings-'))

@@ -60,39 +60,30 @@ pub use bindings::{list as bindings_list, save as bindings_save};
 /// accounts 里每个账号带上 priority/enabled/proxy（proxy 已由 store 描述过，
 /// 含「解析失败」分支）。
 pub async fn list_proxies(state: &ServerState) -> Response {
-    let clash = crate::server::core::proxies::clash_proxy_options();
-    let snapshot = state.store().list_accounts();
-    let accounts: Vec<Value> = snapshot
-        .get("accounts")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|account| {
-                    // name：统一展示名优先（与账号页同口径，见
-                    // `store_view::display_name_of`），缺键回落记录 name
-                    let name = account
-                        .get("displayName")
-                        .filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
-                        .cloned()
-                        .or_else(|| account.get("name").cloned())
-                        .unwrap_or(Value::Null);
-                    json!({
-                        "id": account.get("id").cloned().unwrap_or(Value::Null),
-                        "name": name,
-                        "priority": account.get("priority").cloned().unwrap_or(Value::Null),
-                        "enabled": account.get("enabled").cloned().unwrap_or(Value::Null),
-                        "proxy": account.get("proxy").cloned().unwrap_or(Value::Null),
-                    })
-                })
-                .collect()
+    let state = state.clone();
+    match crate::server::core::blocking::run(move || {
+        let snapshot = state.store().routing_snapshot();
+        let accounts: Vec<Value> = snapshot
+            .public_accounts
+            .iter()
+            .map(|account| json!({
+                "id": account.get("id"),
+                "name": account.get("displayName").filter(|value| value.as_str().is_some_and(|text| !text.is_empty()))
+                    .or_else(|| account.get("name")),
+                "priority": account.get("priority"),
+                "enabled": account.get("enabled"),
+                "proxy": account.get("proxy"),
+            }))
+            .collect();
+        json!({
+            "accounts": accounts,
+            "clash": crate::server::core::proxies::clash_proxy_options(),
+            "note": "支持手动 HTTP / SOCKS5 地址与 EasyClash 端点；未配置代理时直连",
         })
-        .unwrap_or_default();
-    ok_json(json!({
-        "clash": clash,
-        "accounts": accounts,
-        "note": "账号默认无代理（直连）；选择 Clash 项后端口由 EasyClash 管理，这里实时读取",
-    }))
+    }).await {
+        Ok(data) => ok_json(data),
+        Err(error) => management_error(error.status_code, error.message),
+    }
 }
 
 // ─── POST /api/proxies/test ─────────────────────────────────

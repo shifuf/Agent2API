@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn completed_plugin_operations_compact_large_fields_without_losing_results() {
+    let mut state = TaskState { value: Some(json!({"result":{"pack":{"id":"fixture","version":"1.0","icon":"large-data","wasmOrigins":["https://example.com"],"description":"large-description"},"installed":true}})), ..Default::default() };
+    assert!(compact_operation_entry("pluginOperation:fixture", &mut state));
+    assert_eq!(state.value.as_ref().unwrap()["result"]["pack"]["id"], "fixture");
+    assert_eq!(state.value.as_ref().unwrap()["result"]["installed"], true);
+    assert!(state.value.as_ref().unwrap()["result"]["pack"].get("icon").is_none());
+    assert!(!compact_operation_entry("pluginOperation:fixture", &mut state));
+    let mut unrelated = TaskState { value: Some(json!({"result":{"pack":{"icon":"keep"}}})), ..Default::default() };
+    assert!(!compact_operation_entry("other:fixture", &mut unrelated));
+    assert_eq!(unrelated.value.as_ref().unwrap()["result"]["pack"]["icon"], "keep");
+}
 use crate::server::db::test_temp::TempDb;
 
 #[test]

@@ -1,20 +1,24 @@
 import * as React from 'react'
 import {
   Badge, BadgeDot, Button, Meter, Popover, PopoverContent, PopoverDescription,
-  PopoverHeader, PopoverTitle, PopoverTrigger, SegmentedControl,
-  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger,
+  PopoverHeader, PopoverTitle, PopoverTrigger, SegmentedControl, Spinner,
+  Tooltip, TooltipContent, TooltipProvider, TooltipTrigger, cn,
 } from '@ui'
 import { t } from '../i18n'
 import { isFreePlan, planBadgeLabel } from './accounts-domain'
 import { formatTime, numberText, type UsageEntry } from './accounts-shared'
-import { usageAgeText } from '../../../ui-shared/usage-query-state'
 import { usageWarningsOf } from '../../../ui-shared/usage-readings'
+import {
+  CheckCircleSmallIcon, ClockSmallIcon, UsageFailurePopover, type UsageFeedbackState,
+} from './accounts-usage-feedback'
 import {
   compactDurationText, exactResetLabel, formatResetCountdown, groupWindows,
   isExhaustedRow, isLongWindowCode, isShortWindowCode, pickTopResetSummary,
   supplementaryReadings, usageModelQuotas,
   type ModelQuotaReading, type UsageWindowReading, type WindowGroup,
 } from './accounts-usage-windows-data'
+import { splitUsageRows } from './accounts-usage-folds-data'
+import { UsageFoldLine, UsageFoldSection, UsageHeroReading, UsageMoreWindows, UsagePopRow } from './accounts-usage-folds'
 import '../styles/accounts-usage-windows.css'
 
 export { usageModelQuotas, usageWindows, type ModelQuotaReading, type UsageWindowReading } from './accounts-usage-windows-data'
@@ -77,12 +81,30 @@ function WindowResetRow({
   )
 }
 
-function WindowTooltipBody({ row, now }: { row: UsageWindowReading; now: number }) {
+function effectiveWindowResetAt(row: UsageWindowReading): number | null {
+  const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
+  if (row.constrainedByModel && isLongWindowCode(row.windowCode)) return null
+  if (row.constrainedByModel && isShortWindowCode(row.windowCode)) return row.modelResetsAt
+  return row.resetsAt !== null && !isFull ? row.resetsAt : null
+}
+
+function WindowTooltipBody({
+  row,
+  models,
+  now,
+}: {
+  row: UsageWindowReading
+  models: ModelQuotaReading[]
+  now: number
+}) {
   const value = row.percentText || row.view
   const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
   const ownResetAt = row.resetsAt !== null && !isFull ? row.resetsAt : null
   const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
   const isConstrainedShort = row.constrainedByModel && isShortWindowCode(row.windowCode)
+  const lowModels = isConstrainedShort && row.group
+    ? models.filter(model => model.group === row.group && model.percent !== null && model.percent < 20)
+    : []
   return (
     <div className='usage-window-tip-card'>
       <div className='usage-window-tip-head'>
@@ -102,17 +124,29 @@ function WindowTooltipBody({ row, now }: { row: UsageWindowReading; now: number 
           ) : null}
         </>
       ) : isConstrainedShort ? (
-        row.modelResetsAt !== null ? (
-          <>
-            <WindowResetRow resetsAt={row.modelResetsAt} now={now} tone={row.tone} layout='tip' />
-            <div className='usage-window-tip-muted'>{t('受模型配额限制')}</div>
-            {row.modelResetsAt <= now ? (
-              <div className='usage-window-tip-muted'>{t('可刷新余额查看最新额度')}</div>
-            ) : null}
-          </>
-        ) : (
-          <div className='usage-window-tip-muted'>{t('受模型配额限制，未返回重置时间')}</div>
-        )
+        <>
+          {row.modelResetsAt !== null ? (
+            <>
+              <WindowResetRow resetsAt={row.modelResetsAt} now={now} tone={row.tone} layout='tip' />
+              <div className='usage-window-tip-muted'>{t('受模型配额限制')}</div>
+              {row.modelResetsAt <= now ? (
+                <div className='usage-window-tip-muted'>{t('可刷新余额查看最新额度')}</div>
+              ) : null}
+            </>
+          ) : (
+            <div className='usage-window-tip-muted'>{t('受模型配额限制，未返回重置时间')}</div>
+          )}
+          {lowModels.length ? (
+            <div className='usage-window-tip-models'>
+              {lowModels.map(model => (
+                <div key={model.id} className='usage-window-tip-model-row'>
+                  <span>{model.name}</span>
+                  <span className='usage-window-tip-val warn'>{model.percentText || model.view}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </>
       ) : ownResetAt !== null ? (
         <>
           <WindowResetRow resetsAt={ownResetAt} now={now} tone={row.tone} layout='tip' />
@@ -124,6 +158,8 @@ function WindowTooltipBody({ row, now }: { row: UsageWindowReading; now: number 
         <div className='usage-window-tip-muted'>{t('到期 {date}', { date: formatTime(row.expiresAt) })}</div>
       ) : isFull ? (
         <div className='usage-window-tip-muted'>{t('当前满额，无需等待恢复')}</div>
+      ) : row.aside ? (
+        <div className='usage-window-tip-muted'>{t('仅供展示，不参与路由')}</div>
       ) : (
         <div className='usage-window-tip-muted'>{t('未返回重置时间')}</div>
       )}
@@ -152,10 +188,8 @@ function AllWindowsTooltipBoard({
               const value = row.percentText || row.view
               const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
               const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
-              const effectiveResetAt = row.constrainedByModel && isShortWindowCode(row.windowCode)
-                ? row.modelResetsAt : row.resetsAt
-              const reset = effectiveResetAt !== null && !isConstrainedLong && (!isFull || row.constrainedByModel)
-                ? formatResetCountdown(effectiveResetAt, now) : null
+              const effectiveResetAt = effectiveWindowResetAt(row)
+              const reset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
               const exact = reset && effectiveResetAt !== null ? exactResetLabel(effectiveResetAt) : ''
               return (
                 <div key={row.id} className='usage-window-board-row'>
@@ -194,57 +228,19 @@ function AllWindowsTooltipBoard({
   )
 }
 
-function GroupModelResetFooter({
-  group,
+function WindowReading({
+  row,
   models,
-  resetAt,
   now,
 }: {
-  group: WindowGroup
+  row: UsageWindowReading
   models: ModelQuotaReading[]
-  resetAt: number
   now: number
 }) {
-  const reset = formatResetCountdown(resetAt, now)
-  const groupZero = group.rows.some(row => isShortWindowCode(row.windowCode) && isExhaustedRow(row))
-  const lowModels = models.filter(model => model.group === group.name && model.percent !== null && model.percent < 20)
-  return (
-    <Tooltip>
-      <TooltipTrigger render={<span className='usage-window-group-cd usage-window-hoverable' />}>
-        <span className={`usage-window-cd ${reset.overdue ? 'muted' : 'warn'}${groupZero && !reset.overdue ? ' is-zero' : ''}`}>
-          <ResetIcon size={9} />
-          <span>{reset.short}</span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2'>
-        <div className='usage-window-tip-card'>
-          <div className='usage-window-tip-head'>
-            <span className='usage-window-tip-title'>{group.name || t('模型限制')}</span>
-            <span className='usage-window-tip-val warn'>{t('受模型配额限制')}</span>
-          </div>
-          <WindowResetRow resetsAt={resetAt} now={now} tone='warn' layout='tip' />
-          {lowModels.length ? (
-            <div className='usage-window-tip-models'>
-              {lowModels.map(model => (
-                <div key={model.id} className='usage-window-tip-model-row'>
-                  <span>{model.name}</span>
-                  <span className='usage-window-tip-val warn'>{model.percentText || model.view}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      </TooltipContent>
-    </Tooltip>
-  )
-}
-
-function WindowReading({ row, now }: { row: UsageWindowReading; now: number }) {
   const value = row.percentText || row.view
   const remaining = row.percent === null ? row.view : t('剩余 {percent}%', { percent: numberText(row.percent) })
-  const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
-  const showReset = row.resetsAt !== null && !isFull && !(row.constrainedByModel && isShortWindowCode(row.windowCode))
-  const reset = showReset && row.resetsAt !== null ? formatResetCountdown(row.resetsAt, now) : null
+  const effectiveResetAt = effectiveWindowResetAt(row)
+  const reset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
   const isZero = isExhaustedRow(row)
   const cdTone = reset?.overdue ? 'muted' : row.tone
 
@@ -255,23 +251,25 @@ function WindowReading({ row, now }: { row: UsageWindowReading; now: number }) {
       >
         <span className='usage-window-line'>
           <span className='usage-window-label'>{row.window}</span>
-          <span className='usage-window-value'>{value}</span>
+          <span className='usage-window-reading'>
+            <span className='usage-window-value'>{value}</span>
+            {reset ? (
+              <span className={`usage-window-reset-inline ${cdTone}${isZero && !reset.overdue ? ' is-zero' : ''}`}>
+                <span className='usage-window-sep' aria-hidden='true'>·</span>
+                <span className='usage-window-reset-text'>{reset.inline}</span>
+              </span>
+            ) : null}
+          </span>
         </span>
         {row.percent !== null && !row.unlimited ? (
           <Meter value={row.percent} variant={row.tone === 'warn' ? 'warning' : row.tone === 'muted' ? 'muted' : 'success'}
-            className='mt-1' trackClassName='h-[3px]'
-            indicatorClassName={row.tone === 'muted' ? 'opacity-45' : row.tone === 'ok' ? 'opacity-75' : undefined}
-            aria-label={`${row.label} · ${remaining}`} />
-        ) : null}
-        {reset ? (
-          <span className={`usage-window-cd ${cdTone}${isZero && !reset.overdue ? ' is-zero' : ''}`}>
-            <ResetIcon size={9} />
-            <span>{reset.short}</span>
-          </span>
+            className='mt-[4px]' trackClassName='h-[3.5px]'
+            indicatorClassName={row.tone === 'muted' ? 'opacity-45' : row.tone === 'ok' ? 'opacity-85' : undefined}
+            aria-label={`${row.label} · ${remaining}${reset ? ` · ${reset.inline}` : ''}`} />
         ) : null}
       </TooltipTrigger>
       <TooltipContent variant='plain' side='top' sideOffset={6} className='p-2'>
-        <WindowTooltipBody row={row} now={now} />
+        <WindowTooltipBody row={row} models={models} now={now} />
       </TooltipContent>
     </Tooltip>
   )
@@ -283,34 +281,30 @@ function ModelQuotaCard({ row, now }: { row: ModelQuotaReading; now: number }) {
   const isFull = row.percent !== null && row.percent >= 100
   const reset = row.resetsAt !== null && !isFull ? formatResetCountdown(row.resetsAt, now) : null
   const exact = row.resetsAt !== null && !isFull ? exactResetLabel(row.resetsAt) : ''
+  const subMeta = [row.window, exact].filter(Boolean).join(' · ')
   return (
     <div className='usage-window-model-card'>
       <div className='usage-window-model-head'>
         <span className='usage-window-model-name' title={`${row.name} (${row.id})`}>{row.name}</span>
-        <span className={`usage-window-model-val ${row.tone}`}>{value}</span>
+        <span className='usage-window-model-right'>
+          <span className={`usage-window-model-val ${row.tone}`}>{value}</span>
+          {reset && row.resetsAt !== null ? (
+            <time dateTime={new Date(row.resetsAt).toISOString()} className={`usage-window-model-reset-inline${!reset.overdue && row.tone === 'warn' ? ' warn' : ''}`}>
+              <span className='usage-window-sep' aria-hidden='true'>·</span>
+              <span>{reset.inline}</span>
+            </time>
+          ) : null}
+        </span>
       </div>
       <div className='usage-window-model-sub'>
         <span className='usage-window-model-id' title={row.id}>{row.id}</span>
-        {row.window ? <span className='usage-window-model-win'>{row.window}</span> : null}
+        {subMeta ? <span className='usage-window-model-win'>{subMeta}</span> : null}
       </div>
       {row.percent !== null ? (
         <Meter value={row.percent} variant={row.tone === 'warn' ? 'warning' : 'success'}
-          className='mt-1.5' trackClassName='h-[3px]' indicatorClassName={row.tone === 'ok' ? 'opacity-75' : undefined}
-          aria-label={`${row.name} · ${remaining}`} />
+          className='mt-1.5' trackClassName='h-[3.5px]' indicatorClassName={row.tone === 'ok' ? 'opacity-85' : undefined}
+          aria-label={`${row.name} · ${remaining}${reset ? ` · ${reset.inline}` : ''}`} />
       ) : null}
-      <div className='usage-window-model-reset'>
-        {row.resetsAt !== null && reset ? (
-          <time dateTime={new Date(row.resetsAt).toISOString()} className={`usage-window-pop-cd ${reset.overdue ? 'muted' : row.tone}`}>
-            <ResetIcon size={9.5} />
-            <span>{reset.short}</span>
-            <span className='usage-window-pop-at'>· {exact}</span>
-          </time>
-        ) : isFull ? (
-          <span>{t('当前满额，无需等待恢复')}</span>
-        ) : (
-          <span>{t('未返回重置时间')}</span>
-        )}
-      </div>
     </div>
   )
 }
@@ -323,12 +317,14 @@ function groupTitleFor(groupName: string, models: ModelQuotaReading[]): string |
   return `${t('{group}（{count} 个模型）', { group: groupName, count: matched.length })}\n${list}`
 }
 
-export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditDetail, children }: {
+export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditDetail, topBadge, feedback, children }: {
   entry: UsageEntry
   rows: UsageWindowReading[]
   updatedAt: number
   now?: number
   creditDetail?: React.ReactNode
+  topBadge?: React.ReactNode
+  feedback?: UsageFeedbackState
   children?: React.ReactNode
 }) {
   const [detailTab, setDetailTab] = React.useState<'models' | 'windows'>('models')
@@ -338,14 +334,12 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
     ? data.subscription as Record<string, unknown> : {}
   const planName = typeof subscription.planName === 'string' ? subscription.planName.trim() : ''
   const models = React.useMemo(() => usageModelQuotas(entry), [entry])
-  const groups = groupWindows(rows)
-  const grouped = rows.some(row => row.group)
+  // 同名多笔的附加读数折成一行、无分组主读数超过 4 条的收进弹层：主框只画剩下的行，顺序不变
+  const split = splitUsageRows(rows)
+  const visible = rows.filter(row => !split.hiddenIds.has(row.id))
+  const groups = groupWindows(visible)
+  const grouped = visible.some(row => row.group)
   const activeTab = models.length > 0 ? detailTab : 'windows'
-  // 无分组、读数较长或没有比例的窗口（Kiro 的「剩 x / y 积分」、AStudio 的
-  // 两个余额）按紧凑行排：标签在左、读数在右。不这样排的话，未分组的窗口会
-  // 走「统计格」样式（标签在上一行、读数 15px 在下一行），单列时整格被一个
-  // 大数字占满，多列时又像两张并排的卡片 —— 与 Antigravity 那种小行读数不一致。
-  const compact = !grouped && (rows.length === 1 || rows.some(row => row.percent === null || row.view.length > 10))
   const warnings = usageWarningsOf(data)
   const supplementary = supplementaryReadings(data, rows)
   const measured = rows.filter(row => !row.aside && !row.unlimited)
@@ -367,9 +361,18 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
   })()
   const hasAnyReset = rows.some(row => row.resetsAt !== null || row.modelResetsAt !== null)
     || models.some(model => model.percent !== null && model.percent < 20)
-  const age = updatedAt ? usageAgeText(updatedAt, t, now) : ''
   const updateTitle = updatedAt ? t('上次成功查询：{time}', { time: formatTime(updatedAt) }) : ''
   const caption = rows.every(row => row.percentText || row.view === '—') ? t('剩余比例') : t('分窗口额度')
+  const maxCols = grouped ? Math.min(2, groups.length) : 1
+  // 弹层新版式（总额块 + 到期时间轴）只给带附加读数的账号 —— Magpie 插件那一类；其它账号维持原样
+  const detailSections = split.supplement.length > 0
+  const detailGroups = groupWindows(split.primary)
+  const detailTitle = models.length > 0 ? t('模型与窗口额度') : detailSections ? t('额度明细') : t('窗口额度与时间')
+  const detailHero = detailSections && split.primary.length === 1 && !split.grouped
+  // 总额块已经把余额写在大字上，补充读数里那句同样的余额不再重复一遍
+  const supplementaryLines = detailHero
+    ? supplementary.filter(line => line !== String(data.balanceView ?? '').trim())
+    : supplementary
 
   const topStatusNode = topReset ? (
     <Tooltip>
@@ -406,6 +409,67 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
     </span>
   )
 
+  const isRunning = feedback?.phase === 'running' || feedback?.phase === 'starting'
+
+  const renderFootLeft = () => {
+    if (feedback) {
+      if (isRunning) {
+        return (
+          <span className='uq-win-foot-status is-running' role='status'>
+            <Spinner className='size-2.5' />
+            <span>
+              {feedback.phase === 'starting'
+                ? t('启动中…')
+                : t('查询中… {sec}s', { sec: feedback.elapsedSeconds.toFixed(1) })}
+            </span>
+          </span>
+        )
+      }
+      if (feedback.phase === 'queued') {
+        return (
+          <span className='uq-win-foot-status is-queued' role='status'>
+            <ClockSmallIcon size={10} />
+            <span>
+              {feedback.queuePosition
+                ? t('排队 · 前{n}', { n: feedback.queuePosition })
+                : t('排队中')}
+            </span>
+          </span>
+        )
+      }
+      if (feedback.hasFailure) {
+        return <UsageFailurePopover feedback={feedback} variant='window-foot' hasReading />
+      }
+      if (feedback.configChanged) {
+        return <span className='uq-win-foot-status is-warn'>{t('配置已变更，请重查')}</span>
+      }
+      if (feedback.cancelled) {
+        return <span className='uq-win-foot-status'>{t('已取消查询')}</span>
+      }
+      if (feedback.flashOk && feedback.settlement?.outcome === 'updated') {
+        return (
+          <span className='uq-win-foot-status is-just-ok' role='status'>
+            <CheckCircleSmallIcon size={10.5} />
+            <span>{t('刚刚更新')}</span>
+          </span>
+        )
+      }
+      if (feedback.flashOk && feedback.settlement?.outcome === 'unchanged') {
+        return (
+          <span className='uq-win-foot-status is-just-ok' role='status'>
+            <CheckCircleSmallIcon size={10.5} />
+            <span>{t('已核对 · 额度未变')}</span>
+          </span>
+        )
+      }
+    }
+    return (
+      <span className='usage-window-updated' title={updateTitle}>
+        <span className='usage-window-caption'>{caption}</span>
+      </span>
+    )
+  }
+
   return (
     <TooltipProvider delay={150}>
       <span className='usage-cell usage-window-cell'>
@@ -413,39 +477,63 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
           <span className='usage-window-top'>
             {planName ? <Badge variant={isFreePlan(planName) ? 'secondary' : 'brand'} shape='tag'
               className='usage-window-plan' title={planName}>{planBadgeLabel(planName)}</Badge> : null}
+            {topBadge}
             {topStatusNode}
           </span>
-          <span className={`usage-window-grid${grouped ? ' grouped' : ' ungrouped'}${compact ? ' compact' : ''}`}
-            style={{ '--quota-columns': Math.min(3, groups.length) } as React.CSSProperties}>
-            {groups.map(group => {
-              const title = groupTitleFor(group.name, models)
-              const groupModelResetAt = group.rows.reduce<number | null>((earliest, row) => {
-                if (!row.constrainedByModel || row.modelResetsAt === null) return earliest
-                return earliest === null || row.modelResetsAt < earliest ? row.modelResetsAt : earliest
-              }, null)
-              return (
-                <span className='usage-window-group' key={group.id}>
-                  {group.name ? <span className='usage-window-group-name' title={title || group.name}>{group.name}</span> : null}
-                  {group.rows.map(row => <WindowReading key={row.id} row={row} now={now} />)}
-                  {groupModelResetAt !== null ? (
-                    <GroupModelResetFooter group={group} models={models} resetAt={groupModelResetAt} now={now} />
-                  ) : null}
+          <div className={cn(
+            'uq-win-grid-wrap',
+            isRunning && 'is-running',
+            feedback?.flashOk && 'is-flash-ok',
+            feedback?.flashErr && 'is-flash-err',
+          )}>
+            <span
+              className={`usage-window-grid${grouped ? ' grouped' : ' ungrouped'}${grouped && groups.length > 2 ? ' has-overflow-row' : ''}`}
+              style={{ '--quota-columns': maxCols } as React.CSSProperties}
+            >
+              {grouped ? (
+                groups.map((group, idx) => {
+                  const title = groupTitleFor(group.name, models)
+                  const spanFull = groups.length > 2 && groups.length % 2 === 1 && idx === groups.length - 1
+                  return (
+                    <span className={`usage-window-group${spanFull ? ' is-span-full' : ''}`} key={group.id}>
+                      {group.name ? <span className='usage-window-group-name' title={title || group.name}>{group.name}</span> : null}
+                      <span className='usage-window-rows'>
+                        {group.rows.map(row => <WindowReading key={row.id} row={row} models={models} now={now} />)}
+                      </span>
+                    </span>
+                  )
+                })
+              ) : (
+                <span className='usage-window-group'>
+                  <span className='usage-window-rows'>
+                    {visible.map(row => <WindowReading key={row.id} row={row} models={models} now={now} />)}
+                    {split.hiddenPrimary.length ? <UsageMoreWindows rows={split.hiddenPrimary} now={now} /> : null}
+                  </span>
                 </span>
-              )
-            })}
-          </span>
-          <span className='usage-window-foot'>
-            <span className='usage-window-updated' title={updateTitle}>
-              <span className='usage-window-caption'>{caption}{age ? ' · ' : ''}</span>{age}
+              )}
             </span>
+            {isRunning ? (
+              <div className='uq-shimmer-track' aria-hidden='true'>
+                <div className='uq-shimmer-bar' />
+              </div>
+            ) : null}
+          </div>
+          {split.folds.map(fold => <UsageFoldLine key={fold.name} fold={fold} split={split} now={now} />)}
+          <span className='usage-window-foot'>
+            {renderFootLeft()}
             <Popover>
               <PopoverTrigger render={<Button type='button' size='xs' variant='ghost' className='usage-window-detail' />}>
                 {models.length > 0 ? t('模型配额（{count}）', { count: models.length }) : t('额度详情')}
                 <span aria-hidden='true' className='usage-window-caret'>⌄</span>
               </PopoverTrigger>
-              <PopoverContent align='end' sideOffset={6} className={models.length > 0 ? 'usage-window-pop usage-window-pop-wide' : 'usage-window-pop'}>
-                <PopoverHeader>
-                  <PopoverTitle>{models.length > 0 ? t('模型与窗口额度') : t('窗口额度与时间')}</PopoverTitle>
+              <PopoverContent align='end' sideOffset={6}
+                className={cn('usage-window-pop', models.length > 0 && 'usage-window-pop-wide', detailSections && 'usage-window-pop-sections')}>
+                <PopoverHeader className={cn(detailSections && planName && 'usage-pop-head')}>
+                  <PopoverTitle>{detailTitle}</PopoverTitle>
+                  {detailSections && planName ? (
+                    <Badge variant={isFreePlan(planName) ? 'secondary' : 'brand'} shape='tag'
+                      className='usage-window-plan' title={planName}>{planBadgeLabel(planName)}</Badge>
+                  ) : null}
                 </PopoverHeader>
                 <div className='usage-window-pop-body'>
                   {models.length > 0 ? (
@@ -465,17 +553,41 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                     <div className='usage-window-model-grid'>
                       {models.map(model => <ModelQuotaCard key={model.id} row={model} now={now} />)}
                     </div>
+                  ) : detailSections ? (
+                    <>
+                      {detailHero ? (
+                        <UsageHeroReading row={split.primary[0]} statusLabel={status} statusTone={tone} now={now} />
+                      ) : detailGroups.map(group => (
+                        <React.Fragment key={group.id}>
+                          {group.name ? <div className='usage-pop-group'>{group.name}</div> : null}
+                          {group.rows.map(row => <UsagePopRow key={row.id} row={row} now={now} />)}
+                        </React.Fragment>
+                      ))}
+                      {detailHero && split.inlineSupplement.length ? <div className='usage-pop-divider' /> : null}
+                      {split.inlineSupplement.map(row => <UsagePopRow key={row.id} row={row} now={now} />)}
+                      {split.folds.map(fold => <UsageFoldSection key={fold.name} fold={fold} split={split} now={now} />)}
+                    </>
                   ) : (
                     rows.map(row => {
                       const isFull = row.unlimited || (row.percent !== null && row.percent >= 100)
                       const value = row.percentText || row.view
                       const isConstrainedShort = row.constrainedByModel && isShortWindowCode(row.windowCode)
                       const isConstrainedLong = row.constrainedByModel && isLongWindowCode(row.windowCode)
+                      const effectiveResetAt = effectiveWindowResetAt(row)
+                      const inlineReset = effectiveResetAt !== null ? formatResetCountdown(effectiveResetAt, now) : null
                       return (
                         <div className='usage-window-reset' key={row.id}>
                           <div className='usage-window-reset-head'>
                             <span title={row.label}>{row.label}</span>
-                            <span className={`usage-window-reset-value ${row.tone}`}>{value}</span>
+                            <span className='usage-window-reset-cluster'>
+                              <span className={`usage-window-reset-value ${row.tone}`}>{value}</span>
+                              {inlineReset ? (
+                                <span className={`usage-window-pop-reset-short${!inlineReset.overdue && row.tone === 'warn' ? ' warn' : ''}`}>
+                                  <span className='usage-window-sep' aria-hidden='true'>·</span>
+                                  <span>{inlineReset.inline}</span>
+                                </span>
+                              ) : null}
+                            </span>
                           </div>
                           {isConstrainedShort ? (
                             row.modelResetsAt !== null ? (
@@ -509,13 +621,18 @@ export function UsageWindowsCell({ entry, rows, updatedAt, now: nowProp, creditD
                       )
                     })
                   )}
-                  {supplementary.length ? <div className='usage-window-supplementary'>
-                    {supplementary.map(line => <p key={line}>{line}</p>)}
+                  {supplementaryLines.length ? <div className='usage-window-supplementary'>
+                    {supplementaryLines.map(line => <p key={line}>{line}</p>)}
                   </div> : null}
                   {warnings.map(line => <p className='usage-window-warning' key={line}>{t(line)}</p>)}
                   <PopoverDescription className='usage-window-explanation'>
                     {t('各窗口独立限制请求，不相加为总余额。')}
                   </PopoverDescription>
+                  {updatedAt ? (
+                    <div className='usage-window-pop-updated'>
+                      {t('上次成功查询：{time}', { time: formatTime(updatedAt) })}
+                    </div>
+                  ) : null}
                 </div>
               </PopoverContent>
             </Popover>

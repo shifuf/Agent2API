@@ -21,8 +21,15 @@
 
 import { t } from '../i18n'
 import { proxyServiceLabels, type ProxyUsage } from '../../../ui-shared/proxy-usage'
+import { target as remoteTarget } from './desktop-connection'
 import { acceptProxyPool } from './proxy-pool-cache'
 import type { ProxyBindingPayload } from '../../../ui-shared/proxy-bindings'
+
+export type ProxyScope = 'server' | 'client'
+
+export function isRemoteDesktop(): boolean {
+  return Boolean(remoteTarget())
+}
 
 /* ─── 后端形态 ───────────────────────────────── */
 
@@ -96,6 +103,8 @@ export type ProxyClashSnapshot = {
 }
 
 export type ProxyPoolPayload = {
+  updateProxyReset?: boolean
+  updateProxyResetSaved?: boolean
   items?: ProxyPoolItem[]
   clash?: ProxyClashSnapshot
   /** 内核装没装（见 accounts-shared 的 portlessSubscriptionLabel） */
@@ -148,7 +157,7 @@ export type ProxyPoolBridge = {
   updateProxyPoolItem?: (payload: Record<string, unknown>) => Promise<ProxyPoolPayload | null | undefined>
   /** 启用 / 禁用一条（三种来源都放行；响应带 `listener`，见 ProxyPoolPayload） */
   setProxyPoolItemEnabled?: (payload: { id: string; enabled: boolean }) => Promise<ProxyPoolPayload | null | undefined>
-  removeProxyPoolItem?: (id: string) => Promise<ProxyPoolPayload | null | undefined>
+  removeProxyPoolItem?: (id: string, options?: { resetUpdateProxy?: boolean }) => Promise<ProxyPoolPayload | null | undefined>
   testProxyPoolItem?: (id: string) => Promise<ProxyTestResult | null | undefined>
   /** 手动同步 Clash Verge 出口（响应带 `changes` / `syncError`） */
   syncClashToProxyPool?: () => Promise<ProxyPoolPayload | null | undefined>
@@ -157,6 +166,17 @@ export type ProxyPoolBridge = {
   /** 代理设置（节点端口范围 + 测试网址，「网络代理」页的设置弹窗） */
   getProxySettings?: () => Promise<ProxySettings | null | undefined>
   saveProxySettings?: (payload: Record<string, unknown>) => Promise<ProxySettings | null | undefined>
+  /** 远端连接模式下的当前桌面设备本机代理池 */
+  getClientProxyPool?: () => Promise<ProxyPoolPayload | null | undefined>
+  createClientProxyPoolItem?: (payload: Record<string, unknown>) => Promise<ProxyPoolPayload | null | undefined>
+  updateClientProxyPoolItem?: (payload: Record<string, unknown>) => Promise<ProxyPoolPayload | null | undefined>
+  setClientProxyPoolItemEnabled?: (payload: { id: string; enabled: boolean }) => Promise<ProxyPoolPayload | null | undefined>
+  removeClientProxyPoolItem?: (id: string) => Promise<ProxyPoolPayload | null | undefined>
+  testClientProxyPoolItem?: (id: string) => Promise<ProxyTestResult | null | undefined>
+  syncClashToClientProxyPool?: () => Promise<ProxyPoolPayload | null | undefined>
+  testClientProxy?: (payload: { proxy: unknown }) => Promise<ProxyTestResult | null | undefined>
+  getClientProxySettings?: () => Promise<ProxySettings | null | undefined>
+  saveClientProxySettings?: (payload: Record<string, unknown>) => Promise<ProxySettings | null | undefined>
 }
 
 export type ProxySharedWindow = {
@@ -333,7 +353,9 @@ export function enableHint(item: ProxyPoolItem): string | undefined {
 /* ─── store ─────────────────────────────────── */
 
 type PoolState = {
+  scope: ProxyScope
   data: ProxyPoolPayload | null
+  cache: Record<ProxyScope, ProxyPoolPayload | null>
   loading: boolean
   error: string
   /** 正在测试的条目 id（行内按钮的文案与去重闸；批量测试时是「当前那一条」） */
@@ -350,7 +372,9 @@ type PoolState = {
 }
 
 let state: PoolState = {
+  scope: 'server',
   data: null,
+  cache: { server: null, client: null },
   loading: false,
   error: '',
   testing: null,
@@ -360,6 +384,8 @@ let state: PoolState = {
   batchProgress: null,
   selected: new Set<string>(),
 }
+
+const loadSeq: Record<ProxyScope, number> = { server: 0, client: 0 }
 
 const listeners = new Set<() => void>()
 
@@ -375,6 +401,29 @@ export function getSnapshot(): PoolState {
 function patch(partial: Partial<PoolState>): void {
   state = { ...state, ...partial }
   listeners.forEach(listener => listener())
+}
+
+function resolveScope(scope?: ProxyScope): ProxyScope {
+  if (!isRemoteDesktop()) return 'server'
+  return scope ?? state.scope
+}
+
+export function getScope(): ProxyScope {
+  return resolveScope(state.scope)
+}
+
+export function setScope(next: ProxyScope): void {
+  const resolved = resolveScope(next)
+  if (resolved === state.scope) return
+  if (state.syncing || state.batchBusy || state.testing || state.pending.size) return
+  patch({
+    scope: resolved,
+    data: state.cache[resolved],
+    error: '',
+    loading: false,
+    selected: new Set<string>(),
+  })
+  void loadPanel(false, resolved)
 }
 
 /** 当前列表（`[]` = 还没读到或一条都没有，用 `state.data` 区分） */
@@ -413,65 +462,78 @@ export function clearSelection(): void {
   patch({ selected: new Set<string>() })
 }
 
-/**
- * 写操作返回的整份列表就地替换（与模型管理页同一约定）。
- * 勾选状态跟着收敛：条目已不在列表里的（被删 / Clash 侧删了出口）从 selected
- * 里剔除 —— 留着会让「已选 N 个」里混进幽灵，批量删除时还会拿它去请求。
- *
- * 同一份列表**同时写进共享缓存**（`proxy-pool-cache.ts`）：账号页的代理下拉
- * 读的就是它。这一页的每个读 / 写路径都经过这里（加载、启停、删除、批量、
- * 订阅增删改后的 `refreshPool`、同步 Clash），所以「在这里写一次」就覆盖了
- * 全部会让池变化的操作 —— 账号页因此不必等切页，禁用 / 删除立刻反映到下拉。
- */
-export function accept(payload: ProxyPoolPayload | null | undefined): void {
+export function accept(
+  payload: ProxyPoolPayload | null | undefined,
+  targetScope: ProxyScope = state.scope,
+): void {
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.items)) return
-  const alive = new Set(payload.items.map(item => item.id))
-  const selected = new Set([...state.selected].filter(id => alive.has(id)))
-  patch({ data: payload, error: '', selected })
-  // 内核安装状态一起写进共享缓存：账号页下拉与这一页的地址列都按它区分
-  // 「未被使用」与「内核未安装」（见 accounts-shared 的 portlessSubscriptionLabel）
-  acceptProxyPool(payload.items, payload.kernelInstalled)
+  const scope = resolveScope(targetScope)
+  const merged = { ...state.cache[scope], ...payload }
+  const nextCache = { ...state.cache, [scope]: merged }
+  if (scope === state.scope) {
+    const alive = new Set(payload.items.map(item => item.id))
+    const selected = new Set([...state.selected].filter(id => alive.has(id)))
+    patch({ cache: nextCache, data: merged, error: '', selected })
+  } else {
+    patch({ cache: nextCache })
+  }
+  // 只有远程服务器（或本机网关）代理池同步到账号页共享缓存；本机切号代理池严格隔离。
+  if (scope === 'server') {
+    acceptProxyPool(payload.items, payload.kernelInstalled)
+  }
 }
 
 /* ─── 取数与单条动作 ─────────────────────────── */
 
-export async function loadPanel(silent = false): Promise<void> {
+export async function loadPanel(silent = false, targetScope?: ProxyScope): Promise<void> {
+  const scope = resolveScope(targetScope)
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.getProxyPool !== 'function') {
-    patch({ error: t('当前环境不支持代理池（桥接方法缺失）') })
+  const getter = scope === 'client' ? bridge?.getClientProxyPool : bridge?.getProxyBindings || bridge?.getProxyPool
+  if (typeof getter !== 'function') {
+    if (scope === state.scope) {
+      patch({ error: t('当前环境不支持代理池（桥接方法缺失）') })
+    }
     return
   }
-  if (!silent) patch({ loading: true })
+  const seq = ++loadSeq[scope]
+  if (!silent && scope === state.scope) patch({ loading: true })
   try {
-    accept(await (bridge.getProxyBindings ? bridge.getProxyBindings() : bridge.getProxyPool()))
+    const data = await getter()
+    if (seq !== loadSeq[scope]) return
+    if (!data || !Array.isArray(data.items)) throw new Error(t('代理列表响应异常'))
+    accept(data, scope)
   } catch (error) {
-    patch({ error: errorMessage(error) })
-    if (!silent) toast(t('代理列表加载失败：{reason}', { reason: errorMessage(error) }), 'err')
+    if (seq !== loadSeq[scope]) return
+    if (scope === state.scope) {
+      patch({ error: errorMessage(error) })
+      if (!silent) toast(t('代理列表加载失败：{reason}', { reason: errorMessage(error) }), 'err')
+    }
   } finally {
-    patch({ loading: false })
+    if (seq === loadSeq[scope] && scope === state.scope) {
+      patch({ loading: false })
+    }
   }
 }
 
 /** 同步 Clash Verge 出口（工具条按钮；响应带本次变更数与失败原因） */
 export async function syncClash(): Promise<void> {
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.syncClashToProxyPool !== 'function') {
+  const syncer = scope === 'client' ? bridge?.syncClashToClientProxyPool : bridge?.syncClashToProxyPool
+  if (typeof syncer !== 'function') {
     toast(t('当前环境不支持同步（桥接方法缺失）'), 'err')
     return
   }
   if (state.syncing) return
   patch({ syncing: true })
   try {
-    const data = await bridge.syncClashToProxyPool()
-    accept(data)
-    if (data?.syncError) {
-      // 「没装 Clash」是最常见的正常状态，但用户刚点了同步按钮，必须给出原因
-      toast(t('没能同步：{reason}', { reason: data.syncError }), 'err')
-    } else if (data?.changes) {
-      toast(t('✅ 已同步 Clash Verge 出口（{n} 项变更）', { n: data.changes }))
-    } else {
-      toast(t('已是最新，没有需要同步的变更'))
-    }
+    const data = await syncer()
+    if (!data || !Array.isArray(data.items)) throw new Error(t('代理列表响应异常'))
+    accept(data, scope)
+    if (data.syncError) toast(t('没能同步：{reason}', { reason: data.syncError }), 'err')
+    else toast(data.changes
+      ? t('✅ 已同步 EasyClash 出口（{n} 项变更）', { n: data.changes })
+      : t('已是最新，没有需要同步的变更'), 'ok')
   } catch (error) {
     toast(t('同步失败：{reason}', { reason: errorMessage(error) }), 'err')
   } finally {
@@ -487,16 +549,18 @@ export async function syncClash(): Promise<void> {
  * 所以测试是秒级的 —— 没有过去「钉住 → 等内核补建 → 再测」那一整套等待。
  */
 export async function testItem(item: ProxyPoolItem): Promise<void> {
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.testProxyPoolItem !== 'function') {
+  const tester = scope === 'client' ? bridge?.testClientProxyPoolItem : bridge?.testProxyPoolItem
+  if (typeof tester !== 'function') {
     toast(t('当前环境不支持代理测试（桥接方法缺失）'), 'err')
     return
   }
   if (state.testing) return
   patch({ testing: item.id })
   try {
-    const data = await bridge.testProxyPoolItem(item.id)
-    if (data?.items) accept({ items: data.items })
+    const data = await tester(item.id)
+    if (data?.items) accept({ items: data.items }, scope)
     if (data?.success) {
       const suffix = durationText(data.durationMs)
       // 出口 IP / 耗时是附带读数：IP 是后端数据、耗时只有数字，各自做形参不做键
@@ -531,8 +595,10 @@ export async function testItem(item: ProxyPoolItem): Promise<void> {
  * `settleListener` 悄悄盯几轮列表，等端口落到期望形态。
  */
 export async function toggleItem(item: ProxyPoolItem, enabled: boolean): Promise<void> {
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.setProxyPoolItemEnabled !== 'function') {
+  const setter = scope === 'client' ? bridge?.setClientProxyPoolItemEnabled : bridge?.setProxyPoolItemEnabled
+  if (typeof setter !== 'function') {
     toast(t('当前环境不支持启停（桥接方法缺失）'), 'err')
     return
   }
@@ -540,8 +606,8 @@ export async function toggleItem(item: ProxyPoolItem, enabled: boolean): Promise
   pending.add(item.id)
   patch({ pending })
   try {
-    const data = await bridge.setProxyPoolItemEnabled({ id: item.id, enabled })
-    accept(data)
+    const data = await setter({ id: item.id, enabled })
+    accept(data, scope)
     const name = itemName(item)
     const listener = data?.listener ?? 'none'
     if (enabled) {
@@ -585,42 +651,28 @@ async function settleListener(id: string, listener: 'closing' | 'opening'): Prom
   }
 }
 
-export async function removeItem(item: ProxyPoolItem): Promise<void> {
+export async function executeRemoveItem(item: ProxyPoolItem, options?: { resetUpdateProxy?: boolean }): Promise<boolean> {
+  if (!canRemoveItem(item)) return false
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.removeProxyPoolItem !== 'function') return
-  // 只读镜像不放行，孤儿订阅节点例外（后端同样按这个口径路由，见 pool_remove）
-  if (!isWritablePoolItem(item)) {
-    toast(readonlyHint(item), 'err')
-    return
-  }
-  const used = item.usedBy || []
-  const usedHtml = used.length
-    ? `<p style="margin-top:6px">${t('有 <strong>{n}</strong> 个账号正在使用它（{names}）—— 删除后这些账号会回退直连。', {
-        n: used.length,
-        names: used.map(entry => escapeHtml(String(entry.name || entry.id || ''))).join(t('、')),
-      })}</p>`
-    : ''
-  const services = proxyServiceLabels(item, t)
-  const serviceHtml = services.length
-    ? `<p style="margin-top:6px">${t('此代理用于{services}；删除后这些线路将不可用，不会自动回退直连。', { services: services.map(escapeHtml).join(t('、')) })}</p>`
-    : ''
-  const ok = await wb().wbConfirm?.ask?.({
-    title: t('删除代理'),
-    html: t('确定删除「<strong>{name}</strong>」？{used}', {
-      name: escapeHtml(itemName(item)),
-      used: usedHtml + serviceHtml,
-    }),
-    okText: t('删除'),
-    okClass: 'danger',
-  })
-  if (!ok) return
+  const remover = scope === 'client' ? bridge?.removeClientProxyPoolItem : bridge?.removeProxyPoolItem
+  if (typeof remover !== 'function') return false
   const pending = new Set(state.pending)
   pending.add(item.id)
   patch({ pending })
   try {
-    const data = await bridge.removeProxyPoolItem(item.id)
-    accept(data)
-    toast(t('已删除「{name}」', { name: itemName(item) }))
+    const data = scope === 'client'
+      ? await bridge!.removeClientProxyPoolItem!(item.id)
+      : await bridge!.removeProxyPoolItem!(item.id, options)
+    accept(data, scope)
+    if (data?.updateProxyReset && data.updateProxyResetSaved === false) {
+      toast(t('已删除「{name}」；更新出网线路已切回默认线路，但写入磁盘失败', { name: itemName(item) }), 'err')
+    } else if (data?.updateProxyReset) {
+      toast(t('已删除「{name}」，更新出网线路已恢复为默认线路', { name: itemName(item) }))
+    } else {
+      toast(t('已删除「{name}」', { name: itemName(item) }))
+    }
+    return true
   } catch (error) {
     toast(t('删除失败：{reason}', { reason: errorMessage(error) }), 'err')
   } finally {
@@ -628,6 +680,7 @@ export async function removeItem(item: ProxyPoolItem): Promise<void> {
     next.delete(item.id)
     patch({ pending: next })
   }
+  return false
 }
 
 /* ─── 批量 ───────────────────────────────────── */
@@ -646,8 +699,10 @@ export async function removeItem(item: ProxyPoolItem): Promise<void> {
  * —— 曾经「先把整批钉住、一次重启全建出来」的那段就是为这件事存在的。
  */
 export async function batchTest(): Promise<void> {
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.testProxyPoolItem !== 'function') {
+  const tester = scope === 'client' ? bridge?.testClientProxyPoolItem : bridge?.testProxyPoolItem
+  if (typeof tester !== 'function') {
     toast(t('当前环境不支持代理测试（桥接方法缺失）'), 'err')
     return
   }
@@ -661,8 +716,8 @@ export async function batchTest(): Promise<void> {
   for (const [index, item] of targets.entries()) {
     patch({ testing: item.id, batchProgress: { done: index, total: targets.length } })
     try {
-      const data = await bridge.testProxyPoolItem(item.id)
-      if (data?.items) accept({ items: data.items })
+      const data = await tester(item.id)
+      if (data?.items) accept({ items: data.items }, scope)
       if (data?.success) ok += 1
       else failed += 1
       if (data?.saveError && !saveError) saveError = data.saveError
@@ -678,53 +733,34 @@ export async function batchTest(): Promise<void> {
   if (saveError) toast(t('部分测试结果没能记下：{reason}', { reason: saveError }), 'err')
 }
 
-/**
- * 批量删除：Clash 同步来的条目**跳过**（只读镜像，后端也会拒绝），
- * 其余逐条删。删之前一次确认（列出名称，超过 8 条只列前 8 条 + 「等」），
- * 并说明有多少条被引用、会回退直连。
- *
- * 逐条而不是并发：每条删除都会整份重写池（kv 一个键），并发写会互相覆盖 ——
- * 后一条的读发生在先一条写之前时，先一条的删除就被吞掉了（丢更新）。
- */
-export async function batchRemove(): Promise<void> {
+export function prepareBatchRemove(): { deletable: ProxyPoolItem[]; skipped: number } | null {
+  const scope = getScope()
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.removeProxyPoolItem !== 'function') return
+  const remover = scope === 'client' ? bridge?.removeClientProxyPoolItem : bridge?.removeProxyPoolItem
+  if (typeof remover !== 'function') return null
   // 与批量测试互斥（一条在测时删它，测试结果回来会报「条目不存在」）；
   // 行内启停 / 单条测试同理 —— 视图侧按钮也按同一组条件禁用
-  if (state.batchBusy || state.testing) return
+  if (state.batchBusy || state.testing) return null
   const picked = items().filter(item => state.selected.has(item.id))
-  // 只读镜像（Clash 同步 / 订阅节点）跳过 —— 但**孤儿订阅节点可删**
-  // （所属订阅已不存在，删除是唯一出路，见 isWritablePoolItem）
-  const deletable = picked.filter(item => isWritablePoolItem(item))
+  const deletable = picked.filter(canRemoveItem)
   const skipped = picked.length - deletable.length
   if (!deletable.length) {
-    toast(skipped
-      ? t('选中的 {n} 条都是同步来的只读条目（Clash / 订阅），不能删除', { n: skipped })
-      : t('没有可删除的条目'), 'err')
-    return
+    if (skipped) toast(t('选中的 {n} 条正在与 EasyClash 同步，不能删除（请到 EasyClash 里删）', { n: skipped }), 'err')
+    return null
   }
-  const names = deletable.slice(0, 8).map(item => escapeHtml(itemName(item))).join(t('、'))
-  const namesText = deletable.length > 8
-    ? t('{names} 等 {n} 条', { names, n: deletable.length })
-    : names
-  const usedCount = deletable.filter(item => (item.usedBy || []).length).length
-  const usedHtml = usedCount
-    ? `<p style="margin-top:6px">${t('其中 <strong>{n}</strong> 条正被账号使用 —— 删除后那些账号会回退直连。', { n: usedCount })}</p>`
-    : ''
-  const services = [...new Set(deletable.flatMap(item => proxyServiceLabels(item, t)))]
-  const serviceHtml = services.length
-    ? `<p style="margin-top:6px">${t('选中的代理用于{services}；删除后这些线路将不可用，不会自动回退直连。', { services: services.map(escapeHtml).join(t('、')) })}</p>`
-    : ''
-  const skipHtml = skipped
-    ? `<p style="margin-top:6px">${t('另有 {n} 条是同步来的只读条目（Clash / 订阅），将跳过。', { n: skipped })}</p>`
-    : ''
-  const ok = await wb().wbConfirm?.ask?.({
-    title: t('批量删除代理'),
-    html: `${t('确定删除选中的 <strong>{n}</strong> 个代理？', { n: deletable.length })}<p style="margin-top:6px">${namesText}</p>${usedHtml}${serviceHtml}${skipHtml}`,
-    okText: t('删除'),
-    okClass: 'danger',
-  })
-  if (!ok) return
+  return { deletable, skipped }
+}
+
+export async function executeBatchRemove(
+  deletable: ProxyPoolItem[],
+  skipped: number,
+  options?: { resetUpdateProxy?: boolean },
+): Promise<void> {
+  const scope = getScope()
+  const bridge = wb().workbuddyDesktop
+  const remover = scope === 'client' ? bridge?.removeClientProxyPoolItem : bridge?.removeProxyPoolItem
+  if (typeof remover !== 'function') return
+  if (state.batchBusy || state.testing || !deletable.length) return
   patch({ batchBusy: true, batchProgress: { done: 0, total: deletable.length } })
   let done = 0
   let failed = 0
@@ -732,8 +768,10 @@ export async function batchRemove(): Promise<void> {
   for (const [index, item] of deletable.entries()) {
     patch({ batchProgress: { done: index, total: deletable.length } })
     try {
-      const data = await bridge.removeProxyPoolItem(item.id)
-      accept(data)
+      const data = scope === 'client'
+        ? await bridge!.removeClientProxyPoolItem!(item.id)
+        : await bridge!.removeProxyPoolItem!(item.id, options)
+      accept(data, scope)
       done += 1
     } catch (error) {
       failed += 1
@@ -751,50 +789,73 @@ export async function batchRemove(): Promise<void> {
 export async function saveItem(
   editing: ProxyPoolItem | null,
   payload: Record<string, unknown>,
+  targetScope: ProxyScope = state.scope,
 ): Promise<ProxyPoolPayload | null | undefined> {
+  const scope = resolveScope(targetScope)
   const bridge = wb().workbuddyDesktop
   const body = editing ? { ...payload, id: editing.id } : payload
   const data = editing
-    ? await bridge?.updateProxyPoolItem?.(body)
-    : await bridge?.createProxyPoolItem?.(body)
-  accept(data)
+    ? await (scope === 'client' ? bridge?.updateClientProxyPoolItem?.(body) : bridge?.updateProxyPoolItem?.(body))
+    : await (scope === 'client' ? bridge?.createClientProxyPoolItem?.(body) : bridge?.createProxyPoolItem?.(body))
+  if (!data || !Array.isArray(data.items)) throw new Error(t('代理列表响应异常'))
+  accept(data, scope)
   return data
+}
+
+/** 测试弹窗里尚未保存的代理草稿 */
+export async function testDraftProxy(
+  proxy: unknown,
+  targetScope: ProxyScope = state.scope,
+): Promise<ProxyTestResult | null | undefined> {
+  const scope = resolveScope(targetScope)
+  const bridge = wb().workbuddyDesktop
+  const tester = scope === 'client' ? bridge?.testClientProxy : bridge?.testProxy
+  if (typeof tester !== 'function') {
+    throw new Error(t('当前环境不支持代理测试（桥接方法缺失）'))
+  }
+  return tester({ proxy })
 }
 
 /* ─── 代理设置（设置弹窗）────────────────────── */
 
 /** 读代理设置（设置弹窗打开时调一次；拿不到返回 null，弹窗显示读取失败） */
-export async function loadSettings(): Promise<ProxySettings | null> {
+export async function loadSettings(targetScope: ProxyScope = state.scope): Promise<ProxySettings | null> {
+  const scope = resolveScope(targetScope)
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.getProxySettings !== 'function') {
+  const getter = scope === 'client' ? bridge?.getClientProxySettings : bridge?.getProxySettings
+  if (typeof getter !== 'function') {
     throw new Error(t('当前环境不支持代理设置（桥接方法缺失）'))
   }
-  const data = await bridge.getProxySettings()
+  const data = await getter()
   if (!data || typeof data !== 'object') {
     throw new Error(t('代理设置响应异常'))
   }
   return data
 }
 
-/**
- * 保存代理设置（弹窗的整份表单提交）。
- *
- * 返回保存后的公开形态。**端口范围改完不会自动重启内核** —— 已注册的端口
- * 不回收（沿用注册表）、新分配才受新范围约束，前端保存成功后提示用户手动
- * 重启内核让新范围完整生效（内核重启会重建全部监听器，不该在保存时静默做）。
- */
-export async function saveSettings(payload: {
-  listenerPortBase: number
-  listenerPortEnd: number
-  testUrl: string
-}): Promise<ProxySettings> {
+export async function saveSettings(
+  payload: { testUrl: string },
+  targetScope: ProxyScope = state.scope,
+): Promise<ProxySettings> {
+  const scope = resolveScope(targetScope)
   const bridge = wb().workbuddyDesktop
-  if (typeof bridge?.saveProxySettings !== 'function') {
+  const saver = scope === 'client' ? bridge?.saveClientProxySettings : bridge?.saveProxySettings
+  if (typeof saver !== 'function') {
     throw new Error(t('当前环境不支持代理设置（桥接方法缺失）'))
   }
-  const data = await bridge.saveProxySettings(payload)
+  const data = await saver(payload)
   if (!data || typeof data !== 'object') {
     throw new Error(t('代理设置响应异常'))
   }
   return data
+}
+
+export function canRemoveItem(item: ProxyPoolItem): boolean { return isWritablePoolItem(item) }
+export async function removeItem(item: ProxyPoolItem): Promise<void> {
+  if (!canRemoveItem(item)) { toast(readonlyHint(item), 'err'); return }
+  if (await wb().wbConfirm?.ask?.({ title: t('删除代理'), html: t('确定删除「<strong>{name}</strong>」？', { name: escapeHtml(itemName(item)) }), okText: t('删除'), okClass: 'danger' })) await executeRemoveItem(item)
+}
+export async function batchRemove(): Promise<void> {
+  const prepared = prepareBatchRemove(); if (!prepared) return
+  if (await wb().wbConfirm?.ask?.({ title: t('批量删除代理'), html: t('确定删除选中的 <strong>{n}</strong> 个代理？', { n: prepared.deletable.length }), okText: t('删除'), okClass: 'danger' })) await executeBatchRemove(prepared.deletable, prepared.skipped)
 }

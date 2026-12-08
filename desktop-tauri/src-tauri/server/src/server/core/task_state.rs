@@ -182,6 +182,10 @@ pub fn read_all() -> Result<HashMap<String, TaskState>, String> {
     snapshot().map(Arc::unwrap_or_clone)
 }
 
+pub fn read_all_shared() -> Result<Arc<HashMap<String, TaskState>>, String> {
+    snapshot()
+}
+
 pub(super) fn snapshot() -> Result<Arc<HashMap<String, TaskState>>, String> {
     let mut states = storage::read_all()?;
     let now = logging::now_ms();

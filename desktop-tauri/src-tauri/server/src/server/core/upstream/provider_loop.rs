@@ -78,6 +78,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::server::config;
+use crate::server::core::account_store::policy_cooldowns::ClearedCooldown;
 use crate::server::core::custom_providers;
 use crate::server::core::protocol::strip_internal_fields;
 use crate::server::core::providers::adapter::{
@@ -137,29 +138,43 @@ pub(super) struct OutboundFailure {
 ///
 /// `total` 只用于日志里的「第 n/N 次」，不参与判定 —— 判定看 `remaining`。
 #[derive(Clone, Debug)]
-pub(super) struct RetryBudget {
+pub(crate) struct RetryBudget {
     /// 总共几次（日志用）
     pub(super) total: usize,
     /// 还剩几次
-    pub(super) remaining: usize,
+    pub(crate) remaining: usize,
     wait_remaining_ms: u64,
-    pub(super) policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>,
-    pub(super) model: String,
+    ordinary_resends: bool,
+    pub(crate) policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>,
+    pub(crate) model: String,
 }
 
 impl RetryBudget {
     #[cfg(test)]
     fn new(total: usize) -> Self {
         let policy = config::error_policy::snapshot();
-        Self { total, remaining: total, wait_remaining_ms: policy.settings.wait_budget_seconds.saturating_mul(1000), policy, model: String::new() }
+        Self { total, remaining: total, wait_remaining_ms: policy.settings.wait_budget_seconds.saturating_mul(1000), ordinary_resends: true, policy, model: String::new() }
     }
 
-    fn from_snapshot(policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>) -> Self {
+    pub(crate) fn from_snapshot(policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>) -> Self {
         let total = policy.settings.resends as usize;
-        Self { total, remaining: total, wait_remaining_ms: policy.settings.wait_budget_seconds.saturating_mul(1000), policy, model: String::new() }
+        Self { total, remaining: total, wait_remaining_ms: policy.settings.wait_budget_seconds.saturating_mul(1000), ordinary_resends: true, policy, model: String::new() }
     }
 
-    pub(super) fn take_retry(&mut self, delay_ms: u64) -> bool {
+    pub(crate) fn without_ordinary_resends(policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>) -> Self {
+        let mut budget = Self::from_snapshot(policy);
+        budget.ordinary_resends = false;
+        budget
+    }
+
+    pub(crate) fn take_retry(&mut self, delay_ms: u64) -> bool {
+        if !self.ordinary_resends { return false; }
+        self.take_recovery(delay_ms)
+    }
+
+    /// Confirmed session rejection may use the user's existing budget even
+    /// when ordinary same-account retries are delegated to the outer router.
+    pub(crate) fn take_recovery(&mut self, delay_ms: u64) -> bool {
         if self.remaining == 0 || delay_ms > self.wait_remaining_ms { return false; }
         self.remaining -= 1;
         self.wait_remaining_ms -= delay_ms;
@@ -171,7 +186,11 @@ impl RetryBudget {
         self.total.saturating_sub(self.remaining)
     }
 
-    pub(super) fn can_wait(&self, delay_ms: u64) -> bool {
+    pub(crate) fn can_wait(&self, delay_ms: u64) -> bool {
+        self.ordinary_resends && self.can_recover(delay_ms)
+    }
+
+    pub(crate) fn can_recover(&self, delay_ms: u64) -> bool {
         self.remaining > 0 && delay_ms <= self.wait_remaining_ms
     }
 }
@@ -470,9 +489,16 @@ pub(super) async fn forward_with_providers(
     super::route_rules_runtime::prepare(service, &mut ctx).await;
     let model = model_of(ctx.body);
     if ctx.routing.group.is_some() {
+        let mut by_reason = serde_json::Map::new();
+        for entry in &ctx.routing.group_projection.blocked {
+            let Some(state) = entry.get("state").and_then(Value::as_str) else { continue; };
+            let count = by_reason.get(state).and_then(Value::as_u64).unwrap_or(0) + 1;
+            by_reason.insert(state.to_string(), Value::from(count));
+        }
         ctx.telemetry.set_route_decision(json!({ "scope": ctx.routing.scope, "configSnapshot": ctx.routing.json(),
             "strategy": ctx.routing.settings.strategy.as_str(), "sticky": ctx.routing.settings.sticky.as_str(),
             "ordered": [], "blocked": ctx.routing.group_projection.blocked.iter().take(12).collect::<Vec<_>>(),
+            "blockedByReason": by_reason,
             "orderedTotal": ctx.routing.group_projection.accounts.len(), "blockedTotal": ctx.routing.group_projection.blocked.len() }));
     }
     // 候选家来自 `route_for_forward`（目录里没有这个模型名时会回落成默认
@@ -494,16 +520,25 @@ pub(super) async fn forward_with_providers(
             .unwrap_or_default()
     } else if let Some(operation) = ctx.images {
         ctx.routing.providers(crate::server::core::providers::images::operation_providers_for_scope(&model, ctx.key_scope, operation))
+    } else if ctx.embeddings {
+        ctx.routing.providers(crate::server::core::providers::embeddings::embedding_providers(&model))
+    } else if ctx.rerank {
+        ctx.routing.providers(crate::server::core::providers::rerank::rerank_providers(&model))
+    } else if ctx.decision.is_some() {
+        ctx.routing.providers(crate::server::core::providers::decisions::decision_providers(&model))
     } else {
         let available = crate::server::core::providers::catalog::forwarding_providers(&model);
         // 压缩目标在入口校验后被删除时应报错，不能落到普通请求的默认提供商兜底。
         ctx.routing.providers(available)
     };
-    let candidates: Vec<_> = if ctx.images.is_some() || ctx.routing.group.is_some() {
+    let candidates: Vec<_> = if ctx.images.is_some() || ctx.embeddings || ctx.rerank || ctx.decision.is_some() || ctx.routing.group.is_some() {
         candidates
     } else {
         candidates.into_iter().filter(|provider| {
             !crate::server::core::providers::images::provider_model_is_image(provider, &model)
+                && !crate::server::core::providers::embeddings::provider_model_is_embedding(provider, &model)
+                && !crate::server::core::providers::rerank::provider_model_is_rerank(provider, &model)
+                && !crate::server::core::providers::decisions::provider_model_is_decision(provider, &model)
         }).collect()
     };
     if !ctx.compact_routed && ctx.routing.group.is_none() && crate::server::core::providers::catalog::providers_for_model(&model).is_empty() {
@@ -574,6 +609,34 @@ pub(super) async fn forward_with_providers(
             if with_mapping { "，含映射" } else { "" },
         ),
     );
+    if ctx.images.is_none()
+        && !ctx.embeddings
+        && !ctx.rerank
+        && ctx.decision.is_none()
+        && ctx.pinned_account.is_none()
+        && !ctx.ignore_model_gate
+        && !ctx.compact_routed
+        && !ctx.title_routed
+        && !ctx.routing.requires_account()
+        && ctx.direct_provider.is_none()
+        && ctx.vision.is_none()
+    {
+        let group_id = ctx.routing.group.as_ref().map(|group| group.id.as_str());
+        if let Some(parallel) = ctx.parallel_policy.settings.resolve_for(group_id, &model) {
+            if let Some(outcome) = super::parallel_loop::try_forward_parallel(
+                service,
+                &ctx,
+                &provider_ids,
+                &parallel,
+                slot,
+                connections,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+        }
+    }
     if ctx.routing.group.is_none() {
         let started = std::time::Instant::now();
         let work = Box::pin(attempt_queue(service, &ctx, &provider_ids, slot, connections));
@@ -903,7 +966,7 @@ async fn attempt_queue(
     // 结果是「能换几个账号」根本没人管 —— 某家囤了 9 个账号时一次请求会一路
     // 试到第 10 个，而用户填的那个数字要等跨家才生效。
     let mut budget = RetryBudget::from_snapshot(ctx.error_policy.clone());
-    if ctx.routing.sticky_faults() { budget.total = 0; budget.remaining = 0; }
+    if ctx.routing.sticky_faults() { budget.ordinary_resends = false; }
     // All allowed candidate switches share this queue's budget. If no eligible
     // next remains, channel faults return to the outer two-failure/wait loop.
     let switch_total = ctx.error_policy.settings.switches as usize;
@@ -956,10 +1019,18 @@ async fn attempt_queue(
         }
         ctx.telemetry.clear_active_attempt();
         *ctx.routing.attempt_health.lock().unwrap_or_else(|error| error.into_inner()) = None;
-        let mut target = super::account_admission::select(
+        let mut target = match super::account_admission::select(
             service, provider_ids, &cooldown_keys, &tried_ids, ctx.pinned_account,
             &conv_key, &ctx.routing, connections, ctx.telemetry,
-        ).await?;
+        ).await {
+            Ok(target) => target,
+            Err(error) => {
+                if let Some(snapshot) = error.route_snapshot() {
+                    ctx.telemetry.set_route_decision(snapshot.clone());
+                }
+                return Err(error);
+            }
+        };
         if let Some(override_proxy) = ctx.proxy_override {
             target.proxy = override_proxy.clone();
             target.proxy_notice = None;
@@ -1012,7 +1083,7 @@ async fn attempt_queue(
         if custom_providers::is_custom_provider_id(&target.provider) {
             let failed_target = target.clone();
             let custom_account_id = target.account_id.clone();
-            match attempt_custom(service, ctx, target, slot, connections, degraded, &mut budget).await {
+            match attempt_custom(service, ctx, target, slot, connections, degraded, &mut budget, false).await {
                 Ok(outcome) => {
                     if let Some(account_id) = custom_account_id.as_deref() {
                         let clear_model = failed_target.account.as_ref()
@@ -1048,6 +1119,27 @@ async fn attempt_queue(
 
                 }
             }
+        }
+        if ctx.embeddings {
+            return Err(GatewayError::bad_request(format!(
+                "提供商「{}」不支持 Embeddings 嵌入接口",
+                target.provider
+            ))
+            .with_code("embeddings_unsupported_provider"));
+        }
+        if ctx.rerank {
+            return Err(GatewayError::bad_request(format!(
+                "提供商「{}」不支持 Rerank 重排接口",
+                target.provider
+            ))
+            .with_code("rerank_unsupported_provider"));
+        }
+        if ctx.decision.is_some() {
+            return Err(GatewayError::bad_request(format!(
+                "提供商「{}」不支持决策评估（Decisions / System One）接口",
+                target.provider
+            ))
+            .with_code("decision_unsupported_provider"));
         }
         // 查表与租约登记原子完成；切换期间等待新执行体，不消耗上游重试预算。
         let ready = crate::server::core::providers::adapter::adapter_by_id_ready(&target.provider);
@@ -1099,6 +1191,7 @@ async fn attempt_queue(
                 connections,
                 degraded,
                 &mut budget,
+                false,
             )
             .await
             {
@@ -1113,6 +1206,14 @@ async fn attempt_queue(
                         ); }
                         service.route.backoff_clear(account_id);
                         service.route.sink_clear_scoped(account_id, provider_id, &clear_model);
+                        cap_cleared(
+                            service,
+                            &failed_target,
+                            &clear_model,
+                            &limit_model_label(&model, &clear_model),
+                            &Value::Null,
+                            provider_id,
+                        ).await;
                     }
                     return Ok(crate::server::core::plugin_host::hold_adapter(outcome, adapter_handle));
                 },
@@ -1462,6 +1563,21 @@ async fn attempt_queue(
                     return Err(error);
                 }
             };
+            ctx.telemetry.note_upstream_protocol(match plan.response {
+                crate::server::core::providers::adapter::UpstreamResponse::Chat => "chat_completions",
+                crate::server::core::providers::adapter::UpstreamResponse::Responses => "responses",
+                crate::server::core::providers::adapter::UpstreamResponse::Anthropic => "anthropic",
+                crate::server::core::providers::adapter::UpstreamResponse::AiSdkNdjson => "ai_sdk_ndjson",
+                crate::server::core::providers::adapter::UpstreamResponse::AntigravityGemini => "gemini",
+                crate::server::core::providers::adapter::UpstreamResponse::ChatglmSnapshot => "chatglm_snapshot",
+                crate::server::core::providers::adapter::UpstreamResponse::Images(crate::server::core::providers::images::ImageResponseKind::Openai) => match ctx.images {
+                    Some(crate::server::core::providers::images::ImageOperation::Edit) => "images_edits",
+                    Some(crate::server::core::providers::images::ImageOperation::Generate) => "images_generations",
+                    None => "images",
+                },
+                crate::server::core::providers::adapter::UpstreamResponse::Images(crate::server::core::providers::images::ImageResponseKind::Gemini) => "gemini",
+                crate::server::core::providers::adapter::UpstreamResponse::Images(_) => "proprietary",
+            });
             if crate::server::core::providers::subscriptions::native_protocol(provider_id).is_some() {
                 plan.body = strip_internal_fields(&plan.body).into_owned();
             }
@@ -1614,10 +1730,12 @@ async fn attempt_queue(
                     // 时，粘的必须是现在这个能干活的。
                     let route_settings = ctx.routing.settings;
                     if let Some(account_id) = target.account_id.as_deref() {
-                        if route_settings.breaker_enabled {
+                        // 熔断开关与恢复阈值统一以错误策略快照为准，与失败记账侧同源。
+                        let policy = &ctx.error_policy.settings;
+                        if policy.breaker {
                             service
                                 .route
-                                .breaker_success(account_id, route_settings.breaker_success_threshold);
+                                .breaker_success(account_id, policy.breaker_successes as i64);
                         }
                         service.route.backoff_clear(account_id);
                         service.route.sink_clear_scoped(account_id, provider_id, &wire_model);
@@ -1882,6 +2000,7 @@ async fn attempt_queue(
         // ── 调试模式：响应头到手（必须在 consume response 之前）──────────
         // 状态码与响应头在这里定稿；响应体由后续的流 / 聚合函数逐段补进同一个
         // 采集器（见 `ForwardStream` / `aggregate_sse_completion`）。
+        ctx.telemetry.note_upstream_request_id(response.headers());
         if let Some(capture) = ctx.telemetry.capture() {
             capture.attach_response(response.status().as_u16(), response.headers());
         }
@@ -1985,7 +2104,7 @@ async fn attempt_queue(
             };
             return super::native::receive(response,
                 crate::server::core::protocol::native::WireProtocol::Responses,
-                &model, ctx.stream, ctx.telemetry.clone(), slot, connections,
+                &model, ctx.stream, super::native::StreamStart::Immediate, ctx.telemetry.clone(), slot, connections,
             ).await.map(ForwardOutcome::Native);
         }
         if response_protocol
@@ -2138,7 +2257,7 @@ enum Gate {
 }
 
 /// 聚合完成的日志（门控两分支共用，措辞只有一处）。
-fn log_aggregated(aggregated: &super::aggregate::AggregatedCompletion) {
+pub(super) fn log_aggregated(aggregated: &super::aggregate::AggregatedCompletion) {
     let choice = aggregated.body.get("choices").and_then(|value| value.get(0));
     let content_chars = choice
         .and_then(|choice| choice.pointer("/message/content"))
@@ -2243,7 +2362,7 @@ fn mark_conversation_limited(
 /// 明细记账的定稿粒度与无状态路径对齐：成功时记**上游真实状态码**（流式在
 /// `ForwardOutcome::Stream.status`、聚合完成恒为 200 —— 非 2xx 在 forward
 /// 内部已经分类成错误了），失败时记网关错误的状态码与文案。
-async fn attempt_custom(
+pub(super) async fn attempt_custom(
     service: &UpstreamService,
     ctx: &ProviderContext<'_>,
     target: RouteTarget,
@@ -2251,6 +2370,7 @@ async fn attempt_custom(
     connections: &mut ConnectionGuard,
     degraded: bool,
     budget: &mut RetryBudget,
+    defer_success_cleanup: bool,
 ) -> Result<ForwardOutcome, GatewayError> {
     if ctx.telemetry.replay_guard().blocked() { return Err(super::replay_guard::blocked_error()); }
     let provider_id = target.provider.clone();
@@ -2274,7 +2394,7 @@ async fn attempt_custom(
     // **即将发送**。`send_body` 对自定义 id 是零改写（它的模型名改写只认
     // modelRules），处理结果就是「提示词/脱敏后的客户端请求体」—— 自定义
     // 语义的改写（映射 alias → 真名、思考等级）在 forward 里做。
-    let native = if super::native_payload::eligible(ctx, &provider_id, target.account.as_ref())? { ctx.native } else { None };
+    let native = if ctx.images.is_none() && !ctx.embeddings && !ctx.rerank && ctx.decision.is_none() && super::native_payload::eligible(ctx, &provider_id, target.account.as_ref())? { ctx.native } else { None };
     let send = match match native {
         Some(native) => super::native_payload::prepare(ctx, native, &provider_id, target.account.as_ref(), degraded),
         None => send_body(ctx, &provider_id, target.account.as_ref(), degraded).await,
@@ -2326,23 +2446,75 @@ async fn attempt_custom(
             ctx.telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
             return Err(error);
         }
-        match custom_forward::forward(
-            &service.store,
-            &provider_id,
-            target.account_id.as_deref().unwrap_or(""),
-            &send.body,
-            native.map(|native| native.protocol),
-            ctx.client_headers,
-            ctx.direct_model.as_ref().map(|_| model_of(ctx.body)).as_deref()
-                .or_else(|| ctx.routing.group.as_ref().map(|group| group.model.as_str())),
-            ctx.routing.source_test.is_some(),
-            proxy.clone(),
-            ctx.stream,
-            ctx.telemetry,
-            slot,
-            connections,
-        )
-        .await
+        let direct_model = ctx.direct_model.as_ref().map(|_| model_of(ctx.body));
+        let route_model = direct_model.as_deref()
+            .or_else(|| ctx.routing.group.as_ref().map(|group| group.model.as_str()));
+        let attempt = if let Some(operation) = ctx.images {
+            custom_forward::forward_images(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                operation,
+                route_model,
+                proxy.clone(),
+                ctx.telemetry,
+            )
+            .await
+        } else if ctx.embeddings {
+            custom_forward::forward_embeddings(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                route_model,
+                proxy.clone(),
+                ctx.telemetry,
+            )
+            .await
+        } else if ctx.rerank {
+            custom_forward::forward_rerank(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                route_model,
+                proxy.clone(),
+                ctx.telemetry,
+            )
+            .await
+        } else if let Some(decision_protocol) = ctx.decision {
+            custom_forward::forward_decisions(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                decision_protocol,
+                route_model,
+                proxy.clone(),
+                ctx.telemetry,
+            )
+            .await
+        } else {
+            custom_forward::forward(
+                &service.store,
+                &provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                &send.body,
+                native.map(|native| native.protocol),
+                ctx.client_headers,
+                route_model,
+                ctx.routing.source_test.is_some(),
+                proxy.clone(),
+                ctx.stream,
+                ctx.telemetry,
+                slot,
+                connections,
+                budget,
+            )
+            .await
+        };
+        match attempt
         {
             Ok(outcome) => {
                 // 成功：明细记**上游真实状态码**（流式在 outcome 里、聚合恒 200）。
@@ -2354,7 +2526,7 @@ async fn attempt_custom(
                     ForwardOutcome::Completion { .. } => 200,
                     ForwardOutcome::Native(response) => i64::from(response.status),
                 };
-                cap_cleared(
+                if !defer_success_cleanup { cap_cleared(
                     service,
                     &target,
                     &custom_forward::cooldown_model(&provider_id, &model_of(ctx.body)),
@@ -2364,7 +2536,7 @@ async fn attempt_custom(
                     ),
                     &Value::Null,
                     &provider_id,
-                ).await;
+                ).await; }
                 logging::verbose(
                     "[Upstream]",
                     &format!("自定义转发完成: HTTP {status}（{}ms）", logging::now_ms() - started_at),
@@ -2483,7 +2655,7 @@ async fn attempt_custom(
 /// `ForwardStream`，原生透传流（`Native`）则由 [`SlotHoldingStream`] 持槽，
 /// 「槽位占到响应体发完」的语义在各形态上一致。
 /// 账号级连接计数（`connections`）与它同一处理：成功转为流式时一同移交给流。
-async fn attempt_stateful(
+pub(super) async fn attempt_stateful(
     service: &UpstreamService,
     ctx: &ProviderContext<'_>,
     provider_id: &str,
@@ -2493,6 +2665,7 @@ async fn attempt_stateful(
     connections: &mut ConnectionGuard,
     degraded: bool,
     budget: &mut RetryBudget,
+    defer_success_cleanup: bool,
 ) -> Result<ForwardOutcome, GatewayError> {
     if ctx.telemetry.replay_guard().blocked() { return Err(super::replay_guard::blocked_error()); }
     let model = model_of(ctx.body);
@@ -2617,7 +2790,7 @@ async fn attempt_stateful(
             let awaiting_workbuddy_stream = provider_id == "workbuddy"
                 && crate::server::core::plugin_host::wasm::owns(provider_id)
                 && matches!(&outcome, ForwardOutcome::Stream { .. });
-            if !awaiting_workbuddy_stream {
+            if !defer_success_cleanup && !awaiting_workbuddy_stream {
                 cap_cleared(
                     service,
                     &target,
@@ -2756,7 +2929,7 @@ impl futures::Stream for SlotHoldingStream {
 ///
 /// 独立出来是因为成功路径在 401 刷新重试之后才到达，而那时 `target` 与
 /// `session` 都还在作用域里 —— 抽成函数让「成功到底清了什么」一眼可见。
-async fn cap_cleared(
+pub(super) async fn cap_cleared(
     service: &UpstreamService,
     target: &RouteTarget,
     model: &str,
@@ -2771,29 +2944,62 @@ async fn cap_cleared(
     let id = account_id.to_string();
     let wire_model = model.to_string();
     let cleared = crate::server::core::blocking::run(move || {
-        store.clear_policy_cooldown(&id, &wire_model);
-        store.clear_rate_limit(&id, &wire_model)
+        let cooldown = store.clear_policy_cooldown(&id, &wire_model);
+        let model_limit = store.clear_rate_limit(&id, &wire_model);
+        (cooldown, model_limit)
     }).await;
-    if !matches!(cleared, Ok(true)) {
+    let Ok((cooldown, model_limit)) = cleared else {
         return;
-    }
+    };
     let label = account_label(target.account.as_ref(), account_id, session);
-    rotate::report_limit_event(
-        "info",
-        &format!("账号「{label}」对模型 {model_label} 已恢复可用"),
-        None,
-        Some(&label),
-        model,
-        None,
-        0,
-        0,
-        None,
-        provider_id,
-    );
+    for message in recovered_event_messages(cooldown, model_limit, &label, model_label, provider_id) {
+        rotate::report_limit_event(
+            "info",
+            &message,
+            None,
+            Some(&label),
+            model,
+            None,
+            0,
+            0,
+            None,
+            provider_id,
+        );
+    }
+}
+
+/// 请求成功后要上报的恢复事件文案：清掉几样就报几条。
+///
+/// 共享冷却挡的是这一家的全部账号，解除它不是「这个账号恢复了」；整家的条目
+/// （`@provider`）说的是「对全部模型的那一条」——按模型的共享条目或账号级冷却
+/// 可能还在，不说全部模型都可用。
+pub(super) fn recovered_event_messages(
+    cleared: ClearedCooldown,
+    model_limit: bool,
+    label: &str,
+    model_label: &str,
+    provider: &str,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    if cleared.account || model_limit {
+        messages.push(format!("账号「{label}」对模型 {model_label} 已恢复可用"));
+    }
+    let provider = crate::server::core::providers::label_of(provider);
+    if cleared.provider {
+        messages.push(format!(
+            "提供商「{provider}」对全部模型的共享冷却已解除（账号「{label}」请求成功）"
+        ));
+    }
+    if cleared.model {
+        messages.push(format!(
+            "提供商「{provider}」对模型 {model_label} 的共享冷却已解除（账号「{label}」请求成功）"
+        ));
+    }
+    messages
 }
 
 /// 上游请求体里的模型名（缺失/非字符串给空串，与改造前一致）
-fn model_of(body: &Value) -> String {
+pub(super) fn model_of(body: &Value) -> String {
     body.get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -2806,7 +3012,7 @@ fn model_of(body: &Value) -> String {
 /// 就会出现「日志说 `gpt-5.6-luna`、账号页说 `deepseek-v4.1-flash`」这种
 /// 看起来像记错账号的分歧。所以两者都用真名，仅在请求名不同（映射生效）时
 /// 补一段 `请求名 →` 前缀，用户仍能对上「我刚发的那个名字」。
-fn limit_model_label(requested: &str, wire: &str) -> String {
+pub(super) fn limit_model_label(requested: &str, wire: &str) -> String {
     let requested = requested.trim();
     let wire = wire.trim();
     if wire.is_empty() {
@@ -2832,7 +3038,7 @@ fn limit_model_label(requested: &str, wire: &str) -> String {
 ///
 /// 其余 provider（以及没开开关的本两家）得到全关的 `FramePolicy`，下发帧
 /// 逐字节不变（workbuddy 那条「透传逐字节不变」的硬要求只在开关打开时让路一次）。
-fn frame_policy_of(adapter: &dyn ProviderAdapter, model: &str) -> super::sse::FramePolicy {
+pub(super) fn frame_policy_of(adapter: &dyn ProviderAdapter, model: &str) -> super::sse::FramePolicy {
     super::sse::FramePolicy::assembled(
         adapter
             .sse_model_rewrite()

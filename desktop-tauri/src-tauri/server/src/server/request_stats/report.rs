@@ -14,7 +14,7 @@
 //!   - `cacheTrend24h` 走**明细**：要精确到本地整点，按天的聚合行给不出这种
 //!     精度；也只取近 24 小时的窄列（`sql::select_summary_rows`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use serde_json::{json, Value};
@@ -174,6 +174,7 @@ pub(super) fn range_totals(
         provider_totals: Vec::new(),
         account_totals: Vec::new(),
     };
+    let mut model_index: HashMap<&str, usize> = HashMap::new();
     // 闭区间 [start, end]：定长日期串的字典序即时间序，所以直接按键取范围。
     // 这里构造两个 String 边界是有意的取舍 —— 报表调用频率是「用户点一下」级别，
     // 两次小分配远不如让 `range` 的边界类型一目了然重要。
@@ -191,14 +192,16 @@ pub(super) fn range_totals(
             totals.active_days += 1;
         }
         for acc in &day.model_tokens {
-            push_model_accum(
-                &mut totals.model_totals,
-                &acc.model,
-                acc.tokens,
-                acc.requests,
-                acc.cost_usd,
-                acc.unpriced_requests,
-            );
+            if let Some(&idx) = model_index.get(acc.model.as_str()) {
+                let target = &mut totals.model_totals[idx];
+                target.tokens += acc.tokens;
+                target.requests += acc.requests;
+                target.cost_usd += acc.cost_usd;
+                target.unpriced_requests += acc.unpriced_requests;
+            } else {
+                model_index.insert(acc.model.as_str(), totals.model_totals.len());
+                totals.model_totals.push(acc.clone());
+            }
         }
         for acc in &day.provider_stats {
             push_provider_accum(
@@ -216,6 +219,7 @@ pub(super) fn range_totals(
                 &mut totals.account_totals,
                 &acc.account_id,
                 &acc.account_name,
+                &acc.provider,
                 acc.requests,
                 acc.successful,
                 acc.tokens,
@@ -224,6 +228,7 @@ pub(super) fn range_totals(
             );
         }
     }
+    super::record::bound_model_accum(&mut totals.model_totals);
 
     let covered_requests: i64 = totals.provider_totals.iter().map(|item| item.requests).sum();
     let covered_successful: i64 = totals.provider_totals.iter().map(|item| item.successful).sum();
@@ -247,6 +252,7 @@ pub(super) fn range_totals(
     let covered_unpriced: i64 = totals.account_totals.iter().map(|item| item.unpriced_requests).sum();
     push_account_accum(
         &mut totals.account_totals,
+        "",
         "",
         "",
         (totals.requests - covered_requests).max(0),
@@ -389,6 +395,7 @@ pub(super) fn push_account_accum(
     list: &mut Vec<AccountAccum>,
     account_id: &str,
     account_name: &str,
+    provider: &str,
     requests: i64,
     successful: i64,
     tokens: i64,
@@ -405,10 +412,18 @@ pub(super) fn push_account_accum(
             if !account_name.is_empty() {
                 item.account_name = account_name.to_string();
             }
+            if !provider.is_empty() && provider != "local-direct" {
+                item.provider = provider.to_string();
+            }
         }
         None => list.push(AccountAccum {
             account_id: account_id.to_string(),
             account_name: account_name.to_string(),
+            provider: if provider == "local-direct" {
+                String::new()
+            } else {
+                provider.to_string()
+            },
             requests,
             successful,
             tokens,
@@ -545,6 +560,24 @@ pub(super) fn build_models(totals: &[ModelAccum]) -> Vec<Value> {
 ///      取名字的优先级是「快照名 → id」，两者都空的那一组用「未知账号」。
 ///   2. 没有 `providerLabel` 那种「id → 现算 label」的派生：账号名不是派生值，
 ///      就是数据本身，所以直接原样给出。
+/// 从本机直连虚拟账号 ID（`local-direct:<provider>:<identity>`）中提取提供商 ID。
+pub(super) fn infer_provider_from_account_id(account_id: &str) -> Option<&str> {
+    let rest = account_id.strip_prefix("local-direct:")?;
+    let provider = rest.split(':').next()?.trim();
+    if provider.is_empty() || provider.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    Some(provider)
+}
+
+fn effective_account_provider<'a>(account_id: &'a str, stored: &'a str) -> &'a str {
+    let trimmed = stored.trim();
+    if !trimmed.is_empty() && trimmed != "local-direct" {
+        return trimmed;
+    }
+    infer_provider_from_account_id(account_id).unwrap_or("")
+}
+
 pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
     // 与 build_providers 同一取舍：全零的组不返回
     let mut rows: Vec<&AccountAccum> = totals
@@ -568,7 +601,8 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
             } else {
                 UNKNOWN_ACCOUNT_LABEL.to_string()
             };
-            json!({
+            let provider = effective_account_provider(&item.account_id, &item.provider);
+            let mut row = json!({
                 "id": item.account_id,
                 "label": label,
                 "requests": item.requests,
@@ -577,7 +611,14 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
                 "totalTokens": item.tokens,
                 "costUsd": item.cost_usd,
                 "unpricedRequests": item.unpriced_requests,
-            })
+            });
+            if !provider.is_empty() {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert("provider".to_string(), json!(provider));
+                    obj.insert("providerLabel".to_string(), json!(provider_label(provider)));
+                }
+            }
+            row
         })
         .collect()
 }
@@ -607,6 +648,27 @@ pub(super) fn build_accounts(totals: &[AccountAccum]) -> Vec<Value> {
 /// 序列化失败理论上不可能（字段全是 i64 / String / Option<String>），但仍然
 /// 不做 unwrap（panic=abort 下会带走整个应用）：退化成一个空对象，
 /// 前端那一行显示空白，比进程消失好。
+fn resolve_display_protocols<'a>(
+    origin: &str,
+    client: &str,
+    provider: &str,
+    client_protocol: &'a str,
+    upstream_protocol: &'a str,
+) -> (&'a str, &'a str) {
+    if !client_protocol.is_empty() || !upstream_protocol.is_empty() {
+        return (client_protocol, upstream_protocol);
+    }
+    if origin == super::record::ORIGIN_LOCAL_DIRECT {
+        let fallback = crate::server::core::local_direct::protocol::default_local_direct_protocol(
+            client, provider,
+        );
+        if !fallback.is_empty() {
+            return (fallback, fallback);
+        }
+    }
+    (client_protocol, upstream_protocol)
+}
+
 pub(super) fn entry_json(
     entry: &RequestEntry,
     pricing: &crate::server::core::model_pricing::ModelPricingSettings,
@@ -652,6 +714,15 @@ pub(super) fn entry_json(
                 None => Value::Null,
             },
         );
+        let (client_protocol, upstream_protocol) = resolve_display_protocols(
+            &entry.origin,
+            &entry.source.client,
+            &entry.provider,
+            &entry.client_protocol,
+            &entry.upstream_protocol,
+        );
+        object.insert("clientProtocol".into(), json!(client_protocol));
+        object.insert("upstreamProtocol".into(), json!(upstream_protocol));
         object.insert("costUsd".to_string(), json!(cost_usd));
         object.insert("costCny".into(), json!(entry.cost_cny()));
         object.insert("auxiliary".into(), json!(entry.is_auxiliary()));
@@ -689,7 +760,7 @@ pub(super) fn list_entry_json(
         Some(None) => (row.cost_usd, row.cost_usd.is_some(), row.pricing_evidence.pointer("/quote/rateSource").and_then(Value::as_str)),
         Some(Some(detail)) => (Some(detail.cost_usd), true, Some(detail.source)),
     };
-    let mut object = serde_json::Map::with_capacity(44);
+    let mut object = serde_json::Map::with_capacity(46);
     object.insert("rowId".into(), json!(row.row_id));
     object.insert("id".into(), json!(row.id));
     object.insert("ts".into(), json!(row.ts));
@@ -718,6 +789,8 @@ pub(super) fn list_entry_json(
     object.insert("providerLabel".into(), Value::String(provider_label(&row.provider)));
     object.insert("clientModel".into(), json!(row.client_model));
     object.insert("upstreamModel".into(), json!(row.upstream_model));
+    object.insert("downstreamRequestId".into(), json!(row.downstream_request_id));
+    object.insert("upstreamRequestId".into(), json!(row.upstream_request_id));
     object.insert("clientReasoning".into(), json!(row.client_reasoning));
     object.insert("upstreamReasoning".into(), json!(row.upstream_reasoning));
     object.insert("phase".into(), json!(row.phase));
@@ -735,7 +808,13 @@ pub(super) fn list_entry_json(
         object.insert("visionMode".into(), Value::String(row.vision_mode.clone()));
     }
     object.insert("hasSensitiveHits".into(), Value::Bool(row.has_sensitive_hits));
+    if row.sensitive_hit_count > 0 {
+        object.insert("sensitiveHitCount".into(), json!(row.sensitive_hit_count));
+    }
     object.insert("hasPrivacyHits".into(), Value::Bool(row.has_privacy_hits));
+    if row.privacy_hit_count > 0 {
+        object.insert("privacyHitCount".into(), json!(row.privacy_hit_count));
+    }
     if !row.privacy_action.is_empty() {
         object.insert("privacyAction".into(), Value::String(row.privacy_action.clone()));
     }
@@ -747,7 +826,21 @@ pub(super) fn list_entry_json(
     if !row.client_user_agent.is_empty() {
         object.insert("clientUserAgent".into(), Value::String(row.client_user_agent.clone()));
     }
+    let (client_protocol, upstream_protocol) = resolve_display_protocols(
+        &row.origin,
+        &row.client,
+        &row.provider,
+        &row.client_protocol,
+        &row.upstream_protocol,
+    );
     object.insert("origin".into(), json!(row.origin));
+    object.insert("clientProtocol".into(), json!(client_protocol));
+    object.insert("upstreamProtocol".into(), json!(upstream_protocol));
+    object.insert("isStream".into(), json!(row.is_stream));
+    object.insert("reasoningTokens".into(), json!(row.reasoning_tokens));
+    object.insert("decodeTokens".into(), json!(row.decode_tokens));
+    object.insert("decodeMs".into(), json!(row.decode_ms));
+    object.insert("decodeStatus".into(), json!(row.decode_status));
     Value::Object(object)
 }
 

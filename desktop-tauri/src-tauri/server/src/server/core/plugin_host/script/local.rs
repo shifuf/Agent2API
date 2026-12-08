@@ -16,6 +16,9 @@ pub(super) async fn package(path: &Path) -> Result<Package, String> {
     let archive = tokio::task::spawn_blocking(move || {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut tar = tar::Builder::new(encoder);
+        // Our unpacker accepts regular files only; sparse metadata must not turn
+        // a local regular file (including an NTFS resident file) into GNU sparse.
+        tar.sparse(false);
         let mut pending = vec![path.clone()];
         let mut count = 0usize;
         let mut size = 0u64;

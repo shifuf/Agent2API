@@ -373,6 +373,7 @@ pub fn sum_tokens(rounds: &[usage::UsageTokens]) -> usage::UsageTokens {
         acc.cache_read += round.cache_read;
         acc.cache_creation = acc.cache_creation.saturating_add(round.cache_creation);
         acc.cache_creation_1h = acc.cache_creation_1h.saturating_add(round.cache_creation_1h);
+        acc.reasoning = acc.reasoning.saturating_add(round.reasoning);
         acc.credit = match (acc.credit, round.credit) {
             (None, None) => None,
             (left, right) => Some(left.unwrap_or(0.0) + right.unwrap_or(0.0)),
@@ -394,14 +395,25 @@ pub fn usage_json(tokens: &usage::UsageTokens) -> Value {
         "total_tokens": tokens.total,
         "prompt_tokens_details": { "cached_tokens": tokens.cache_read },
     });
-    if tokens.cache_creation > 0 {
-        value["cache_creation_input_tokens"] = json!(tokens.cache_creation);
-        value["cache_creation"] = json!({ "ephemeral_1h_input_tokens": tokens.cache_creation_1h, "ephemeral_5m_input_tokens": tokens.cache_creation.saturating_sub(tokens.cache_creation_1h) });
-    }
-    // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
-    // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
-    if let (Some(credit), Some(object)) = (tokens.credit, value.as_object_mut()) {
-        object.insert("credit".to_string(), json!(credit));
+    if let Some(object) = value.as_object_mut() {
+        if tokens.cache_creation > 0 {
+            object.insert("cache_creation".into(), json!({"ephemeral_1h_input_tokens": tokens.cache_creation_1h, "ephemeral_5m_input_tokens": tokens.cache_creation.saturating_sub(tokens.cache_creation_1h)}));
+            object.insert("cache_creation_input_tokens".to_string(), json!(tokens.cache_creation));
+        }
+        if tokens.cache_creation_1h > 0 {
+            object.insert("cache_creation_1h_tokens".to_string(), json!(tokens.cache_creation_1h));
+        }
+        if tokens.reasoning > 0 {
+            object.insert(
+                "completion_tokens_details".to_string(),
+                json!({ "reasoning_tokens": tokens.reasoning }),
+            );
+        }
+        // 积分只在真有读数时写：拼出 `"credit": null` 会让下游误以为这一家
+        // 「报了一个没有值」，而缺键与 null 在 `extract_usage` 里本来就等价。
+        if let Some(credit) = tokens.credit {
+            object.insert("credit".to_string(), json!(credit));
+        }
     }
     value
 }

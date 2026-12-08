@@ -132,7 +132,19 @@ impl ContentProbe {
                     ["text", "thinking", "partial_json"].iter().any(|key| delta.get(*key).and_then(Value::as_str).is_some_and(|text| !text.is_empty()))),
                 _ => false,
             };
-            if meaningful || native_meaningful { found = Frame::Content; }
+            let gemini_meaningful = value.get("candidates").and_then(Value::as_array).is_some_and(|candidates| candidates.iter().any(|candidate| {
+                candidate.get("content").and_then(|content| content.get("parts")).and_then(Value::as_array).is_some_and(|parts| parts.iter().any(|part| {
+                    part.get("text").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+                        || ["functionCall", "function_call"].iter().any(|key| part.get(*key).is_some_and(|call|
+                            call.get("name").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+                            || call.get("args").is_some_and(|args| !args.is_null() && args != &serde_json::json!({}))))
+                }))
+            }));
+            if value.get("candidates").and_then(Value::as_array).is_some_and(|candidates| candidates.iter().any(|candidate|
+                candidate.get("finishReason").or_else(|| candidate.get("finish_reason")).and_then(Value::as_str).is_some_and(|reason| !reason.trim().is_empty()))) {
+                self.terminal = true;
+            }
+            if meaningful || native_meaningful || gemini_meaningful { found = Frame::Content; }
             else if self.terminal && !matches!(found, Frame::Content) { found = Frame::Done; }
         }
         found
@@ -297,6 +309,23 @@ pub(super) fn timeout_at(started: Instant, seconds: u64) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_native_content_and_tools_are_semantic_but_signatures_usage_and_empty_terminals_are_not() {
+        for part in [serde_json::json!({"text":"answer"}), serde_json::json!({"text":"reasoning","thought":true}),
+            serde_json::json!({"functionCall":{"name":"run","args":{}},"thoughtSignature":"signature"})] {
+            let frame = super::super::sse::sse_frame(&serde_json::json!({"candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP"}]}));
+            let mut result = hold(Box::new(futures::stream::iter([Ok(frame.clone())])), None).await.unwrap();
+            assert_eq!(result.next().await.unwrap().unwrap(), frame);
+            let mut probe = ContentProbe::default(); assert!(matches!(probe.push(&frame), Frame::Content)); assert!(probe.terminal);
+        }
+        for value in [serde_json::json!({"usageMetadata":{"totalTokenCount":3}}),
+            serde_json::json!({"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"signature"}]}}]}),
+            serde_json::json!({"candidates":[{"finishReason":"STOP"}]})] {
+            let stream = Box::new(futures::stream::iter([Ok(super::super::sse::sse_frame(&value))]));
+            assert_eq!(hold(stream, None).await.err().unwrap().code.as_deref(), Some("route_empty_response"));
+        }
+    }
 
     fn rewritten_failure_stream(error: GatewayError, telemetry: Arc<RequestTelemetry>, content: bool) -> ByteStream {
         let prefix = if content {

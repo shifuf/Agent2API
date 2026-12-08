@@ -8,7 +8,7 @@ import {
 } from '../core/api'
 import { copyText, providerDisplayName, syncProviderLabels } from '../core/format'
 import { t } from '../core/i18n'
-import { formatUnitPrice, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
+import { formatUnitPrice, isExplicitFreePrice, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
 import { serverIdentity } from '../core/servers'
 import { store, useStore } from '../core/store'
 import {
@@ -24,6 +24,8 @@ import {
 import { GlyphIcon, ProviderAvatar } from '../ui/icons'
 import { UpstreamModelsView } from './ForkViews'
 
+const PAGE_SIZE = 50
+
 export function ModelsView() {
   const { server, revision, navTabs } = useStore()
   const pricing = usePricingDisplay()
@@ -31,6 +33,7 @@ export function ModelsView() {
   const [keyword, setKeyword] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [mode, setMode] = useState<'manage' | 'test'>('manage')
+  const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE)
 
   const loadModels = async (signal?: AbortSignal) => {
     const id = serverIdentity()
@@ -77,6 +80,13 @@ export function ModelsView() {
       return id.includes(q) || prov.includes(q) || aliases.includes(q)
     })
   }, [models, keyword])
+
+  useEffect(() => {
+    setVisibleLimit(PAGE_SIZE)
+  }, [keyword])
+
+  const shownModels = useMemo(() => filteredModels.slice(0, visibleLimit), [filteredModels, visibleLimit])
+  const hasMoreModels = shownModels.length < filteredModels.length
 
   const handleRefreshCatalog = async () => {
     if (refreshing) return
@@ -190,7 +200,8 @@ export function ModelsView() {
           description={t('请确认已添加账号并点击右上角刷新目录')}
         />
       ) : (
-        filteredModels.map((m, idx) => {
+        <>
+          {shownModels.map((m, idx) => {
           const id = m.id || m.name || `model-${idx}`
           const enabled = m.enabled !== false
           const p = m.pricing
@@ -198,7 +209,7 @@ export function ModelsView() {
           const srcCurrency = eff?.currency || p?.currency || 'usd'
           const priceText =
             p?.priced && eff
-              ? eff.input === 0 && eff.output === 0
+              ? isExplicitFreePrice(p)
                 ? t('免费')
                 : `${formatUnitPrice(eff.input, pricing.currency, pricing.exchangeRate, srcCurrency)} / ${formatUnitPrice(eff.output, pricing.currency, pricing.exchangeRate, srcCurrency)}`
               : t('未定价')
@@ -259,6 +270,9 @@ export function ModelsView() {
                     {p?.inPeak ? <span>{t('Peak')}</span> : null}
                   </button>
                   {m.supports_image_generation ? <TonalChip tone='primary'>{t('生图')}</TonalChip> : null}
+                  {m.supports_embeddings || m.kind === 'embedding' ? <TonalChip tone='primary'>{t('嵌入')}</TonalChip> : null}
+                  {m.supports_rerank || m.kind === 'rerank' ? <TonalChip tone='primary'>{t('重排')}</TonalChip> : null}
+                  {m.supports_decisions || m.kind === 'decision' ? <TonalChip tone='primary'>{t('决策')}</TonalChip> : null}
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <button
@@ -284,7 +298,18 @@ export function ModelsView() {
               </div>
             </RecordCard>
           )
-        })
+        })}
+          {hasMoreModels ? (
+            <button
+              type='button'
+              className='fc-btn is-sm'
+              style={{ width: '100%' }}
+              onClick={() => setVisibleLimit(n => n + PAGE_SIZE)}
+            >
+              {t('加载更多（已显示 {shown} / {total}）', { shown: shownModels.length, total: filteredModels.length })}
+            </button>
+          ) : null}
+        </>
       )}
     </CommonScaffold>
   )

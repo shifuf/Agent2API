@@ -31,6 +31,7 @@ pub(crate) enum ReplayError {
 /// 不可序列化的请求安全对象。只保存当前调用和永久禁止位，不保存每轮历史或业务 ID。
 pub(crate) struct ReplayGuard {
     state: Mutex<State>,
+    dispatch_stop: Arc<Mutex<bool>>,
 }
 
 struct State {
@@ -46,7 +47,12 @@ impl ReplayGuard {
     /// 只由 upstream 的请求上下文构造；同一意图的子调用必须继承已有 Arc。
     /// 固定宿主规则分类的独立意图边界见模块注释与 route_rules_runtime。
     pub(super) fn new() -> Self {
+        Self::with_dispatch_stop(Arc::new(Mutex::new(false)))
+    }
+
+    fn with_dispatch_stop(dispatch_stop: Arc<Mutex<bool>>) -> Self {
         Self {
+            dispatch_stop,
             state: Mutex::new(State {
                 blocked: false,
                 permanent_block: false,
@@ -58,9 +64,31 @@ impl ReplayGuard {
         }
     }
 
+    /// Parallel calls have separate preparation leases but share the final
+    /// logical-request admission barrier. Existing responses remain readable.
+    pub(super) fn parallel_branch(&self) -> Self {
+        Self::with_dispatch_stop(Arc::clone(&self.dispatch_stop))
+    }
+
+    pub(crate) fn stop_new_dispatches(&self) {
+        *self.dispatch_stop.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    }
+
+    pub(crate) fn dispatches_stopped(&self) -> bool {
+        self.dispatch_stop.lock().map(|stopped| *stopped).unwrap_or(true)
+    }
+
+    pub(crate) fn admit_dispatch(&self, mark: impl FnOnce()) -> bool {
+        let Ok(stopped) = self.dispatch_stop.lock() else { return false; };
+        if *stopped { return false; }
+        mark();
+        true
+    }
+
     /// 只读判断，不能把 false 当作准入凭证；真正开启调用必须经过 open_call。
     /// 安全锁异常一律按已禁止处理，与可容忍丢失的用量统计锁不同。
     pub(crate) fn blocked(&self) -> bool {
+        if self.dispatches_stopped() { return true; }
         match self.lock() {
             Ok(state) => state.blocked || state.permanent_block,
             Err(_) => true,
@@ -70,6 +98,7 @@ impl ReplayGuard {
     /// 同一请求只准一个活动调用；不会自动替换或撤销旧调用。
     /// 调用所有者必须先 close/drop，下一轮才能取得新的、不可复用的代次。
     pub(crate) fn open_call(self: &Arc<Self>) -> Result<CallLease, ReplayError> {
+        if self.dispatches_stopped() { return Err(ReplayError::Blocked); }
         let mut state = self.lock()?;
         if state.blocked || state.permanent_block {
             return Err(ReplayError::Blocked);

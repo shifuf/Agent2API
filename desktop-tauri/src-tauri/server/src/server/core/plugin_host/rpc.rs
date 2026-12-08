@@ -374,10 +374,12 @@ impl RpcAdapter {
         // 调用方取消等待不能让已发送的管理动作失去保护，完成或超时后才释放租约。
         crate::spawn_task(async move {
             let _lease = lease;
-            // The WASM call future is large. Each task-local scope stores its inner
-            // future, so nesting it inline exhausts the 8 MiB worker stack during
-            // capability discovery. Keep the call on the heap before wrapping it.
-            let call = Box::pin(host.call_coded_with_cancel(&method, params, timeout, cancel.as_ref()));
+            // 在 9 层 task_local 作用域嵌套前先把最内层调用装箱到堆上，避免未优化调试构建把巨大状态机逐层展开撑爆工作线程栈。
+            let call: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, GatewayError>> + Send>> = Box::pin(async move {
+                host.call_coded_with_cancel(&method, params, timeout, cancel.as_ref())
+                    .await
+                    .map_err(|error| rpc_error(provider, error, &method))
+            });
             crate::server::core::usage_query::diagnostics::scope(query_trace,
                 super::wasm::query_queue::scope(query_reservation,
                 crate::server::core::usage_query::scope_query_cancel(query_cancel,
@@ -386,14 +388,13 @@ impl RpcAdapter {
                             super::wasm::desktop_credentials::supplied_scope(supplied_credentials,
                                 super::wasm::desktop_credentials::import_scope(provider, desktop_selected,
                                     crate::server::core::runtime_capacity::caller_scope(capacity_caller,
-                                        crate::server::core::runtime_capacity::background_if(capacity_background,
-                                            call)),
+                                        crate::server::core::runtime_capacity::background_if(capacity_background, call)),
                                 ),
                             ),
                         ),
                     ),
                 ),
-            )).await.map_err(|error| rpc_error(provider, error, &method))
+            )).await
         }).await.map_err(|_| GatewayError::with_status(503, "插件调用任务中断"))?
     }
 
@@ -1497,7 +1498,7 @@ impl ProviderAdapter for RpcAdapter {
                 }
             };
 
-            let head = match first {
+            let mut head = match first {
                 super::StreamEvent::Head(head) => head,
                 // 与控制面还原同一状态/业务码；只有显式 provider_http 才交分类器。
                 super::StreamEvent::Done(Err(error)) => {
@@ -1573,6 +1574,20 @@ impl ProviderAdapter for RpcAdapter {
                 }
             };
 
+            let mut observed_protocol: Option<String> = None;
+            head.headers.retain(|name, value| {
+                if name.eq_ignore_ascii_case("x-agent2api-upstream-protocol") {
+                    if !value.trim().is_empty() {
+                        observed_protocol = Some(value.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(protocol) = observed_protocol.as_deref() {
+                telemetry.note_upstream_protocol(protocol);
+            }
             let conversation = opening.take().and_then(ErrorBodyScope::handoff_conversation);
             execution.finish_stream(id, head.status, stream, events, None, wire_model, telemetry, Some(head.headers), lease, conversation, workbuddy_failure, prepared_tools.and_then(|prepared| prepared.context))
                 .await

@@ -8,6 +8,7 @@ import { RoutingSelect } from './routing-select'
 import { supportsCreditExpiry } from './accounts-domain'
 import { activeGroupSortRules, groupSortSummary } from './accounts-group-settings'
 import { RouteIcon } from './routing-ui'
+import type { RouteAccountOrderMode } from './routing-types'
 
 export function RoutingCreditExpiry({ id, provider, sorting, now }: {
   id: string; provider: string; sorting?: AccountSorting | null; now: number
@@ -21,8 +22,9 @@ export function RoutingCreditExpiry({ id, provider, sorting, now }: {
   </small>
 }
 
-export function RoutingConsumptionOrder({ provider, sorting, independent, disabled, onSettings }: {
-  provider: string; sorting?: AccountSorting | null; independent: boolean; disabled: boolean; onSettings(): void
+export function RoutingConsumptionOrder({ provider, sorting, independent, disabled, orderMode, onOrderModeChange, onSettings }: {
+  provider: string; sorting?: AccountSorting | null; independent: boolean; disabled: boolean
+  orderMode?: RouteAccountOrderMode; onOrderModeChange?(mode: RouteAccountOrderMode): void; onSettings(): void
 }) {
   const [saving, setSaving] = React.useState(false)
   const pending = React.useRef(false)

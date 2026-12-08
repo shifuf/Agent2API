@@ -33,6 +33,7 @@ pub(super) struct Binding {
 
 impl Binding {
     pub(super) fn mark_dispatched(&self) { self.call.mark_dispatched(); }
+    pub(super) fn try_dispatch(&self) -> bool { self.call.try_dispatch() }
     pub(super) fn provider(&self) -> &str { self.call.provider() }
     pub(super) fn same_call(&self, other: &Self) -> bool {
         self.call == other.call

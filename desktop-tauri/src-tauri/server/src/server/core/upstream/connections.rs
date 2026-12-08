@@ -122,7 +122,7 @@ pub struct ConnectionGuard {
 }
 
 impl ConnectionGuard {
-    pub(super) fn new(connections: Connections) -> Self {
+    pub(in crate::server::core) fn new(connections: Connections) -> Self {
         Self { connections, account_id: None }
     }
 

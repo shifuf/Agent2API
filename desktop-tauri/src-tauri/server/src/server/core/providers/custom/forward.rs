@@ -72,14 +72,24 @@
 //! 绝不 unwrap/expect（release 是 panic=abort）；serde 解析失败一律退化为
 //! 「按原样透传」或「报一条明确错误」，绝不 panic。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use crate::server::core::protocol::native::WireProtocol;
 
+mod decisions;
+mod embeddings;
+mod images;
 mod native;
 mod errors;
+mod rerank;
 mod translate;
+pub(crate) mod session_recovery;
+pub(crate) use decisions::forward as forward_decisions;
+pub(crate) use embeddings::forward as forward_embeddings;
+pub(crate) use images::forward as forward_images;
+pub(crate) use rerank::forward as forward_rerank;
 use translate::ProtocolTranslateStream;
 
 use serde_json::Value;
@@ -87,7 +97,7 @@ use serde_json::Value;
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::custom_providers;
 use crate::server::core::model_rules;
-use crate::server::core::protocol::{anthropic_outbound, responses_outbound};
+use crate::server::core::protocol::{anthropic_outbound, gemini, responses_outbound};
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::core::providers::custom::emulation;
 use crate::server::core::upstream::connections::ConnectionGuard;
@@ -127,6 +137,52 @@ pub(crate) async fn forward(
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
+    budget: &mut crate::server::core::upstream::RetryBudget,
+) -> Result<ForwardOutcome, GatewayError> {
+    let mut recovery = None;
+    loop {
+        if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
+        if telemetry.replay_guard().blocked() || telemetry.response_started() {
+            return Err(crate::server::core::upstream::replay_guard::blocked_error());
+        }
+        let result = forward_once(store, provider_id, account_id, body, native_protocol, client_headers,
+            route_model, source_test, proxy.clone(), stream, telemetry, slot, connections, &mut recovery).await;
+        match result {
+            Err(mut error) => {
+                if let Some(attempt) = &recovery { attempt.attach_policy(&mut error, budget); }
+                let next = recovery.as_ref().and_then(|attempt| attempt.next(body, &error, telemetry, budget));
+                let Some((attempt, delay)) = next else { return Err(error); };
+                telemetry.note_attempt_retry("上游会话轮次到顶，按提供商会话头契约切换新会话重发", Some(i64::from(error.status_code)), delay);
+                recovery = Some(attempt);
+                let wait = tokio::time::sleep(std::time::Duration::from_millis(delay));
+                if let Some(cancel) = telemetry.cancel_token() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(crate::server::core::upstream::cancellation::cancelled_error()),
+                        _ = wait => {}
+                    }
+                } else { wait.await; }
+            }
+            other => return other,
+        }
+    }
+}
+
+async fn forward_once(
+    store: &AccountStore,
+    provider_id: &str,
+    account_id: &str,
+    body: &Value,
+    native_protocol: Option<WireProtocol>,
+    client_headers: &HeaderMap,
+    route_model: Option<&str>,
+    source_test: bool,
+    proxy: Option<ResolvedProxy>,
+    stream: bool,
+    telemetry: &Arc<RequestTelemetry>,
+    slot: &mut Option<InFlightGuard>,
+    connections: &mut ConnectionGuard,
+    recovery: &mut Option<session_recovery::Attempt>,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 配置与凭证（顺序：先家后账号，错误文案各自指向要修的地方）──────
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
@@ -148,6 +204,31 @@ pub(crate) async fn forward(
         custom_providers::PROTOCOL_CHAT_COMPLETIONS => None,
         custom_providers::PROTOCOL_RESPONSES => Some(OutboundKind::Responses),
         custom_providers::PROTOCOL_ANTHROPIC => Some(OutboundKind::Anthropic),
+        custom_providers::PROTOCOL_GEMINI => Some(OutboundKind::Gemini),
+        custom_providers::PROTOCOL_IMAGES => {
+            return Err(GatewayError::bad_request(
+                "该模型使用图片生成协议，请通过 POST /v1/images/generations 或 POST /v1/images/edits 调用",
+            )
+            .with_code("image_generation_required"));
+        }
+        custom_providers::PROTOCOL_EMBEDDINGS => {
+            return Err(GatewayError::bad_request(
+                "该模型使用嵌入协议，请通过 POST /v1/embeddings 调用",
+            )
+            .with_code("embedding_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_RERANK => {
+            return Err(GatewayError::bad_request(
+                "该模型使用重排协议，请通过 POST /v1/rerank 调用",
+            )
+            .with_code("rerank_endpoint_required"));
+        }
+        custom_providers::PROTOCOL_DECISIONS | custom_providers::PROTOCOL_SYSTEMONE => {
+            return Err(GatewayError::bad_request(
+                "该模型使用决策协议，请通过 POST /v1/decisions 或 POST /v1/systemone 调用",
+            )
+            .with_code("decision_endpoint_required"));
+        }
         other => {
             return Err(GatewayError::with_status(
                 400,
@@ -158,6 +239,7 @@ pub(crate) async fn forward(
             ));
         }
     };
+    telemetry.note_upstream_protocol(protocol);
     if account_id.trim().is_empty() {
         return Err(GatewayError::with_status(
             503,
@@ -205,18 +287,36 @@ pub(crate) async fn forward(
     // 最终地址之后**再过一次读侧迁移（提供商层已在 `custom_providers::item_of`
     // 过了一遍，账号覆盖项只在这里能碰到）。
     let base_url = custom_providers::migrate_base_url(&base_url, quirks.emulate_opencode);
+    let recovery_endpoint = if native_protocol == Some(WireProtocol::Responses)
+        || native_protocol.is_none() && matches!(kind, Some(OutboundKind::Responses)) {
+        crate::server::core::request_plugins::xingchi::responses_endpoint(&base_url, &quirks.url_suffix)
+    } else { String::new() };
+    let plugin_settings = crate::server::core::request_plugins::xingchi::settings_for(account_id);
+    let allowed_settings = plugin_settings.as_ref().filter(|_| session_recovery::target_allowed(&recovery_endpoint));
+    if recovery.as_ref().is_some_and(|attempt| !allowed_settings.is_some_and(|settings| attempt.matches(settings))) {
+        return Err(GatewayError::with_status(409, "续接插件配置或上游地址已改变，未重发请求")
+            .with_code("session_recovery_configuration_changed"));
+    }
+    if recovery.is_none() {
+        *recovery = allowed_settings.and_then(|settings| session_recovery::Attempt::prepare(
+            settings, provider_id, account_id, client_headers, body, &recovery_endpoint));
+    }
+    let recovery = recovery.as_ref();
+    let compatible_body = strip_assistant_reasoning(body, &provider, protocol);
+    let body = compatible_body.as_ref();
     let user_agent = crate::server::core::user_agent::override_value(provider_id, &credential.user_agent);
     if let Some(native_protocol) = native_protocol {
         if WireProtocol::from_provider(protocol) != Some(native_protocol) {
             return Err(GatewayError::with_status(409, "提供商协议在转发前发生变化，请重试；未发送错误协议的请求"));
         }
-        return native::forward(
+        return Box::pin(native::forward(
             native_protocol, provider_id, account_id, &credential.api_key, user_agent,
-            &base_url, &quirks, body, route_model, client_headers, proxy, stream, telemetry, slot, connections,
-        ).await;
+            &base_url, &quirks, body, route_model, client_headers, proxy, stream, telemetry, slot, connections, recovery,
+        ))
+        .await;
     }
     if let Some(kind) = kind {
-        return forward_translated(
+        return Box::pin(forward_translated(
             kind,
             provider_id,
             account_id,
@@ -232,7 +332,8 @@ pub(crate) async fn forward(
             telemetry,
             slot,
             connections,
-        )
+            recovery,
+        ))
         .await;
     }
     // chat 透传出口：入口翻译（Anthropic / Responses）暂存的内部字段（`_wb_*`，
@@ -303,6 +404,7 @@ pub(crate) async fn forward(
     quirks.apply_to(&mut headers);
     // 只有提供商允许的账号覆盖才在配套请求头之后生效。
     apply_user_agent_override(&mut headers, user_agent);
+    if let Some(recovery) = recovery { recovery.apply(&mut headers); }
 
     let outbound_model = outbound.get("model").and_then(Value::as_str).unwrap_or("");
     logging::verbose(
@@ -322,9 +424,8 @@ pub(crate) async fn forward(
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
     };
-    let response = crate::server::core::upstream::request::send_chat_request_tracked(&transport, Some(&telemetry.dispatch_tracker()))
-        .await
-        .map_err(|error| error.to_gateway_error())?;
+    let response = send_chat(&transport, telemetry).await?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（见模块头）────────────────
     let status = response.status().as_u16();
@@ -362,13 +463,15 @@ pub(crate) async fn forward(
     }
 }
 
-/// 出站翻译协议（[`forward_translated`] 两个分支的差异点收敛在这个枚举上）
+/// 出站翻译协议（[`forward_translated`] 各分支的差异点收敛在这个枚举上）
 #[derive(Clone, Copy)]
 enum OutboundKind {
     /// OpenAI Responses（`POST {base}/responses`）
     Responses,
     /// Anthropic Messages（`POST {base}/v1/messages`）
     Anthropic,
+    /// Google Gemini（`POST {versioned_base}/models/{model}:streamGenerateContent?alt=sse`）
+    Gemini,
 }
 
 impl OutboundKind {
@@ -377,6 +480,7 @@ impl OutboundKind {
         match self {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -388,22 +492,22 @@ impl OutboundKind {
 /// GLM / MiniMax 的 `?beta=true` 与 `Anthropic-Beta`、OpenRouter 的来源头、
 /// MiniMax 的工具 type 补齐），手写的家没有这几个键 —— 提取时缺省即「无特判」，
 /// 旧记录不用迁移。
-struct ProviderQuirks {
+pub(super) struct ProviderQuirks {
     /// 原样追加到出站 URL 末尾的查询串（如 `?beta=true`）
-    url_suffix: String,
+    pub(super) url_suffix: String,
     /// 合并到默认头上的静态额外头（同名覆盖默认头）
-    headers: Vec<(String, String)>,
+    pub(super) headers: Vec<(String, String)>,
     /// 发 anthropic 上游时给每个工具补 `type: "custom"`（MiniMax 拒绝无 type 工具）
-    tool_type_custom: bool,
+    pub(super) tool_type_custom: bool,
     /// 是否按 **OpenCode 官方 CLI 的形状**补齐出站请求（`clientEmulation`，
     /// 见 [`emulation`]）：无 key 用匿名凭证 `public`、补官方会话头、请求体补
     /// 两个桩工具 —— OpenCode Zen 的免费档只有这个形状才放行。**会改写请求体**，
     /// 所以只在记录显式声明时生效。
-    emulate_opencode: bool,
+    pub(super) emulate_opencode: bool,
 }
 
 impl ProviderQuirks {
-    fn from_provider(provider: &Value) -> Self {
+    pub(super) fn from_provider(provider: &Value) -> Self {
         // 盘上数据已经过读侧归一（custom_providers::item_of），这里只做防
         // 御性提取：类型不对的值按缺省跳过，绝不让特判把转发拖成 panic
         let headers = provider
@@ -443,7 +547,7 @@ impl ProviderQuirks {
     /// 把特判头按名合并进默认头：同名（ASCII 不区分大小写）的默认头被覆盖，
     /// 其余追加在后面。覆盖默认凭证头（Authorization / x-api-key）意味着换一种
     /// 鉴权方式 —— 那是记录持有者的选择，这里只负责如实执行。
-    fn apply_to(&self, headers: &mut Vec<(String, String)>) {
+    pub(super) fn apply_to(&self, headers: &mut Vec<(String, String)>) {
         for (key, value) in &self.headers {
             match headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
                 Some(slot) => slot.1 = value.clone(),
@@ -499,7 +603,7 @@ impl ProviderQuirks {
 
 /// 已经过提供商策略过滤的账号 User-Agent，在配套头拼好后覆盖同名头。
 /// 值在落库时完成校验；空串保留默认身份，不产生重复请求头。
-fn apply_user_agent_override(headers: &mut Vec<(String, String)>, user_agent: &str) {
+pub(super) fn apply_user_agent_override(headers: &mut Vec<(String, String)>, user_agent: &str) {
     crate::server::core::user_agent::apply(headers, user_agent);
 }
 
@@ -526,6 +630,7 @@ async fn forward_translated(
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
+    recovery: Option<&session_recovery::Attempt>,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 请求体：先在 chat 体上做自定义语义的改写，再整体翻译 ──────
     // （模型名映射与思考等级绑定是「客户端语义」的修正，与协议无关；
@@ -555,7 +660,13 @@ async fn forward_translated(
     let api_key = api_key.trim();
     let has_key = !api_key.is_empty();
 
-    let (url, headers, mut payload) = match kind {
+    let session_key = if matches!(kind, OutboundKind::Gemini) {
+        gemini::session_key_from_chat(&outbound_chat)
+    } else {
+        String::new()
+    };
+
+    let (url, mut headers, mut payload) = match kind {
         OutboundKind::Responses => {
             let url = format!(
                 "{}/responses{}",
@@ -633,8 +744,36 @@ async fn forward_translated(
                 crate::server::core::user_agent::override_value(provider_id, user_agent));
             (url, headers, payload)
         }
+        OutboundKind::Gemini => {
+            let url = gemini::endpoint_url(base_url, &wire_model, true, &quirks.url_suffix);
+            let payload = gemini::gemini_request_from_chat(
+                &outbound_chat,
+                &wire_model,
+                &session_key,
+            )
+            .map_err(|message| GatewayError::with_status(400, message))?;
+            let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+            if has_key {
+                headers.push(("x-goog-api-key".to_string(), api_key.to_string()));
+            }
+            quirks.apply_emulation_headers(&mut headers, api_key, &outbound_chat, base_url);
+            quirks.apply_to(&mut headers);
+            apply_user_agent_override(&mut headers,
+                crate::server::core::user_agent::override_value(provider_id, user_agent));
+            (url, headers, payload)
+        }
     };
+    if let Some(recovery) = recovery { recovery.apply(&mut headers); }
     super::tool_schema::normalize_grok_tools(&mut payload);
+    let level = match kind {
+        OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),
+        OutboundKind::Responses => payload.pointer("/reasoning/effort").and_then(Value::as_str).map(str::to_string),
+        OutboundKind::Gemini => gemini::read_thinking_effort(&payload),
+    };
+    telemetry.note_upstream_reasoning(level);
+    if let Some(capture) = telemetry.capture() {
+        capture.reset_request(&url, provider_id, &headers, &payload);
+    }
     let payload = serde_json::to_string(&payload)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
 
@@ -655,9 +794,8 @@ async fn forward_translated(
         // 自定义家没有能力位（用户自己配的出口就是唯一口径：配了就代理，没配就直连）
         system_proxy_when_unset: false,
     };
-    let response = crate::server::core::upstream::request::send_chat_request_tracked(&transport, Some(&telemetry.dispatch_tracker()))
-        .await
-        .map_err(|error| error.to_gateway_error())?;
+    let response = send_chat(&transport, telemetry).await?;
+    telemetry.note_upstream_request_id(response.headers());
 
     // ── 响应：2xx 打包 outcome；非 2xx 分类（与 chat 分支同一套）──────
     // 两种协议的错误体形状不同（responses 是 {error:{message}}、anthropic
@@ -674,8 +812,16 @@ async fn forward_translated(
     // 上游字节流先过协议翻译（→ 标准 chat SSE），再交给既有消费层：
     // 流式进 ForwardStream（reasoning 合并 / usage 提取 / model 回写），
     // 非流式进聚合器 —— 槽位与连接计数的移交时序与 chat 分支逐字同构
-    let translated =
-        Box::pin(ProtocolTranslateStream::new(kind, &wire_model, response, telemetry));
+    let preflighted = recovery.is_some() && matches!(kind, OutboundKind::Responses);
+    let response = if preflighted { session_recovery::preflight(response, telemetry).await? } else { response };
+    let translated = ProtocolTranslateStream::new(
+        kind,
+        &wire_model,
+        &session_key,
+        response,
+        telemetry,
+    );
+    let translated = Box::pin(if preflighted { translated.already_captured() } else { translated });
     if stream {
         Ok(ForwardOutcome::Stream {
             status,
@@ -696,6 +842,43 @@ async fn forward_translated(
         .await?;
         Ok(ForwardOutcome::Completion { body: aggregated.body })
     }
+}
+
+/// Cancellation and the shared replay barrier apply to every custom chat transport.
+async fn send_chat(transport: &TransportRequest, telemetry: &Arc<RequestTelemetry>) -> Result<reqwest::Response, GatewayError> {
+    if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
+    if telemetry.replay_guard().blocked() || telemetry.response_started() {
+        return Err(crate::server::core::upstream::replay_guard::blocked_error());
+    }
+    let dispatch = telemetry.dispatch_tracker();
+    let send = crate::server::core::upstream::request::send_chat_request_tracked(transport, Some(&dispatch));
+    let response = if let Some(cancel) = telemetry.cancel_token() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(crate::server::core::upstream::cancellation::cancelled_error()),
+            result = send => result,
+        }
+    } else { send.await };
+    response.map_err(|error| error.to_gateway_error())
+}
+
+fn strip_assistant_reasoning<'a>(body: &'a Value, provider: &Value, protocol: &str) -> Cow<'a, Value> {
+    if protocol != custom_providers::PROTOCOL_CHAT_COMPLETIONS
+        || provider.get("stripAssistantReasoning").and_then(Value::as_bool) != Some(true)
+        || !body.get("messages").and_then(Value::as_array).is_some_and(|messages| messages.iter().any(|message|
+            message["role"] == "assistant" && (message.get("reasoning_content").is_some() || message.get("reasoning").is_some()))) {
+        return Cow::Borrowed(body);
+    }
+    let mut outbound = body.clone();
+    if let Some(messages) = outbound.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages.iter_mut().filter(|message| message["role"] == "assistant") {
+            if let Some(message) = message.as_object_mut() {
+                message.remove("reasoning_content");
+                message.remove("reasoning");
+            }
+        }
+    }
+    Cow::Owned(outbound)
 }
 
 /// 请求体改写：返回（要发出去的体, SSE/聚合回写参数）。
@@ -897,7 +1080,7 @@ fn reset_text_at(reset_at: i64) -> String {
 
 /// 出口的可读描述（与 `upstream::describe_proxy` 同口径；那一个是
 /// `pub(super)`，为了一行 verbose 日志不值得放宽 —— 留一份两行实现）。
-fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
+pub(super) fn describe_proxy(proxy: Option<&ResolvedProxy>) -> String {
     match proxy {
         Some(proxy) if !proxy.label.is_empty() => proxy.label.clone(),
         Some(proxy) => proxy.host.clone(),
@@ -979,5 +1162,42 @@ mod retry_after_tests {
         assert_eq!(error.retry_after_secs, Some(9_223_372_036_854_775_807));
         assert!(!error.message.contains("（）"));
         assert_eq!(classify_custom_error(503, "busy", Some("0")).retry_after_secs, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_compat_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_compat_strips_only_assistant_history_fields() {
+        let body = json!({"model":"example","reasoning_effort":"high","metadata":{"session":"keep"},"messages":[
+            {"role":"user","content":"question","reasoning":"keep"},
+            {"role":"assistant","content":null,"reasoning_content":"private thought","reasoning":{"content":"thought"},
+                "tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call-1","content":"result","reasoning":"keep"}
+        ]});
+        let result = strip_assistant_reasoning(&body, &json!({"stripAssistantReasoning":true}), "chat_completions");
+        let mut expected = body.clone();
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning_content");
+        expected["messages"][1].as_object_mut().unwrap().remove("reasoning");
+        assert_eq!(result.as_ref(), &expected);
+        assert!(body["messages"][1].get("reasoning_content").is_some());
+    }
+
+    #[test]
+    fn reasoning_compat_is_explicit_and_chat_only() {
+        let body = json!({"messages":[{"role":"assistant","reasoning_content":"keep"}]});
+        for provider in [json!({}), json!({"stripAssistantReasoning":false}), json!({"stripAssistantReasoning":"true"})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
+        let provider = json!({"stripAssistantReasoning":true});
+        for protocol in ["responses","anthropic"] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, protocol), Cow::Borrowed(_)));
+        }
+        for body in [Value::Null, json!({}), json!({"messages":[{"role":"assistant","content":"answer"}]})] {
+            assert!(matches!(strip_assistant_reasoning(&body, &provider, "chat_completions"), Cow::Borrowed(_)));
+        }
     }
 }

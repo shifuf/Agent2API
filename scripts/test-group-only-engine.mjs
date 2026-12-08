@@ -36,8 +36,12 @@ const base = `http://127.0.0.1:${port}`
 // The fixture implements the real plugin RPC boundary; all image HTTP is still
 // performed by the production gateway and its normal routing/retry machinery.
 const pluginDir = path.join(directory, 'plugins', 'engine-fixture', '1.0.0')
+const fixtureName = process.platform === 'win32' ? 'fixture.exe' : 'fixture'
+const fixtureArch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch]
+const fixtureOs = { win32: 'pc-windows-msvc', linux: 'unknown-linux-gnu', darwin: 'apple-darwin' }[process.platform]
+assert.ok(fixtureArch && fixtureOs, 'The native fixture requires a supported host platform')
 await mkdir(pluginDir, { recursive: true })
-await copyFile(process.execPath, path.join(pluginDir, 'fixture.exe'))
+await copyFile(process.execPath, path.join(pluginDir, fixtureName))
 const fixturePath = path.join(pluginDir, 'fixture.cjs')
 await writeFile(fixturePath, `
 const readline = require('node:readline');
@@ -65,9 +69,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 `)
 const declared = imageProviders.map(id => ({ id, label: id }))
 await writeFile(path.join(pluginDir, 'pack.json'), JSON.stringify({ id: 'engine-fixture', name: 'Engine fixture', version: '1.0.0', protocol: 1,
-  providers: declared, entry: { 'x86_64-pc-windows-msvc': 'fixture.exe' } }))
+  providers: declared, entry: { [`${fixtureArch}-${fixtureOs}`]: fixtureName } }))
 await writeFile(path.join(directory, 'plugins', 'plugins.json'), JSON.stringify({ packs: [{ id: 'engine-fixture', version: '1.0.0', enabled: true,
-  providers: Object.fromEntries(imageProviders.map(id => [id, true])), entry: 'fixture.exe', manifest_providers: declared }] }))
+  providers: Object.fromEntries(imageProviders.map(id => [id, true])), entry: fixtureName, manifest_providers: declared }] }))
 const child = spawn(executable, [], { windowsHide: true, cwd: directory, stdio: ['ignore', 'pipe', 'pipe'],
   env: { ...process.env, AGENT2API_PROXY_HOME: directory, AGENT2API_HOST: '127.0.0.1', AGENT2API_PROXY_PORT: String(port),
     AGENT2API_PROXY_API_KEY: adminKey, AGENT2API_ACCOUNT_KEY: '5'.repeat(64), AGENT2API_SELF_UPDATE: '0', AGENT2API_WINDOWS_UPDATE: '0',

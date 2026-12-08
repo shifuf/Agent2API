@@ -5,11 +5,13 @@ use bytes::Bytes;
 use futures::{StreamExt, stream::BoxStream};
 use serde_json::Value;
 
-use crate::server::core::upstream::{ForwardOutcome, ForwardRequest, UpstreamService, sse};
-use crate::server::errors::GatewayError;
+use crate::server::core::upstream::sse;
 
 type Source = BoxStream<'static, Result<Bytes, std::io::Error>>;
 
+/// Fast results keep their HTTP status. A slower streaming handler stays owned
+/// by the response body, including its original disconnect guard and inference
+/// leases. Dropping that body drops the handler rather than scheduling a retry.
 pub(super) async fn response<F>(future: F, streaming: bool, protocol: crate::server::core::protocol::native::WireProtocol, client_model: String) -> axum::response::Response
 where F: std::future::Future<Output = axum::response::Response> + Send + 'static {
     if !streaming { return future.await; }
@@ -22,11 +24,36 @@ where F: std::future::Future<Output = axum::response::Response> + Send + 'static
     let source = futures::stream::once(async move {
         let response = pending.await;
         if response.status().is_success() {
+            let chat_json = protocol == crate::server::core::protocol::native::WireProtocol::Chat
+                && response.headers().get(axum::http::header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("application/json"));
+            if chat_json {
+                // A genuine completed Chat body may arrive after streaming headers
+                // were handed off. Keep the former deferred-forward normalization.
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap_or_default();
+                let mut body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({
+                    "error":{"message":"上游 Chat 响应无法读取","type":"server_error"}
+                }));
+                if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
+                    for choice in choices {
+                        if let Some(object) = choice.as_object_mut() {
+                            if let Some(message) = object.remove("message") { object.insert("delta".into(), message); }
+                        }
+                    }
+                }
+                return futures::stream::iter([Ok(sse::sse_frame(&body)), Ok(Bytes::from_static(b"data: [DONE]\n\n"))]).boxed();
+            }
             return response.into_body().into_data_stream().map(|chunk| chunk.map_err(std::io::Error::other)).boxed();
         }
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap_or_default();
         let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({"error":{"message":"上游请求失败","type":"server_error"}}));
         let error = body.get("error").cloned().unwrap_or(body);
+        if protocol == crate::server::core::protocol::native::WireProtocol::Chat {
+            return futures::stream::iter([
+                Ok(sse::sse_frame(&serde_json::json!({"error":error}))),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ]).boxed();
+        }
         if protocol == crate::server::core::protocol::native::WireProtocol::Responses {
             // No upstream stream was returned. Use the upstream converter's
             // error lifecycle, including a failed response and event sequence.
@@ -36,49 +63,7 @@ where F: std::future::Future<Output = axum::response::Response> + Send + 'static
         let event = serde_json::json!({"type":"error","error":error});
         futures::stream::once(async move { Ok(Bytes::from(format!("event: error\ndata: {event}\n\n"))) }).boxed()
     }).flatten().boxed();
-    super::pipeline::sse_response(axum::http::StatusCode::OK, Box::new(source))
-}
-
-/// Fast failures keep their HTTP status. Once streaming headers are handed off,
-/// the owned future finishes through protocol error frames instead. Dropping the
-/// body drops this future, including its pending attempt and inference leases.
-pub(super) async fn forward(service: UpstreamService, request: ForwardRequest) -> Result<ForwardOutcome, GatewayError> {
-    if !request.stream { return service.forward(request).await; }
-    let telemetry = request.telemetry.clone();
-    let mut pending = Box::pin(async move { service.forward(request).await });
-    tokio::select! {
-        biased;
-        result = &mut pending => return result,
-        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-    }
-    let source = futures::stream::once(async move {
-        match pending.await {
-            Ok(ForwardOutcome::Stream { stream, .. }) => stream.boxed(),
-            Ok(ForwardOutcome::Completion { mut body }) => {
-                // Some adapters can complete without a streaming body. Normalize
-                // their final Chat message into the same delta shape converters use.
-                if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
-                    for choice in choices {
-                        if let Some(object) = choice.as_object_mut() {
-                            if let Some(message) = object.remove("message") { object.insert("delta".into(), message); }
-                        }
-                    }
-                }
-                futures::stream::iter([Ok(sse::sse_frame(&body)), Ok(Bytes::from_static(b"data: [DONE]\n\n"))]).boxed()
-            }
-            Ok(ForwardOutcome::Native(_)) => {
-                let error = GatewayError::with_status(502, "Chat入口收到了不匹配的原生协议响应");
-                telemetry.note_error(&error.message);
-                futures::stream::iter([Ok(sse::sse_frame(&error.payload())), Ok(Bytes::from_static(b"data: [DONE]\n\n"))]).boxed()
-            }
-            Err(error) => {
-                telemetry.note_error(&error.message);
-                telemetry.finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
-                futures::stream::iter([Ok(sse::sse_frame(&error.payload())), Ok(Bytes::from_static(b"data: [DONE]\n\n"))]).boxed()
-            }
-        }
-    }).flatten().boxed();
-    Ok(ForwardOutcome::Stream { status: 200, stream: Box::new(source) })
+    super::pipeline::sse_response_with_keepalive(axum::http::StatusCode::OK, Box::new(keepalive(source)), false)
 }
 
 /// Apply after protocol conversion and accounting. Comments carry no model
@@ -112,6 +97,46 @@ pub(super) fn keepalive(source: Source) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::errors::GatewayError;
+
+    #[tokio::test]
+    async fn delayed_chat_failure_preserves_error_fields_and_chat_terminal_after_heartbeat() {
+        let reply = response(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            GatewayError::with_status(429, "fixture quota failure").with_code("fixture_code")
+                .upstream_code(6010).with_retry_after_seconds(17).payload_response()
+        }, true, crate::server::core::protocol::native::WireProtocol::Chat, "Fixture/Chat".into()).await;
+        assert_eq!(reply.status(), 200);
+        let bytes = axum::body::to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.starts_with(": keep-alive\n\n"));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        assert!(!text.contains("event:"));
+        let frame = text.lines().find_map(|line| line.strip_prefix("data: ").filter(|data| *data != "[DONE]")).unwrap();
+        let error: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(error["error"]["message"], "fixture quota failure");
+        assert_eq!(error["error"]["code"], "fixture_code");
+        assert_eq!(error["error"]["upstream_code"], 6010);
+        assert!(!text.contains("choices"), "a final failure must not fabricate a completed Chat reply");
+    }
+
+    #[tokio::test]
+    async fn delayed_completed_chat_body_remains_a_valid_chat_stream() {
+        let reply = response(async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            super::super::pipeline::json_response(serde_json::json!({
+                "model":"Fixture/Chat","choices":[{"message":{"role":"assistant","content":"genuine completed answer"},"finish_reason":"stop"}]
+            }))
+        }, true, crate::server::core::protocol::native::WireProtocol::Chat, "Fixture/Chat".into()).await;
+        let bytes = axum::body::to_bytes(reply.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.starts_with(": keep-alive\n\n"));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+        let frame = text.lines().find_map(|line| line.strip_prefix("data: ").filter(|data| *data != "[DONE]")).unwrap();
+        let body: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(body["choices"][0]["delta"]["content"], "genuine completed answer");
+        assert!(body["choices"][0].get("message").is_none());
+    }
 
     #[tokio::test]
     async fn native_wait_preserves_fast_failure_status() {

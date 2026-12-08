@@ -66,6 +66,7 @@ use serde_json::{json, Map, Value};
 
 use crate::server::config;
 use crate::server::core::crypto::{self, SecretScope};
+use crate::server::core::key_usage::KeyUsageLimit;
 use crate::server::logging;
 
 /// 现役形态：`apiKeys` 数组（本模块的读写主体）
@@ -86,6 +87,8 @@ const LEGACY_ID: &str = "legacy";
 const LEGACY_NAME: &str = "默认 Key";
 /// 与旧版一致的最小长度
 pub const MIN_KEY_LENGTH: usize = 8;
+/// 单把网关 Key 允许配置的最大并发上限（0 或 null = 不限制）
+pub const MAX_KEY_CONCURRENT: u32 = 10_000;
 
 /// 一条 Key 记录
 #[derive(Clone, Debug)]
@@ -99,6 +102,10 @@ pub struct ApiKeyEntry {
     pub allowed_providers: Vec<String>,
     /// 可用模型白名单（**对外模型名**，含映射 alias）；**空 = 不限制**
     pub allowed_models: Vec<String>,
+    /// 用量限制（Token 用量或请求次数二选一，支持日/周/月/累计上限）；`None` = 不限制
+    pub usage_limit: Option<KeyUsageLimit>,
+    /// 同一时刻最多允许多少个请求并发执行；`None` = 不限制
+    pub max_concurrent: Option<u32>,
     /// 这条记录的 `key` **解不开**（密钥文件被删/被换），处于降级态。
     ///
     /// 为 true 时 `key` 里放的是**原样的密文信封**（不是明文）：
@@ -144,6 +151,16 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 /// 白名单列表 → 落盘形态（**空也写成 `[]`**，见模块头）
 fn list_value(list: &[String]) -> Value {
     Value::Array(list.iter().map(|item| Value::String(item.clone())).collect())
+}
+
+/// 读侧容错解析 `maxConcurrent`：缺失 / null / 非正整数 / 超界均视为不限制（`None`）。
+fn parse_max_concurrent_tolerant(value: Option<&Value>) -> Option<u32> {
+    let n = value?.as_u64()?;
+    if (1..=u64::from(MAX_KEY_CONCURRENT)).contains(&n) {
+        Some(n as u32)
+    } else {
+        None
+    }
 }
 
 /// 「有一把网关 Key 解不开」的**进程级一次性**告警。
@@ -247,6 +264,8 @@ impl ApiKeyEntry {
             created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
             allowed_providers: string_list(value.get("allowedProviders")),
             allowed_models: string_list(value.get("allowedModels")),
+            usage_limit: KeyUsageLimit::from_value(value.get("usageLimit")),
+            max_concurrent: parse_max_concurrent_tolerant(value.get("maxConcurrent")),
             key_unreadable,
         })
     }
@@ -279,6 +298,8 @@ impl ApiKeyEntry {
             "createdAt": self.created_at,
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
+            "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
+            "maxConcurrent": self.max_concurrent,
         }))
     }
 
@@ -297,6 +318,8 @@ impl ApiKeyEntry {
             "createdAt": self.created_at,
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
+            "usageLimit": self.usage_limit.as_ref().map(KeyUsageLimit::to_value).unwrap_or(Value::Null),
+            "maxConcurrent": self.max_concurrent,
         })
     }
 }
@@ -402,6 +425,8 @@ fn legacy_entry_from_str(stored: &str) -> Option<ApiKeyEntry> {
         // 与它升级前的行为（放行一切）逐字一致
         allowed_providers: Vec::new(),
         allowed_models: Vec::new(),
+        usage_limit: None,
+        max_concurrent: None,
         key_unreadable,
     })
 }
@@ -647,6 +672,8 @@ pub fn add(
     key: Option<&str>,
     allowed_providers: Vec<String>,
     allowed_models: Vec<String>,
+    usage_limit: Option<KeyUsageLimit>,
+    max_concurrent: Option<u32>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let key = match key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -670,6 +697,8 @@ pub fn add(
         created_at,
         allowed_providers,
         allowed_models,
+        usage_limit: usage_limit.filter(KeyUsageLimit::is_active),
+        max_concurrent: max_concurrent.filter(|v| *v > 0 && *v <= MAX_KEY_CONCURRENT),
         // 刚生成的 Key 当然是明文可读的，与降级态无关
         key_unreadable: false,
     };
@@ -680,7 +709,7 @@ pub fn add(
     Ok(entry)
 }
 
-/// 改名 / 启停 / 改白名单（`None` = 该项不动，与原来的两字段语义一致）。
+/// 改名 / 启停 / 改白名单 / 改用量限制 / 改并发上限（`None` = 该项不动，与原来的两字段语义一致）。
 ///
 /// ── 白名单为什么用 `Option<Vec<String>>` 而不是 `Vec<String>` ──────
 /// `PATCH /api/keys/{id}` 是部分更新：旧版前端只发 `{name}` / `{enabled}`，
@@ -693,6 +722,8 @@ pub fn update(
     enabled: Option<bool>,
     allowed_providers: Option<Vec<String>>,
     allowed_models: Option<Vec<String>>,
+    usage_limit: Option<Option<KeyUsageLimit>>,
+    max_concurrent: Option<Option<u32>>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
@@ -709,6 +740,12 @@ pub fn update(
     }
     if let Some(list) = allowed_models {
         entry.allowed_models = list;
+    }
+    if let Some(limit) = usage_limit {
+        entry.usage_limit = limit.filter(KeyUsageLimit::is_active);
+    }
+    if let Some(limit) = max_concurrent {
+        entry.max_concurrent = limit.filter(|v| *v > 0 && *v <= MAX_KEY_CONCURRENT);
     }
     let updated = entry.clone();
     save(&entries)?;

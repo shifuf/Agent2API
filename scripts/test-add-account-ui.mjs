@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createFixturePanelSession, installFixturePanelSession } from './fixtures/panel-session.mjs'
+import { isolateUpdateNotice } from './fixtures/update-notice.mjs'
 
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright')
 const home = await mkdtemp(path.join(os.tmpdir(), 'agent2api-add-account-ui-'))
@@ -68,6 +69,7 @@ try {
       viewport: { width: 1440, height: 1000 },
       isMobile: mobile, hasTouch: mobile })
     await installFixturePanelSession(context, base, session, key)
+    await isolateUpdateNotice(context)
     const page = await context.newPage()
     page.setDefaultTimeout(6000)
     page.on('pageerror', error => errors.push({ label, error: error.stack }))
@@ -84,7 +86,30 @@ try {
       assert.equal(await page.getByText('界面渲染异常，请重试或关闭后重新打开。', { exact: true }).count(), 0)
       await page.locator('#custom-name-input:visible').waitFor()
     }
+    const assertNarrowFormFits = async (entry, phase) => {
+      if (width !== 390) return
+      await pause(250) // Measure and capture the final dialog/selection transition positions.
+      const layout = await page.locator('.channel-account-dialog:visible .acct-dlg-scroll').evaluate(scroll => {
+        const box = scroll.getBoundingClientRect()
+        return { left: box.left, right: box.left + scroll.clientWidth, scrollLeft: scroll.scrollLeft,
+          scrollWidth: scroll.scrollWidth, clientWidth: scroll.clientWidth,
+          elements: [...scroll.querySelectorAll('.add-field > label,.add-field > input,.channel-protocol-tabs,.channel-editor-title > strong,[data-key-row] input,[data-key-row] button')]
+            // Base UI keeps 1px aria-hidden inputs solely for native form bookkeeping.
+            .filter(node => node.getClientRects().length && node.getAttribute('aria-hidden') !== 'true')
+            .map(node => { const rect = node.getBoundingClientRect(); return { tag: node.tagName,
+              text: node.tagName === 'INPUT' ? node.getAttribute('aria-label') || node.id : node.textContent,
+              left: rect.left, right: rect.right } }) }
+      })
+      await writeFile(path.join(home, `layout-390-${entry.replace(':', '-')}-${phase}.json`), JSON.stringify(layout, null, 2))
+      assert(layout.scrollWidth <= layout.clientWidth + 1, `${phase}: account form must not overflow horizontally`)
+      assert.equal(layout.scrollLeft, 0, `${phase}: focus must not move the form horizontally`)
+      for (const element of layout.elements) assert(element.left >= layout.left - 1 && element.right <= layout.right + 1,
+        `${phase}: ${element.tag} ${element.text} must fit inside the form`)
+      await page.screenshot({ path: path.join(home, `layout-390-${entry.replace(':', '-')}-${phase}.png`) })
+    }
     await page.goto(base, { waitUntil: 'domcontentloaded' })
+    const skipOnboarding = page.getByRole('button', { name: '跳过并直接进入', exact: true })
+    if (await skipOnboarding.count()) await skipOnboarding.click()
     await page.locator('.nav-item[data-page="accounts"]').click()
     await page.setViewportSize({ width, height: mobile ? 844 : 1000 })
     for (const entry of ['__new__', 'preset:openai']) {
@@ -93,6 +118,15 @@ try {
         await page.locator(`[data-provider="${entry}"]`).click()
         await healthy()
         await page.locator('#create-channel-0-keys').waitFor()
+        await assertNarrowFormFits(entry, 'initial')
+        if (width === 390) {
+          await page.locator('#custom-baseurl-input').focus()
+          await assertNarrowFormFits(entry, 'baseurl-focus')
+          await page.getByRole('radio', { name: 'Anthropic 兼容', exact: true }).click()
+          assert.equal(await page.getByRole('radio', { name: 'Anthropic 兼容', exact: true }).getAttribute('aria-checked'), 'true')
+          await assertNarrowFormFits(entry, 'protocol-selection')
+          await page.getByRole('radio', { name: 'OpenAI 兼容', exact: true }).click()
+        }
       })
       if (!results.at(-1).passed) { await close(); continue }
       await check(`${label} ${entry} Key panel closes with Escape and preserves the form`, async () => {
@@ -111,6 +145,7 @@ try {
         const second = page.locator('[data-key-row]').nth(1)
         await second.getByRole('textbox', { name: '账号名称', exact: true }).fill('Team')
         await second.locator('input[aria-label="API Key"]').fill('second-fixture-key')
+        await assertNarrowFormFits(entry, 'key-focus')
         for (const row of [first, second]) {
           const name = await row.getByRole('textbox', { name: '账号名称', exact: true }).boundingBox()
           const credential = await row.locator('input[aria-label="API Key"]').boundingBox()

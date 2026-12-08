@@ -1,3 +1,5 @@
+import { target as remoteTarget } from './desktop-connection'
+import { getScope, setScope, type ProxyScope } from './proxies-state'
 /**
  * Agent2API · 网络代理页（代理池：列表 / 新增 / 编辑 / 删除 / 启停 / 连通性测试
  * / 勾选批量测试与批量删除）。Clash 出口同步与订阅导入同在「订阅管理」弹窗里
@@ -163,6 +165,8 @@ import { Badge } from '@ui'
 
 function ProxiesPage() {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
+  const remote = remoteTarget()
+  const scope: ProxyScope = remote ? getScope() : 'server'
   // 订阅清单：条数给「订阅管理」按钮带读数，id / 名字给「提供方」下拉认家
   //（下拉的档位不靠节点名猜，就是这份清单 + 池里的 providerId）
   const subs = React.useSyncExternalStore(subscribeSubs, getSubSnapshot).data?.items ?? []
@@ -598,13 +602,13 @@ function ProxiesPage() {
             onClick={() => setSettingsOpen(true)}>
             {t('设置')}
           </Button>
-          <Button variant='outline' disabled={snapshot.batchBusy} onClick={() => setBinding({ proxyIds: [], accountIds: [] })}>{t('管理绑定')}</Button>
+          <Button variant='outline' disabled={scope !== 'server' || snapshot.batchBusy} onClick={() => setBinding({ proxyIds: [], accountIds: [] })}>{t('管理绑定')}</Button>
           {/* 订阅管理：订阅表的唯一入口（页面上不再有第二个面板）。
               带订阅条数 —— 0 条时只写按钮名，免得出现「订阅管理（0）」这种读数。
               「同步 Clash Verge」也在这个弹窗里（与订阅同属「把外面的出口集合
               整份镜像进池」，摆在一处），页面上因此不再单列那颗按钮 */}
-          <Button variant='outline' disabled={snapshot.batchBusy}
-            onClick={() => setSubsOpen(true)}>
+          <Button variant='outline'
+            disabled={scope !== 'server' || snapshot.batchBusy} onClick={() => setSubsOpen(true)}>
             {subs.length ? t('订阅管理（{n}）', { n: subs.length }) : t('订阅管理')}
           </Button>
           <Button variant='outline' disabled={snapshot.loading || snapshot.batchBusy}
@@ -619,7 +623,8 @@ function ProxiesPage() {
       {/* 内核状态条：本机内核与节点端口是全局的事（端口用尽也报在这里），
           不跟着订阅表一起收进弹窗 */}
       <div className='px-3 pt-3'>
-        <KernelBar showPortRange />
+        {remote ? <SegmentedControl aria-label={t('代理范围')} value={scope} options={[{ value: 'server', label: t('远程服务器') }, { value: 'client', label: t('本机') }]} onValueChange={setScope} /> : null}
+        {scope === 'server' ? <KernelBar showPortRange /> : null}
       </div>
 
       {/* 工具条与批量条**共用一个槽位**：勾选后原地换成批量条，取消选择换回来 ——
@@ -761,18 +766,19 @@ function ProxiesPage() {
         range={paging.paged ? { start: paging.rangeStart, end: paging.rangeEnd } : null}
       />
 
-      {binding ? <ProxyBindingsDialog<ProxyPoolItem> request={accountRequest} t={t} initialProxyIds={binding.proxyIds} initialAccountIds={binding.accountIds}
+      {scope === 'server' && binding ? <ProxyBindingsDialog<ProxyPoolItem> request={accountRequest} t={t} initialProxyIds={binding.proxyIds} initialAccountIds={binding.accountIds}
         onClose={() => setBinding(null)} onSaved={bindingSaved} /> : null}
       {modal ? (
         <ProxyModal
+          scope={scope}
           item={modal.item}
           onClose={() => setModal(null)}
         />
       ) : null}
       {settingsOpen ? (
-        <ProxySettingsModal onClose={() => setSettingsOpen(false)} />
+        <ProxySettingsModal scope={scope} onClose={() => setSettingsOpen(false)} />
       ) : null}
-      {subsOpen ? (
+      {scope === 'server' && subsOpen ? (
         <SubscriptionManagerDialog onClose={() => setSubsOpen(false)} />
       ) : null}
       </Card>

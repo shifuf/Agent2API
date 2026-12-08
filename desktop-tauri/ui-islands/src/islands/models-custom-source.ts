@@ -29,7 +29,10 @@
  */
 
 import { activeModelBindings, disableOtherModelBindings, normalizeModelBindingStates } from '../../../ui-shared/models-bindings'
-import { CAPABILITY_KEYS, normalizeCapabilities } from './model-capability'
+import {
+  CAPABILITY_KEYS, REASONING_LEVELS_KEY, normalizeCapabilities, normalizeReasoningLevels,
+  type CapabilityPatchValue,
+} from './model-capability'
 import { t } from '../i18n'
 
 /* ─── 对外数据类型（表格同形数据，models-page.tsx 也读这几个类型）────── */
@@ -46,6 +49,9 @@ export type ManageModel = {
   kind?: string
   supports_image_generation?: boolean
   supports_image_editing?: boolean
+  supports_embeddings?: boolean
+  supports_rerank?: boolean
+  supports_decisions?: boolean
   output_modalities?: string[]
   enabled: boolean
   aliases: string[]
@@ -79,6 +85,8 @@ export type ManageModel = {
   reasoningFixedLevel?: unknown
   reasoningBindingSupported?: unknown
   reasoningSource?: unknown
+  modelsDevCanonical?: unknown
+  modelsDevLevelsProvider?: unknown
   /**
    * **可见性**：这个模型在官方客户端里是否会被列出。
    *
@@ -92,6 +100,13 @@ export type ManageModel = {
    */
   visibility?: unknown
   upstreamStatus?: 'undeployed' | null
+  /** 自定义提供商模型显式指定的协议（空串 / undefined = 跟随提供商默认或模板推导） */
+  protocol?: string
+  /** 自定义提供商模型实际生效的协议（chat_completions / responses / anthropic / gemini / images / embeddings / rerank / decisions / systemone） */
+  effectiveProtocol?: string
+  /** 所属自定义提供商的默认协议 */
+  providerProtocol?: string
+  pricing?: import('./model-pricing').ModelPricingInfo | null
 }
 
 /** 一条映射（含表格现造的默认绑定：alias == target） */
@@ -107,6 +122,7 @@ export type ManageMapping = {
 }
 
 export type ManageProvider = {
+  settingsAvailable?: boolean
   provider: string
   providerLabel: string
   count: number
@@ -116,6 +132,7 @@ export type ManageProvider = {
 
 /** 一份同形数据（内置家来自 /api/models/manage，自定义家由 buildView 适配） */
 export type ManageView = {
+  pricingSettings?: import('./model-pricing').ModelPricingSettings
   models?: ManageModel[]
   mappings?: ManageMapping[]
   providers?: ManageProvider[]
@@ -124,13 +141,216 @@ export type ManageView = {
 }
 
 /** 目录缓存里的一条自定义提供商记录（providers.js 的 customList()） */
+export type CustomProviderModelRecord = {
+  id?: unknown
+  kind?: unknown
+  enabled?: unknown
+  reasoning?: unknown
+  protocol?: unknown
+  /** 用户手动保存的能力位覆盖（稀疏表；整表写回时原样保留） */
+  capabilities?: unknown
+  /** 后端补齐的生效能力位（models.dev + 用户覆盖，只读，不写回存储） */
+  effectiveCapabilities?: unknown
+  capOverrides?: unknown
+  capSources?: unknown
+  reasoningLevels?: unknown
+  reasoningDefaultLevel?: unknown
+  reasoningFixedLevel?: unknown
+  reasoningBindingSupported?: unknown
+  reasoningSource?: unknown
+  modelsDevCanonical?: unknown
+  modelsDevLevelsProvider?: unknown
+  pricing?: import('./model-pricing').ModelPricingInfo | null
+}
+
 export type CustomProviderRecord = {
+  baseUrl?: string
+  protocol?: string
+  urlSuffix?: string
+  presetKey?: string
   id?: string
   name?: string
   createdAt?: unknown
-  /** `capabilities` 是该条模型的能力位覆盖（可选稀疏表，键名见 `model-capability`） */
-  models?: Array<{ id?: unknown; enabled?: unknown; reasoning?: unknown; capabilities?: unknown }>
+  models?: CustomProviderModelRecord[]
   mappings?: Array<{ alias?: unknown; target?: unknown; enabled?: unknown; reasoning?: unknown }>
+}
+
+export const CUSTOM_PROTOCOL_OPTIONS = [
+  { value: 'chat_completions', label: 'OpenAI - Chat Completions', shortLabel: 'Chat Completions' },
+  { value: 'responses', label: 'OpenAI - Responses', shortLabel: 'Responses' },
+  { value: 'anthropic', label: 'Anthropic - Messages', shortLabel: 'Anthropic Messages' },
+  { value: 'gemini', label: 'Google - Gemini', shortLabel: 'Gemini' },
+  { value: 'images', label: 'OpenAI - Images (/images/generations)', shortLabel: 'Images' },
+  { value: 'embeddings', label: 'OpenAI - Embeddings', shortLabel: 'Embeddings' },
+  { value: 'rerank', label: 'Rerank (/rerank)', shortLabel: 'Rerank' },
+  { value: 'decisions', label: 'OpenAI - Decisions (/decisions)', shortLabel: 'Decisions' },
+  { value: 'systemone', label: 'System One (/systemone)', shortLabel: 'System One' },
+] as const
+
+export type CustomProtocolValue = (typeof CUSTOM_PROTOCOL_OPTIONS)[number]['value']
+
+export function normalizeCustomProtocol(value: unknown): CustomProtocolValue | undefined {
+  const text = String(value ?? '').trim()
+  return CUSTOM_PROTOCOL_OPTIONS.find(item => item.value === text)?.value
+}
+
+export function customProtocolLabel(value: unknown, short = false): string {
+  const hit = CUSTOM_PROTOCOL_OPTIONS.find(item => item.value === String(value ?? '').trim())
+  if (!hit) return String(value || 'OpenAI - Chat Completions')
+  return short ? hit.shortLabel : hit.label
+}
+
+export function geminiVersionedBase(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '').replace(/\/models$/i, '')
+  if (!trimmed) return ''
+  return /\/(?:v1beta|v1alpha|v1)$/i.test(trimmed) ? trimmed : `${trimmed}/v1beta`
+}
+
+/** 根据 Base URL 与协议拼接实际转发时的完整请求地址预览 */
+export function previewCustomEndpointUrl(baseUrl: unknown, protocol: unknown, urlSuffix: unknown = ''): string {
+  const base = String(baseUrl ?? '').trim().replace(/\/+$/, '')
+  if (!base) return ''
+  const proto = normalizeCustomProtocol(protocol) || 'chat_completions'
+  const suffix = String(urlSuffix ?? '').trim()
+  if (proto === 'anthropic') {
+    const path = base.toLowerCase().endsWith('/v1') ? '/messages' : '/v1/messages'
+    return `${base}${path}${suffix}`
+  }
+  if (proto === 'gemini') {
+    const versioned = geminiVersionedBase(base)
+    return versioned ? `${versioned}/models/{model}:generateContent${suffix}` : ''
+  }
+  if (proto === 'responses') {
+    return `${base}/responses${suffix}`
+  }
+  if (proto === 'images') {
+    const cleanBase = base.replace(/\/images\/(?:generations|edits)$/i, '')
+    return `${cleanBase}/images/generations${suffix}`
+  }
+  if (proto === 'embeddings') {
+    return `${base}/embeddings${suffix}`
+  }
+  if (proto === 'rerank') {
+    return `${base}/rerank${suffix}`
+  }
+  if (proto === 'decisions') {
+    return base.toLowerCase().endsWith('/decisions') ? `${base}${suffix}` : `${base}/decisions${suffix}`
+  }
+  if (proto === 'systemone') {
+    const lower = base.toLowerCase()
+    if (lower.endsWith('/systemone')) return `${base}${suffix}`
+    if (/^https?:\/\/(?:[^/]+\.)?opencode\.ai\/(?:inference\/v1|zen\/go\/v1)$/i.test(base)) {
+      const origin = base.replace(/\/(?:inference\/v1|zen\/go\/v1)$/i, '')
+      return `${origin}/inference/systemone/v1/systemone${suffix}`
+    }
+    if (/^https?:\/\/(?:[^/]+\.)?volces\.com\/api\/(?:coding\/)?v3$/i.test(base)) {
+      return `${base.replace(/\/api\/(?:coding\/)?v3$/i, '/api/v1/systemone')}${suffix}`
+    }
+    return `${base}/systemone${suffix}`
+  }
+  return `${base}/chat/completions${suffix}`
+}
+
+export function looksLikeDecisionModel(modelId: unknown): boolean {
+  const trimmed = String(modelId ?? '').trim()
+  if (!trimmed) return false
+  const bare = (trimmed.split('/').pop() || trimmed).toLowerCase()
+  if (!bare) return false
+  if (bare === 'jev' || bare.startsWith('jev-') || bare.startsWith('jev_') || bare.startsWith('jev.')) {
+    return true
+  }
+  return bare.split(/[-_.:]/).some(part => part === 'decision' || part === 'decisions' || part === 'systemone')
+}
+
+export function inferDecisionProtocol(
+  provider: CustomProviderRecord | null | undefined,
+  modelId: unknown,
+): CustomProtocolValue | undefined {
+  if (!looksLikeDecisionModel(modelId)) return undefined
+  const trimmed = String(modelId ?? '').trim()
+  const bare = (trimmed.split('/').pop() || trimmed).toLowerCase()
+  const preset = String(provider?.presetKey ?? '').trim().toLowerCase()
+  const base = String(provider?.baseUrl ?? '').trim().toLowerCase()
+  const isOpenAi = preset === 'openai' || base.includes('://api.openai.com')
+  if (isOpenAi || bare.split(/[-_.:]/).some(part => part === 'decisions')) {
+    return 'decisions'
+  }
+  return 'systemone'
+}
+
+export function looksLikeRerankModel(modelId: unknown): boolean {
+  const trimmed = String(modelId ?? '').trim()
+  if (!trimmed) return false
+  const bare = (trimmed.split('/').pop() || trimmed).toLowerCase()
+  if (!bare) return false
+  return bare.includes('rerank') || bare.includes('re-rank')
+}
+
+export function looksLikeEmbeddingModel(modelId: unknown): boolean {
+  const trimmed = String(modelId ?? '').trim()
+  if (!trimmed) return false
+  const bare = (trimmed.split('/').pop() || trimmed).toLowerCase()
+  if (!bare || bare.includes('rerank')) return false
+  if (bare.includes('embedding')) return true
+  if (bare.split(/[-_.:]/).some(part => part === 'embed')) return true
+  return bare.startsWith('bge-')
+}
+
+export function inferOpencodeGoProtocol(
+  provider: CustomProviderRecord | null | undefined,
+  modelId: unknown,
+): CustomProtocolValue | undefined {
+  if (!provider) return undefined
+  const base = String(provider.baseUrl ?? '').trim().replace(/\/+$/, '').toLowerCase()
+  const isOpencodeGo = String(provider.presetKey ?? '').toLowerCase() === 'opencode-go'
+    || base === 'https://opencode.ai/zen/go/v1'
+  if (!isOpencodeGo) return undefined
+  const raw = String(modelId ?? '').trim()
+  const bare = (raw.split('/').pop() || raw).toLowerCase()
+  if (bare.startsWith('claude')) return 'anthropic'
+  if (
+    bare.startsWith('gpt-')
+    || bare.startsWith('o1')
+    || bare.startsWith('o3')
+    || bare.startsWith('o4')
+    || bare.startsWith('codex')
+  ) {
+    return 'responses'
+  }
+  return undefined
+}
+
+/** 针对 OpenCode Go 等多协议混合模板与非对话专用模型命名，按模型 ID 推导默认协议 */
+export function inferPresetModelProtocol(
+  provider: CustomProviderRecord | null | undefined,
+  modelId: unknown,
+): CustomProtocolValue | undefined {
+  if (!provider) return undefined
+  const defaultProtocol = normalizeCustomProtocol(provider.protocol) || 'chat_completions'
+  if (defaultProtocol !== 'anthropic' && defaultProtocol !== 'gemini' && defaultProtocol !== 'images') {
+    const decision = inferDecisionProtocol(provider, modelId)
+    if (decision) return decision
+  }
+  const opencode = inferOpencodeGoProtocol(provider, modelId)
+  if (opencode) return opencode
+  if (defaultProtocol !== 'anthropic' && defaultProtocol !== 'gemini' && defaultProtocol !== 'images') {
+    if (looksLikeRerankModel(modelId)) return 'rerank'
+    if (looksLikeEmbeddingModel(modelId)) return 'embeddings'
+  }
+  return undefined
+}
+
+export function effectiveModelProtocol(
+  provider: CustomProviderRecord | null | undefined,
+  modelId: unknown,
+  explicitProtocol?: unknown,
+): CustomProtocolValue {
+  return (
+    normalizeCustomProtocol(explicitProtocol)
+    || inferPresetModelProtocol(provider, modelId)
+    || normalizeCustomProtocol(provider?.protocol)
+    || 'chat_completions'
+  )
 }
 
 /** 目录模块（providers.js）里本模块用到的那几个方法 */
@@ -204,19 +424,30 @@ export function record(id: string): CustomProviderRecord | null {
  * 每次提交都从**目录缓存的当前值**重建，所以本函数是幂等的：连点两次开关，第二次读到
  * 的就是第一次提交后的值。
  */
-type DraftModel = { id: string; enabled: boolean; reasoning: string; capabilities?: Record<string, number | boolean> }
+type DraftModel = {
+  id: string
+  enabled: boolean
+  reasoning: string
+  protocol?: CustomProtocolValue
+  capabilities?: Record<string, number | boolean | string[]>
+}
 type DraftMapping = { alias: string; target: string; enabled: boolean; reasoning: string }
 
 /**
  * 记录条目的能力位 → 可提交的稀疏对象（空表给 `undefined`：整表提交里不带
  * 这个键，与后端「空表不落键」的口径一致）。
  */
-function sparseCapabilities(value: unknown): Record<string, number | boolean> | undefined {
+function sparseCapabilities(value: unknown): Record<string, number | boolean | string[]> | undefined {
   const normalized = normalizeCapabilities(value)
-  const result: Record<string, number | boolean> = {}
+  const result: Record<string, number | boolean | string[]> = {}
   for (const key of CAPABILITY_KEYS) {
     const item = normalized[key]
     if (typeof item === 'number' || typeof item === 'boolean') result[key] = item
+  }
+  if (value && typeof value === 'object') {
+    const rawLevels = (value as Record<string, unknown>)[REASONING_LEVELS_KEY]
+    const levels = normalizeReasoningLevels(rawLevels)
+    if (levels !== null) result[REASONING_LEVELS_KEY] = levels
   }
   return Object.keys(result).length ? result : undefined
 }
@@ -228,6 +459,7 @@ function draftOf(provider: CustomProviderRecord | null): { models: DraftModel[];
         id: String(model?.id ?? '').trim(),
         enabled: model?.enabled !== false,
         reasoning: typeof model?.reasoning === 'string' ? model.reasoning : '',
+        protocol: normalizeCustomProtocol(model?.protocol),
       }
       // 能力位覆盖**必须原样带回**：整表替换的语义下，草稿漏了它，用户填过的
       // 能力就会被一次「切开关」的提交顺手清掉
@@ -273,21 +505,56 @@ export function buildView(id: string): { models: ManageModel[]; mappings: Manage
   if (!provider) return null
   const draft = draftOf(provider)
   const name = provider.name || id
+  const providerProtocol = normalizeCustomProtocol(provider.protocol) || 'chat_completions'
+  const rawById = new Map<string, CustomProviderModelRecord>()
+  for (const item of Array.isArray(provider.models) ? provider.models : []) {
+    const key = norm(item?.id)
+    if (key && !rawById.has(key)) rawById.set(key, item)
+  }
   const models: ManageModel[] = []
   const mappings: ManageMapping[] = []
   for (const model of draft.models) {
+    const raw = rawById.get(norm(model.id))
+    const effectiveProtocol = effectiveModelProtocol(provider, model.id, model.protocol)
+    const fallbackOverrides = Object.keys(model.capabilities || {})
     models.push({
       id: model.id,
       name: '',
       provider: id,
       providerLabel: name,
       source: '',
+      kind: effectiveProtocol === 'images'
+        ? 'image'
+        : effectiveProtocol === 'embeddings'
+          ? 'embedding'
+          : effectiveProtocol === 'rerank'
+            ? 'rerank'
+            : (effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone')
+              ? 'decision'
+              : (typeof raw?.kind === 'string' ? raw.kind : undefined),
+      output_modalities: effectiveProtocol === 'images' ? ['image'] : undefined,
+      supports_image_generation: effectiveProtocol === 'images',
+      supports_image_editing: effectiveProtocol === 'images',
+      supports_embeddings: effectiveProtocol === 'embeddings',
+      supports_rerank: effectiveProtocol === 'rerank',
+      supports_decisions: effectiveProtocol === 'decisions' || effectiveProtocol === 'systemone',
       enabled: model.enabled,
       aliases: [],
-      // 能力位是**记录自带的**（用户填的），没有「上游原值」这回事 ——
-      // 覆盖标记恒空，弹窗按「未声明 / 已填」两态呈现
-      capabilities: model.capabilities || {},
-      capOverrides: [],
+      protocol: model.protocol || '',
+      effectiveProtocol,
+      providerProtocol,
+      // 优先使用后端叠加 models.dev 与用户覆盖后的只读字段；兼容旧版后端时回落到用户填写的稀疏表
+      capabilities: raw?.effectiveCapabilities ?? (model.capabilities || {}),
+      capOverrides: Array.isArray(raw?.capOverrides) ? raw.capOverrides : fallbackOverrides,
+      capSources: raw?.capSources,
+      reasoningLevels: raw?.reasoningLevels,
+      reasoningDefaultLevel: raw?.reasoningDefaultLevel,
+      reasoningFixedLevel: raw?.reasoningFixedLevel,
+      reasoningBindingSupported: raw?.reasoningBindingSupported,
+      reasoningSource: raw?.reasoningSource,
+      modelsDevCanonical: raw?.modelsDevCanonical,
+      modelsDevLevelsProvider: raw?.modelsDevLevelsProvider,
+      pricing: raw?.pricing ?? null,
     })
     mappings.push({
       alias: model.id,
@@ -416,7 +683,7 @@ export async function removeMapping(id: string, alias: string, target: string): 
 }
 
 /** 登记一个模型（手动添加走它，判重口径与内置家一致） */
-export async function addModel(id: string, modelId: string): Promise<void> {
+export async function addModel(id: string, modelId: string, protocol?: CustomProtocolValue): Promise<void> {
   const value = String(modelId ?? '').trim()
   if (!value) throw new Error(t('请填写模型 ID'))
   await submit(id, draft => {
@@ -426,7 +693,14 @@ export async function addModel(id: string, modelId: string): Promise<void> {
     if (activeModelBindings(draft.models, draft.mappings, value, value).length) {
       throw new Error(t('模型 ID「{id}」在该提供商已有启用绑定，请先关闭它再添加', { id: value }))
     }
-    draft.models.push({ id: value, enabled: true, reasoning: '' })
+    const provider = record(id)
+    const resolvedProtocol = normalizeCustomProtocol(protocol) || inferOpencodeGoProtocol(provider, value)
+    draft.models.push({
+      id: value,
+      enabled: true,
+      reasoning: '',
+      ...(resolvedProtocol ? { protocol: resolvedProtocol } : {}),
+    })
     return null
   })
 }
@@ -442,13 +716,20 @@ export async function addModels(id: string, modelIds: readonly unknown[]): Promi
     .filter(Boolean)
   if (!values.length) throw new Error(t('没有选中任何模型'))
   return submit(id, draft => {
-    let added = 0
+    const provider = record(id)
+  let added = 0
     for (const value of values) {
       if (draft.models.some(model => same(model.id, value))) continue
       if (activeModelBindings(draft.models, draft.mappings, value, value).length) {
         throw new Error(t('模型 ID「{id}」在该提供商已有启用绑定，请先关闭它再添加', { id: value }))
       }
-      draft.models.push({ id: value, enabled: true, reasoning: '' })
+      const inferred = inferOpencodeGoProtocol(provider, value)
+      draft.models.push({
+        id: value,
+        enabled: true,
+        reasoning: '',
+        ...(inferred ? { protocol: inferred } : {}),
+      })
       added++
     }
     return added
@@ -464,15 +745,26 @@ export async function addModels(id: string, modelIds: readonly unknown[]): Promi
  * `patch` 的三态与后端一致：键缺失 = 不改、`null` = 清除这一项、有值 = 覆盖；
  * 清到一项不剩时整份 capabilities 键一并摘掉（与后端「空表不落键」同一口径）。
  */
+export async function setModelProtocol(id: string, modelId: string, protocol: string | null): Promise<void> {
+  await submit(id, draft => {
+    const model = draft.models.find(item => same(item.id, modelId))
+    if (!model) throw new Error(t('该提供商的清单里没有模型「{name}」', { name: modelId }))
+    const normalized = normalizeCustomProtocol(protocol)
+    if (normalized) model.protocol = normalized
+    else delete model.protocol
+    return null
+  })
+}
+
 export async function setCapabilities(
   id: string,
   modelId: string,
-  patch: Record<string, number | boolean | null>,
+  patch: Record<string, CapabilityPatchValue>,
 ): Promise<void> {
   await submit(id, draft => {
     const model = draft.models.find(item => same(item.id, modelId))
     if (!model) throw new Error(t('该提供商的清单里没有模型「{name}」', { name: modelId }))
-    const next: Record<string, number | boolean> = { ...(model.capabilities || {}) }
+    const next: Record<string, number | boolean | string[]> = { ...(model.capabilities || {}) }
     for (const [key, value] of Object.entries(patch)) {
       if (value === null || value === undefined) delete next[key]
       else next[key] = value
@@ -496,6 +788,29 @@ export async function removeModel(id: string, modelId: string): Promise<{ remove
   })
 }
 
+/** 批量移除模型（如「获取模型」弹窗清理失效模型）：一次整表提交完成，连带删掉指向它们的映射。 */
+export async function removeModels(
+  id: string,
+  modelIds: readonly unknown[],
+): Promise<{ removed: number; removedMappings: number }> {
+  const keys = new Set(
+    (Array.isArray(modelIds) ? modelIds : [])
+      .map(value => norm(value))
+      .filter(Boolean),
+  )
+  if (!keys.size) return { removed: 0, removedMappings: 0 }
+  return submit(id, draft => {
+    const beforeModels = draft.models.length
+    const beforeMappings = draft.mappings.length
+    draft.models = draft.models.filter(model => !keys.has(norm(model.id)))
+    draft.mappings = draft.mappings.filter(mapping => !keys.has(norm(mapping.target)))
+    return {
+      removed: beforeModels - draft.models.length,
+      removedMappings: beforeMappings - draft.mappings.length,
+    }
+  })
+}
+
 /**
  * 从上游拉清单并并入（对应内置家的「刷新模型清单」）：服务端代拉、不落盘，已存在的 id
  * 跳过（忽略大小写），只提交新增的那些。
@@ -508,13 +823,20 @@ export async function fetchModels(id: string): Promise<{ total: number; added: n
     .map(value => String(value ?? '').trim())
     .filter(Boolean)
   const added = await submit(id, draft => {
-    let count = 0
+    const provider = record(id)
+  let count = 0
     for (const value of ids) {
       if (draft.models.some(model => same(model.id, value))) continue
       if (activeModelBindings(draft.models, draft.mappings, value, value).length) {
         throw new Error(t('模型 ID「{id}」在该提供商已有启用绑定，请先关闭它再添加', { id: value }))
       }
-      draft.models.push({ id: value, enabled: true, reasoning: '' })
+      const inferred = inferOpencodeGoProtocol(provider, value)
+      draft.models.push({
+        id: value,
+        enabled: true,
+        reasoning: '',
+        ...(inferred ? { protocol: inferred } : {}),
+      })
       count++
     }
     return count
@@ -535,6 +857,7 @@ export type CustomSourceApi = {
   addModel: typeof addModel
   addModels: typeof addModels
   removeModel: typeof removeModel
+  removeModels: typeof removeModels
   setCapabilities: typeof setCapabilities
   fetchModels: typeof fetchModels
 }
@@ -559,6 +882,7 @@ shared().wbModelsCustom = {
   addModel,
   addModels,
   removeModel,
+  removeModels,
   setCapabilities,
   fetchModels,
 }

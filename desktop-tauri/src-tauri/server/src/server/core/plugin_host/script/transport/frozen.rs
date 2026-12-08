@@ -111,9 +111,10 @@ impl Drop for ExitGuard {
 // 字段按输入→出口→Download→退出guard顺序释放；未poll/drop时请求与票先释放才封finished。
 struct Worker {
     request: Option<reqwest::Request>,
-    dispatch: Option<crate::server::core::upstream::usage::DispatchTracker>,
+    dispatch: crate::server::core::upstream::usage::DispatchTracker,
     permit: Option<Permit>,
     owner: Option<FrozenHttpClient>,
+    trace_id: Option<String>,
     capture: Option<Arc<TrafficCapture>>,
     download: Arc<Download>,
     id: String,
@@ -131,6 +132,7 @@ impl Worker {
         // 真实execute已经落定/到期，Response已移交原Download或丢弃；先清实际输入再封退出。
         drop(self.request.take());
         drop(self.permit.take());
+        drop(self.trace_id.take());
         drop(self.capture.take());
         drop(self.owner.take());
         let failed = result.is_err();
@@ -160,15 +162,20 @@ impl Worker {
             request
         };
         let send = async {
-            if let Some(dispatch) = &self.dispatch { dispatch.mark(); }
-            client.execute(request).await
+            if !self.dispatch.try_dispatch() {
+                return Err(error("本次请求已停止新的业务发送，未执行冻结HTTP"));
+            }
+            client.execute(request).await.map_err(|_| error("原冻结HTTP连接失败或结果未确认，未重新提交"))
         };
         let response = tokio::time::timeout_at(self.headers_deadline, send).await
             .map_err(|_| HttpDeadline::error())?
-            .map_err(|_| error("原冻结HTTP连接失败或结果未确认，未重新提交"))?;
+            ?;
         // 已execute的future没有Runtime/Download取消分支；取消后迟到Response只释放，不补回执。
         self.download.check()?;
         if Instant::now() >= self.headers_deadline { return Err(HttpDeadline::error()); }
+        if let Some(trace_id) = self.trace_id.as_deref() {
+            super::super::trace::note_upstream_request_id(trace_id, response.headers());
+        }
         if let Some(capture) = &self.capture { capture.attach_response(response.status().as_u16(), response.headers()); }
         let headers: serde_json::Map<String, Value> = response.headers().iter().filter_map(|(name, value)| {
             value.to_str().ok().map(|value| (name.as_str().to_string(), json!(value)))
@@ -216,17 +223,19 @@ where F: FnOnce(&reqwest::Request) -> Result<(), proto::WireError> + Send + 'sta
         request = request.header(name, value);
         sent_headers.push((name.clone(), value.to_string()));
     }
-    let capture = params["trace"].as_str().and_then(super::super::trace::find);
+    let trace_id = params["trace"].as_str().map(str::to_string);
+    let capture = trace_id.as_deref().and_then(super::super::trace::find);
     if let Some(capture) = &capture {
         let sent_body = serde_json::from_slice(&body).map_err(|_| error("原冻结HTTP正文校验未确认"))?;
         capture.reset_request(url, "workbuddy", &sent_headers, &sent_body);
     }
     let request = request.body(body).build().map_err(|_| error("原冻结HTTP构造失败，未退还发送资格"))?;
+    let dispatch = execution.dispatch_tracker();
     let handle = lifecycle::register_frozen(params, deadline, capture.clone(), owner.clone(), execution)?;
     let download = handle.download.clone();
     let state = download.worker.as_ref().ok_or_else(|| error("原冻结HTTP未登记worker槽"))?.clone();
     let exit = state.begin(download.clone())?;
-    let worker = Worker { request: Some(request), dispatch: params["trace"].as_str().and_then(super::super::trace::dispatch), permit: Some(Box::new(permit)), owner: Some(owner), capture,
+    let worker = Worker { request: Some(request), dispatch, permit: Some(Box::new(permit)), owner: Some(owner), trace_id, capture,
         download: download.clone(), id: handle.id().to_string(), headers_deadline, exit };
     let (start, ready) = oneshot::channel();
     {

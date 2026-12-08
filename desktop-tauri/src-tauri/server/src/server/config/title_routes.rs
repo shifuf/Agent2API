@@ -236,7 +236,7 @@ pub fn save(settings: TitleRoutes, expected: &str) -> Result<(), GatewayError> {
 }
 
 #[cfg(test)]
-mod tests {
+mod fork_tests {
     use super::*;
     use serde_json::json;
 
@@ -277,5 +277,63 @@ mod tests {
         assert_eq!(encoded["rules"][0]["fallback"], "original");
         let reloaded: TitleRoutes = serde_json::from_value(encoded).unwrap();
         assert_eq!(reloaded, config);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule() -> TitleRule {
+        TitleRule { enabled: true, clients: vec![CLIENT_CODEX.to_string()], model: "title-model".into(), fallback: Fallback::default() }
+    }
+
+    fn settings(rules: Vec<TitleRule>) -> TitleRoutes {
+        TitleRoutes { enabled: true, rules }
+    }
+
+    /// 带真实临时库初始化配置：没有库时底层写入会提前返回、不发布内存快照，
+    /// 也就走不到「落库成功但运行期快照没刷新」这条路径。
+    fn init_with_db() -> crate::server::db::test_temp::TempDb {
+        let (db, guard) = crate::server::db::test_temp::TempDb::open("title-routes");
+        super::super::init(Some(db));
+        guard
+    }
+
+    #[test]
+    fn save_publishes_new_rules_immediately() {
+        crate::test_support::isolated(concat!(module_path!(), "::save_publishes_new_rules_immediately"), || {
+            let _db = init_with_db();
+            let initial = current();
+            assert!(initial.settings.as_ref().unwrap().rules.is_empty());
+
+            save(settings(vec![rule()]), &initial.revision).expect("保存应当成功");
+
+            let snapshot = current();
+            let saved = snapshot.settings.as_ref().expect("保存后的配置应当可解析");
+            assert_eq!(saved.rules, vec![rule()], "保存后运行期快照必须立即反映新规则");
+            assert_ne!(snapshot.revision, initial.revision, "revision 必须随保存前进");
+            assert_eq!(match_rule(saved, "Codex").map(|(_,rule)| rule.model.clone()), Some("title-model".into()));
+        });
+    }
+
+    #[test]
+    fn save_removes_rules_immediately_and_accepts_next_revision() {
+        crate::test_support::isolated(concat!(module_path!(), "::save_removes_rules_immediately_and_accepts_next_revision"), || {
+            let _db = init_with_db();
+            let initial = current();
+            save(settings(vec![rule()]), &initial.revision).expect("保存应当成功");
+            assert!(active().is_some(), "前提：已有一条生效规则");
+
+            save(settings(Vec::new()), &current().revision).expect("删除应当成功");
+
+            assert!(active().is_none(), "删空后运行期必须立即停止改写");
+            let after_delete = current();
+            assert!(after_delete.settings.as_ref().unwrap().rules.is_empty());
+            save(settings(vec![TitleRule { enabled: false, ..rule() }]), &after_delete.revision)
+                .expect("用最新 revision 再次保存不应 409");
+            assert!(active().is_none(), "停用的规则不生效");
+            assert!(current().settings.as_ref().unwrap().rules[0].model == "title-model");
+        });
     }
 }

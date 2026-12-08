@@ -1,3 +1,4 @@
+import { testDraftProxy, type ProxyScope } from './proxies-state'
 /**
  * Agent2API · 网络代理页的两个配置弹窗：代理条目表单与代理设置。
  *
@@ -70,11 +71,14 @@ function SponsorLink({ children }: { children: React.ReactNode }) {
  */
 export function ProxyModal({
   item,
+  scope = 'server',
   onClose,
 }: {
   item: ProxyPoolItem | null
+  scope?: ProxyScope
   onClose: () => void
 }) {
+  const isClient = scope === 'client'
   const editing = item !== null
   const [name, setName] = React.useState(item?.name || '')
   const [protocol, setProtocol] = React.useState<'http' | 'socks5'>(item?.protocol === 'socks5' ? 'socks5' : 'http')
@@ -131,7 +135,7 @@ export function ProxyModal({
     setTesting(true)
     setStatus(t('正在连接上游…'))
     try {
-      const data = await wb().workbuddyDesktop?.testProxy?.({ proxy })
+      const data = await testDraftProxy(proxy, scope)
       if (data?.success) {
         const suffix = durationText(data.durationMs)
         setStatus(
@@ -161,7 +165,7 @@ export function ProxyModal({
     setSaving(true)
     setStatus(null)
     try {
-      await saveItem(item, draft.payload)
+      await saveItem(item, draft.payload, scope)
       toast(editing ? t('已保存「{name}」', { name: name.trim() }) : t('已新增「{name}」', { name: name.trim() }))
       onClose()
     } catch (error) {
@@ -268,7 +272,7 @@ export function ProxyModal({
  * `core::proxy_settings` 的模块头），所以只提示「重启内核后新节点按新范围
  * 分配」，重启入口在页面顶部的内核状态条。
  */
-export function ProxySettingsModal({ onClose }: { onClose: () => void }) {
+export function ProxySettingsModal({ scope = 'server', onClose }: { scope?: ProxyScope; onClose: () => void }) {
   const [loading, setLoading] = React.useState(true)
   const [saving, setSaving] = React.useState(false)
   const [base, setBase] = React.useState('')
@@ -283,7 +287,7 @@ export function ProxySettingsModal({ onClose }: { onClose: () => void }) {
     let alive = true
     void (async () => {
       try {
-        const data = await loadSettings()
+        const data = await loadSettings(scope)
         if (!alive || data === null) return
         setBase(String(data.listenerPortBase ?? ''))
         setEnd(String(data.listenerPortEnd ?? ''))
@@ -327,7 +331,7 @@ export function ProxySettingsModal({ onClose }: { onClose: () => void }) {
     if (!payload) return
     setSaving(true)
     try {
-      await saveSettings(payload)
+      await saveSettings(payload, scope)
       setSaved(true)
     } catch (saveError) {
       setError(errorMessage(saveError))

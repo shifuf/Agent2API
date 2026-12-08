@@ -52,10 +52,19 @@ fn try_update_raw_fields_inner<T, E>(
         != previous.raw.get(crate::server::core::model_rules::KEY_MODEL_RULES) {
         next.model_rules = std::sync::Arc::new(crate::server::core::model_rules::ModelRules::from_raw(&next.raw));
     }
+    if next.raw.get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS)
+        != previous.raw.get(crate::server::core::custom_providers::KEY_CUSTOM_PROVIDERS) {
+        next.custom_providers = std::sync::Arc::new(
+            crate::server::core::custom_providers::parse_items_from_raw(&next.raw),
+        );
+    }
     if next.raw.get(super::error_policy::KEY_ERROR_POLICY) != previous.raw.get(super::error_policy::KEY_ERROR_POLICY) {
         next.error_policy = super::error_policy::from_raw(&next.raw);
         next.retry = super::parse::retry_from(&next.raw);
         next.routing = super::parse::routing_from(&next.raw);
+    }
+    if next.raw.get(super::parallel_policy::KEY_PARALLEL_POLICY) != previous.raw.get(super::parallel_policy::KEY_PARALLEL_POLICY) {
+        next.parallel_policy = super::parallel_policy::from_raw(&next.raw);
     }
     if next.raw.get(super::KEY_ROUTING_PROFILES) != previous.raw.get(super::KEY_ROUTING_PROFILES) {
         next.routing_profiles = super::routing_profiles::from_raw(&next.raw);
@@ -74,6 +83,12 @@ fn try_update_raw_fields_inner<T, E>(
     }
     if next.raw.get(super::vision_compat::KEY_VISION_COMPAT) != previous.raw.get(super::vision_compat::KEY_VISION_COMPAT) {
         next.vision_compat = super::vision_compat::from_raw(&next.raw);
+    }
+    if next.raw.get(super::usage_schedule::KEY_USAGE_SCHEDULE) != previous.raw.get(super::usage_schedule::KEY_USAGE_SCHEDULE) {
+        next.usage_schedule = super::usage_schedule::from_raw(&next.raw);
+    }
+    if next.raw.get(super::KEY_PRIVACY_REDACTION) != previous.raw.get(super::KEY_PRIVACY_REDACTION) {
+        next.privacy = super::privacy_config::from_raw(&next.raw);
     }
     if [super::prompt_rules::KEY_PROMPT_RULES, super::KEY_PROMPT_MODE, super::KEY_PROMPT_FILE,
         super::KEY_PROMPT_TEXT, super::KEY_PROMPT_PROVIDERS, super::KEY_PROMPT_GATEWAY,

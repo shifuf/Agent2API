@@ -89,6 +89,7 @@ impl Eq for TaskIdentity {}
 
 impl TaskIdentity {
     pub(in crate::server::core::plugin_host::wasm) fn mark_dispatched(&self) { self.dispatch.mark(); }
+    pub(in crate::server::core::plugin_host::wasm) fn try_dispatch(&self) -> bool { self.dispatch.try_dispatch() }
     /// 包/provider仅取自已提交Lease；回执还须匹配原Host/Shared/generation，不能靠字符串补贴。
     fn matches_install(
         &self,

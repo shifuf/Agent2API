@@ -149,6 +149,14 @@ impl RouteHealth {
         ChannelFailure { failures, frozen_until }
     }
 
+    /// Validate a queued success side effect without counting another success.
+    pub fn with_current_lease<T>(&self, lease: &ChannelLease, action: impl FnOnce() -> T) -> Option<T> {
+        let table = self.table.lock().unwrap_or_else(|error| error.into_inner());
+        let entry = table.entries.get(&channel_key(&lease.scope, &lease.candidate))?;
+        if entry.generation != lease.generation || entry.frozen_until > 0 { return None; }
+        Some(action())
+    }
+
     pub fn success(&self, lease: &ChannelLease, now: i64, on_success: impl FnOnce()) -> bool {
         let mut table = self.table.lock().unwrap_or_else(|error| error.into_inner());
         let Some(entry) = table.entries.get_mut(&channel_key(&lease.scope, &lease.candidate)) else { return false; };

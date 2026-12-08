@@ -1,3 +1,4 @@
+import { effectiveParallelFor, type ParallelSettings } from '../../../ui-shared/routing-parallel-types'
 import * as React from 'react'
 export type SpecialKey = 'compact' | 'vision' | 'title'
 import { Button, Empty, Input, NavItem, NavList, Sidebar, SidebarContent, SidebarFooter, SidebarGroupLabel, SidebarHeader, StatusDot } from '@ui'
@@ -8,7 +9,8 @@ import type { RoutingWorkspace } from './routing-types'
 import { RouteIcon } from './routing-ui'
 import { routingGroupMatches } from './routing-group-tools'
 
-export function RoutingRail({ editor, groups, workspace, onModel, onGroup, onAdd }: {
+export function RoutingRail({ editor, groups, workspace, onModel, onGroup, onAdd, parallelSettings }: {
+  parallelSettings?: ParallelSettings | null
   editor: RoutingEditorState; groups: RouteGroupEditor; workspace?: RoutingWorkspace | null
   onModel(model: string): void; onGroup(id: string): void; onAdd(): void
 }) {
@@ -19,6 +21,11 @@ export function RoutingRail({ editor, groups, workspace, onModel, onGroup, onAdd
   const shownGroups = Object.values(groups.drafts).filter(({ group }) => routingGroupMatches(group, query, groups.data?.catalog || [], Object.values(groups.drafts).map(draft => draft.group)))
   const showGlobal = !query || t('全局默认').toLowerCase().includes(query)
   const dirtyDot = (dirty: boolean) => dirty ? <span className='routing-rail-dirty' title={t('有未保存的修改')} aria-label={t('有未保存的修改')}><StatusDot variant='warning' /></span> : undefined
+  const parallelBadgeCount = (targetId: string) => {
+    if (!parallelSettings?.enabled) return undefined
+    const eff = effectiveParallelFor(parallelSettings, targetId)
+    return eff.enabled ? t('{n}路', { n: eff.concurrency }) : undefined
+  }
   return <Sidebar className='routing-config-rail'>
     <SidebarHeader className='routing-config-rail-head'><b>{t('路由配置')}</b><span>{1 + Object.keys(groups.drafts).length}</span>
       <Button variant='ghost' size='icon-sm' disabled={addDisabled} onClick={onAdd}

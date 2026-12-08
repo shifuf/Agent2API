@@ -1,16 +1,13 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::server::core::privacy::{CompiledPrivacySettings, PrivacySettings};
 
-use super::{update, RuntimeConfig};
+use super::{try_update_raw_field, RuntimeConfig};
 
 pub const KEY_PRIVACY_REDACTION: &str = "privacyRedaction";
-
-pub(super) fn from_raw(raw: &Map<String, Value>) -> Arc<CompiledPrivacySettings> {
-    Arc::new(compile_raw(raw).unwrap_or_default())
-}
 
 pub(crate) fn compile_raw(raw: &Map<String, Value>) -> Result<CompiledPrivacySettings, String> {
     let Some(value) = raw.get(KEY_PRIVACY_REDACTION).filter(|value| !value.is_null()) else {
@@ -34,31 +31,87 @@ pub(crate) fn compile_raw(raw: &Map<String, Value>) -> Result<CompiledPrivacySet
     CompiledPrivacySettings::compile(settings)
 }
 
-impl RuntimeConfig {
-    pub fn privacy_settings(&self) -> Arc<CompiledPrivacySettings> {
-        self.privacy.clone()
+#[derive(Clone, Debug)]
+pub(crate) struct PrivacyConfigSnapshot {
+    pub compiled: Arc<CompiledPrivacySettings>,
+    pub revision: String,
+}
+
+impl Default for PrivacyConfigSnapshot {
+    fn default() -> Self {
+        Self {
+            compiled: Arc::new(CompiledPrivacySettings::default()),
+            revision: revision(&Value::Null),
+        }
     }
 }
 
-pub fn set_privacy_settings(
+#[derive(Debug)]
+pub enum PrivacySaveError {
+    Invalid(String),
+    Conflict,
+    Storage,
+}
+
+pub fn revision(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+pub(super) fn from_raw(raw: &Map<String, Value>) -> PrivacyConfigSnapshot {
+    let stored = raw.get(KEY_PRIVACY_REDACTION).unwrap_or(&Value::Null);
+    PrivacyConfigSnapshot {
+        compiled: Arc::new(compile_raw(raw).unwrap_or_default()),
+        revision: revision(stored),
+    }
+}
+
+impl RuntimeConfig {
+    pub fn privacy_settings(&self) -> Arc<CompiledPrivacySettings> {
+        self.privacy.compiled.clone()
+    }
+
+    pub fn privacy_revision(&self) -> &str {
+        &self.privacy.revision
+    }
+}
+
+pub fn save_privacy_settings(
     settings: PrivacySettings,
-) -> Result<(bool, Arc<CompiledPrivacySettings>), String> {
-    let compiled = Arc::new(CompiledPrivacySettings::compile(settings)?);
-    let serialized = zeroize::Zeroizing::new(serde_json::to_vec(&compiled.settings)
-        .map_err(|error| format!("隐私脱敏配置序列化失败：{error}"))?);
+    expected_revision: Option<&str>,
+) -> Result<(Arc<CompiledPrivacySettings>, String), PrivacySaveError> {
+    let compiled =
+        Arc::new(CompiledPrivacySettings::compile(settings).map_err(PrivacySaveError::Invalid)?);
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&compiled.settings)
+        .map_err(|error| PrivacySaveError::Invalid(format!("隐私脱敏配置序列化失败：{error}")))?);
     let serialized = serde_json::json!({
-        "version": 2,
-        "enabled": compiled.settings.enabled,
-        "rulesEnc": crate::server::core::crypto::seal(&serialized, crate::server::core::crypto::SecretScope::Accounts)?,
+        "version": 2, "enabled": compiled.settings.enabled,
+        "rulesEnc": crate::server::core::crypto::seal(&bytes, crate::server::core::crypto::SecretScope::Accounts)
+            .map_err(PrivacySaveError::Invalid)?,
     });
-    let next = compiled.clone();
-    let saved = update(|config| {
-        config
-            .raw
-            .insert(KEY_PRIVACY_REDACTION.to_string(), serialized);
-        config.privacy = next;
-    });
-    Ok((saved, compiled))
+    let next_revision = revision(&serialized);
+    let expected = expected_revision.map(str::to_owned);
+    try_update_raw_field(
+        KEY_PRIVACY_REDACTION,
+        move |stored| {
+            if let Some(ref exp) = expected {
+                if revision(stored) != *exp {
+                    return Err(PrivacySaveError::Conflict);
+                }
+            }
+            *stored = serialized;
+            Ok(())
+        },
+        || PrivacySaveError::Storage,
+    )?;
+    Ok((compiled, next_revision))
+}
+
+pub fn set_privacy_settings(settings: PrivacySettings) -> Result<(bool, Arc<CompiledPrivacySettings>), String> {
+    save_privacy_settings(settings, None).map(|(compiled, _)| (true, compiled)).map_err(|error| match error {
+        PrivacySaveError::Invalid(message) => message,
+        PrivacySaveError::Conflict => "隐私设置已更改，请刷新后重试".into(),
+        PrivacySaveError::Storage => "隐私设置保存失败".into(),
+    })
 }
 
 #[cfg(test)]

@@ -235,6 +235,10 @@ export function SettingsView() {
       }
     } catch (err) {
       setUpdateErr(err instanceof Error ? err.message : '安装失败')
+      const cached = await hasDownloadedApk()
+      if (!cached.exists) {
+        setUpdatePhase(updateInfo?.hasUpdate === true ? 'available' : 'idle')
+      }
     }
   }
 
@@ -358,6 +362,13 @@ export function SettingsView() {
           subtitle='自动续写、失败重试次数、连接超时与协议兼容开关'
           chevron
           onClick={() => store.openSheet({ kind: 'forwarding-config' })}
+        />
+        <ListItem
+          icon='clock'
+          title={t('余额查询调度')}
+          subtitle={t('调用后快速补查、空闲账号自动降频、禁用账号策略与同出口错峰')}
+          chevron
+          onClick={() => store.openSheet({ kind: 'usage-schedule' })}
         />
         <ListItem
           icon='bell'

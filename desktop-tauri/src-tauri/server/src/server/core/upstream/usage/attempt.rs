@@ -50,6 +50,49 @@ pub struct AttemptDetail {
     pub body_bytes: Option<i64>,
     #[serde(rename = "errorPolicy", default, skip_serializing_if = "Option::is_none")]
     pub error_policy: Option<Value>,
+    #[serde(rename = "parallelBatch", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_batch: Option<String>,
+    #[serde(rename = "parallelOutcome", default, skip_serializing_if = "Option::is_none")]
+    pub parallel_outcome: Option<String>,
+}
+
+#[cfg(test)]
+mod merged_attempt_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn started_attempt_keeps_queue_facts_dispatch_and_response_model_origins() {
+        let telemetry = RequestTelemetry::new();
+        telemetry.set_route_decision(json!({"parallel":{"enabled":true},"pickedCandidate":"member\0account"}));
+        telemetry.note_local_queue_wait("RPM", 250);
+        telemetry.note_attempt(Some("account"), "fixture", "provider");
+        telemetry.note_attempt_started("provider", "fixture");
+        telemetry.observe_response_model(&json!({"model":"Wire-Model"}), "upstream");
+        telemetry.note_attempt_response();
+        telemetry.set_route_decision(json!({"pickedCandidate":"member\0account"}));
+        let snapshot = telemetry.snapshot();
+        let detail = snapshot.attempts_detail.last().unwrap();
+        assert_eq!(detail.response_models, ["Wire-Model"]);
+        assert_eq!(detail.response_model_source, "upstream");
+        assert!(detail.notice.as_deref().unwrap().contains("RPM"));
+        assert!(detail.response_at.is_some());
+        assert_eq!(snapshot.route.as_ref().unwrap()["parallel"]["enabled"], true);
+        assert_eq!(telemetry.active_attempt().unwrap().candidate_id, "member\0account");
+        assert!(!telemetry.dispatch_tracker().dispatched());
+    }
+
+    #[test]
+    fn bounded_attempt_details_keep_tracking_the_actual_latest_dispatch() {
+        let telemetry = RequestTelemetry::new();
+        for index in 0..=MAX_ATTEMPT_DETAILS {
+            telemetry.set_route_decision(json!({"pickedCandidate":format!("candidate-{index}")}));
+            telemetry.note_attempt(Some("account"), "fixture", "provider");
+            telemetry.note_attempt_started("provider", "fixture");
+        }
+        assert_eq!(telemetry.snapshot().attempts_detail.len(), MAX_ATTEMPT_DETAILS);
+        assert_eq!(telemetry.active_attempt().unwrap().candidate_id, format!("candidate-{MAX_ATTEMPT_DETAILS}"));
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -81,10 +124,18 @@ impl TelemetrySnapshot {
 }
 
 impl RequestTelemetry {
+    /// 写入这次请求的选路快照。
+    ///
+    /// 有些键**不属于选路**，但同住这份快照：图片兼容（`visionCompatibility`）
+    /// 与特殊请求路由的改写记录（`compactRoute` / `titleRoute`）。它们在选路
+    /// 之前就已确定，而选路会在每轮重试时整份覆盖 —— 不在这里搬过去，
+    /// 回放页就只剩最后一次的选路结果，看不到「这条请求被改写过模型」。
+    const PRESERVED: &'static [&'static str] = &["visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel"];
+
     pub fn set_route_decision(&self, mut decision: Value) {
         let mut guard = self.lock();
         if let (Some(object), Some(previous)) = (decision.as_object_mut(), guard.route.as_ref()) {
-            for key in ["titleRoute", "promptRuleId", "visionRoute", "visionParent", "visionCompatibility", "compactRoute", "errorPolicyConfig"] {
+            for key in ["titleRoute", "promptRuleId", "visionRoute", "visionParent", "visionCompatibility", "compactRoute", "errorPolicyConfig", "parallel"] {
                 if let Some(value) = previous.get(key) { object.entry(key).or_insert_with(|| value.clone()); }
             }
         }
@@ -133,12 +184,14 @@ impl RequestTelemetry {
             .and_then(|entry| entry.get("reason")).and_then(Value::as_str).unwrap_or("");
         let reason = truncate_chars(reason, MAX_ATTEMPT_NOTICE_CHARS);
         let sticky_hit = guard.route.as_ref().and_then(|route| route.get("stickyHit")).and_then(Value::as_bool).unwrap_or(false);
+        let pending_notice = self.take_pending_queue_notice().map(|text| truncate_chars(&text, MAX_ATTEMPT_NOTICE_CHARS));
         guard.attempts_detail.push(AttemptDetail {
             provider: provider.to_string(), account: truncate_chars(account, MAX_ATTEMPT_ACCOUNT_CHARS),
             account_id, candidate_id, member_id, model: String::new(), reasoning: String::new(), reason, sticky_hit,
             started_at: Some(started_at), response_at: None, finished_at: None,
-            status: None, error: None, retries: Vec::new(), notice: None, body_bytes: None, error_policy: None,
+            status: None, error: None, retries: Vec::new(), notice: pending_notice, body_bytes: None, error_policy: None,
             response_models: Vec::new(), response_model_source: String::new(),
+            parallel_batch: None, parallel_outcome: None,
         });
         self.enter_phase(&mut guard, LogPhase::Waiting);
         self.flush_live(&guard);
@@ -155,4 +208,5 @@ impl RequestTelemetry {
         }
         self.flush_live(&guard);
     }
+
 }

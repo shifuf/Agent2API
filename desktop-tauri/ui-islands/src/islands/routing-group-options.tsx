@@ -25,7 +25,7 @@ export function RoutingGroupOptions({ group, choices, groups, expandedMembers, d
   const selectableMembers = routingSelectableMembers(group, expandedMembers)
   const labelMember = (member: RouteMember) => member.group ? groups.find(item => item.id === member.group)?.name || member.group : `${member.provider} / ${member.model}`
   return <fieldset disabled={disabled} className='min-w-0' data-routing-group-options>
-    <p className='routing-config-note'>{t('请求接口')} · {group.kind === 'image' ? t('图像') : t('对话')}</p>
+    <p className='routing-config-note'>{t('请求接口')} · {group.kind === 'image' ? t('图像') : group.kind === 'embedding' ? t('向量嵌入') : group.kind === 'rerank' ? t('文档重排') : group.kind === 'decision' ? t('决策评估') : t('对话')}</p>
     <div className='routing-magpie-fields'>
       <RoutingOption label={t('路由策略')}><select aria-label={t('路由策略')} value={group.strategy} onChange={event => change({ strategy: event.currentTarget.value })}>
         {routingStrategies.map(strategy => <option key={strategy} value={strategy}>{strategyLabel(strategy)}</option>)}
@@ -48,14 +48,14 @@ export function RoutingGroupOptions({ group, choices, groups, expandedMembers, d
       <RoutingOption label={t('匹配表达式（每行一条）')}><Textarea rows={3} value={(group.match || []).join('\n')} placeholder='provider/model-*' onChange={event => change({ match: event.currentTarget.value.split('\n') })} /></RoutingOption>
       <p>{t('使用 * 通配符或 re:正则表达式匹配提供商/模型；新增匹配模型自动参与，仍受账号与 Key 限制。')}</p>
     </details>
-    {group.kind !== 'image' ? <details className='routing-magpie-details'><summary>{t('推理与模型信息')}</summary><div className='routing-magpie-fields'>
+    {(!group.kind || group.kind === 'chat') ? <details className='routing-magpie-details'><summary>{t('推理与模型信息')}</summary><div className='routing-magpie-fields'>
       <RoutingOption label={t('默认推理等级')}><RoutingEffortSelect automatic value={group.effort} label={t('默认推理等级')} onChange={effort => change({ effort })} /></RoutingOption>
       <RoutingOption label={t('上下文窗口')}><Input type='number' min={-1} max={100000000} value={group.context || 0} onChange={event => change({ context: Number(event.currentTarget.value) })} /></RoutingOption>
       <RoutingOption label={t('模型系列')}><Input value={group.family || ''} maxLength={256} onChange={event => change({ family: event.currentTarget.value })} /></RoutingOption>
       <RoutingOption label={t('说明')}><Input value={group.description || ''} onChange={event => change({ description: event.currentTarget.value })} /></RoutingOption>
       <div className='routing-magpie-field routing-magpie-full'><span>{t('允许的推理等级')}</span><RoutingLevels value={group.levels} onChange={levels => change({ levels })} /></div>
     </div></details> : null}
-    {group.kind !== 'image' ? <details className='routing-magpie-details'><summary>{t('条件规则与意图分类')}</summary><div className='routing-magpie-fields'>
+    {(!group.kind || group.kind === 'chat') ? <details className='routing-magpie-details'><summary>{t('条件规则与意图分类')}</summary><div className='routing-magpie-fields'>
       <RoutingOption label={t('意图分类模型')} full><select aria-label={t('意图分类模型')} value={group.classifier || ''} onChange={event => change({ classifier: event.currentTarget.value })}>
         <option value=''>{t('不使用分类器')}</option>{choices.filter(choice => choice.accountCount > 0 && (choice.kind || 'chat') === 'chat').map(choice => <option key={`${choice.provider}/${choice.model}`} value={`${choice.provider}/${choice.model}`}>{choice.providerLabel} / {choice.name || choice.model}</option>)}
         {groups.filter(item => item.id !== group.id && (item.kind || 'chat') === 'chat').map(item => <option key={item.id} value={item.id}>{t('路由组')} / {item.name}</option>)}</select></RoutingOption>

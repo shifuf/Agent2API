@@ -42,7 +42,7 @@ export function createRouteMembers(choices: RouteModelChoice[], accounts: Accoun
 
 export function RoutingKindSelect({ value, onChange, disabled = false }: { value: RouteKind; onChange(value: RouteKind): void; disabled?: boolean }) {
   return <SegmentedControl aria-label={t('请求接口')} value={value} disabled={disabled} className='routing-create-types'
-    options={[{ value: 'chat', label: t('对话') }, { value: 'image', label: t('图像') }]} onValueChange={onChange} />
+    options={[{ value: 'chat', label: t('对话') }, { value: 'image', label: t('图像') }, { value: 'embedding', label: t('向量嵌入') }, { value: 'rerank', label: t('文档重排') }, { value: 'decision', label: t('决策评估') }]} onValueChange={onChange} />
 }
 
 export function RoutingGroupForm({ value, onChange, disabled = false }: {

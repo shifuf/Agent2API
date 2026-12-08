@@ -7,7 +7,7 @@ use crate::server::logging;
 
 #[path = "error_policy_evidence.rs"]
 mod evidence;
-pub(super) use evidence::{detail, gateway_class};
+pub(super) use evidence::{detail, gateway_class, reset as reset_from_body};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ErrorDecision {
@@ -75,11 +75,20 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
             kind = inferred;
         }
     }
+    let classified_specific = classified.is_some_and(|item| {
+        !item.codes.is_empty() && !matches!(item.kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+    });
+    if !local && !classified_specific
+        && matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota | ErrorKind::Unknown)
+        && evidence::balance_message_signal(body, class)
+    {
+        kind = ErrorKind::Balance;
+    }
     let (resolved, rule_source) = settings.resolve_with(&declared.rules, kind, status, &code_refs, provider, model);
     let rule = resolved.clone();
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
-        (_, CooldownScope::Provider) => CooldownScope::Provider,
+        // 上游正文最多把影响扩大到账号（见 evidence::scope）；提供商级只由规则自己指定
         (CooldownScope::Auto | CooldownScope::Model, CooldownScope::Account) => CooldownScope::Account,
         (CooldownScope::Auto, _) => {
             if upstream_scope == CooldownScope::Model {
@@ -144,7 +153,7 @@ mod edge_timeout_tests {
     }
 }
 
-pub(super) fn for_error_with(snapshot: &config::ErrorPolicySnapshot, provider: &str, model: &str,
+pub(crate) fn for_error_with(snapshot: &config::ErrorPolicySnapshot, provider: &str, model: &str,
     error: &GatewayError, explicit_stop: bool) -> ErrorDecision {
     let local = error.native_response.is_none() && error.conversation_class.is_none();
     decide_with(snapshot, provider, model, &evidence::gateway_class(error), error.status_code as u16, &evidence::detail(error), local, explicit_stop)
@@ -174,7 +183,7 @@ pub(super) fn plugin_stops(_provider: &str, policy: &crate::server::core::provid
     policy.stop_switching || evidence::hard_stop(status, &code, &codes)
 }
 
-pub(super) fn attach(error: &mut GatewayError, decision: &ErrorDecision) {
+pub(crate) fn attach(error: &mut GatewayError, decision: &ErrorDecision) {
     error.routing_error = Some(decision.clone());
     if let Some(at) = decision.reset_at {
         let left = at.saturating_sub(logging::now_ms()).max(0) as u64;
@@ -216,8 +225,18 @@ pub(super) fn remember_cooldown(service: &super::UpstreamService, settings: &con
     error: &GatewayError, decision: &ErrorDecision) -> Option<Value> {
     if account_id.is_empty() { return None; }
     let rule = decision.cooldown_rule(settings)?;
-    crate::server::core::blocking::in_place(|| service.store.mark_policy_cooldown(account_id, model, decision.scope,
-        error.status_code, error.upstream_code, decision.reset_at, &error.message, &rule, decision.floor_ms))
+    let balance_baseline = if decision.kind == ErrorKind::Balance && decision.scope == CooldownScope::Account {
+        crate::server::core::usage_records::balance_facts()
+            .get(account_id)
+            .and_then(|fact| fact.remaining)
+            .filter(|value| value.is_finite())
+    } else {
+        None
+    };
+    crate::server::core::blocking::in_place(|| service.store.mark_policy_cooldown_with_baseline(
+        account_id, model, decision.scope, error.status_code, error.upstream_code,
+        decision.reset_at, &error.message, &rule, decision.floor_ms, balance_baseline,
+    ))
 }
 
 pub(super) fn exclude_provider(service: &super::UpstreamService, providers: &[&str], model: &str, provider: &str,

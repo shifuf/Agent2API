@@ -9,7 +9,11 @@ export type RoutingDraft = { mode: 'inherit' | 'custom'; profile: RouteProfile; 
 const clone = (value: RouteProfile) => structuredClone(value)
 export function editableProfile(workspace: RoutingWorkspace): RouteProfile {
   const profile = clone(workspace.profile)
-  if (!workspace.model) { profile.strategy = workspace.settings.routingStrategy; profile.sticky = workspace.settings.routingSticky }
+  if (!workspace.model) {
+    profile.strategy = workspace.settings.routingStrategy
+    profile.sticky = workspace.settings.routingSticky
+    profile.priority = workspace.settings.routingPriority || 'sticky'
+  }
   return profile
 }
 export function draftDirty(draft: RoutingDraft) {

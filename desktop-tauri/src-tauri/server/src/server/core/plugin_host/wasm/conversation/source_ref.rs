@@ -31,6 +31,7 @@ struct Source {
     material: Arc<CatPawMaterial>,
     key_source: Option<Arc<crate::server::config::model_key_source::Source>>,
     output: Weak<super::super::catpaw_turn::output::OutputSlot>,
+    trace: Option<String>,
     capture: Option<Arc<crate::server::core::debug_traffic::TrafficCapture>>,
 }
 
@@ -82,6 +83,7 @@ impl Context {
             egress: call.egress.as_ref().map(Arc::downgrade).map_err(|error| *error),
             material, key_source,
             output: call.output.as_ref().map(Arc::downgrade).ok_or_else(unavailable)?,
+            trace: self.trace.as_str().map(str::to_string),
             capture: self.trace.as_str().and_then(host::script::capture_for_trace),
         });
         state.source_issued = true;
@@ -99,6 +101,7 @@ impl SourceRef {
     pub(in crate::server::core::plugin_host::wasm) fn client_stream(&self) -> bool { self.source.client_stream }
     pub(in crate::server::core::plugin_host::wasm) fn deadline(&self) -> Instant { self.source.deadline }
     pub(in crate::server::core::plugin_host::wasm) fn ended_token(&self) -> CancellationToken { self.source.signal.ended.clone() }
+    pub(in crate::server::core::plugin_host::wasm) fn trace(&self) -> Option<&str> { self.source.trace.as_deref() }
     pub(in crate::server::core::plugin_host::wasm) fn capture(&self)
         -> Option<Arc<crate::server::core::debug_traffic::TrafficCapture>> { self.source.capture.clone() }
 

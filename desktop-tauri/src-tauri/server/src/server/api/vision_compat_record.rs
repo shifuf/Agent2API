@@ -20,7 +20,14 @@ pub(super) fn persist(context: &RecordContext) {
         entry.id = snapshot.id.clone();
         entry.ts = Some(call.started_at);
         entry.duration_ms = call.finished_at.saturating_sub(call.started_at);
-        entry.first_response_ms = snapshot.first_response_at.map(|at| at.saturating_sub(call.started_at));
+        entry.first_response_ms = snapshot
+            .first_content_at
+            .or(snapshot.first_response_at)
+            .or(snapshot.first_frame_at)
+            .map(|at| at.saturating_sub(call.started_at));
+        entry.is_stream = Some(false);
+        entry.decode_status = "non_stream".to_string();
+        entry.reasoning_tokens = snapshot.reasoning_tokens;
         entry.account_id = snapshot.account_id.clone();
         entry.account_name = snapshot.account_name;
         entry.provider = snapshot.provider;
@@ -28,6 +35,8 @@ pub(super) fn persist(context: &RecordContext) {
         entry.client_model = context.client_model.clone();
         entry.upstream_model = snapshot.upstream_model.clone();
         entry.upstream_reasoning = snapshot.upstream_reasoning;
+        entry.client_protocol = "chat_completions".to_string();
+        entry.upstream_protocol = snapshot.upstream_protocol;
         entry.error = call.error.map(|error| if private { "隐私保护已隐藏诊断内容".into() } else { error });
         entry.prompt_tokens = snapshot.prompt_tokens;
         entry.completion_tokens = snapshot.completion_tokens;

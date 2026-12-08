@@ -92,7 +92,7 @@ impl RequestStats {
                             0, 0, usd_delta, -newly_priced);
                         super::report::push_provider_accum(&mut day.provider_stats, &sample.provider,
                             0, 0, 0, usd_delta, -newly_priced);
-                        super::report::push_account_accum(&mut day.account_stats, &sample.account_id, &sample.account_name,
+                        super::report::push_account_accum(&mut day.account_stats, &sample.account_id, &sample.account_name, &sample.provider,
                             0, 0, 0, usd_delta, -newly_priced);
                         super::daily::upsert_daily(&transaction, &day)?;
                     }

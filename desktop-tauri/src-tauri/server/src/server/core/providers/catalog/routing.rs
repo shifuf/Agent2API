@@ -1,5 +1,7 @@
 //! 对外模型名到上游模型的解析。路由与发送侧共用本解析，避免选中一家后再换一套规则。
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::Value;
 
 use crate::server::core::{custom_providers, model_rules};
@@ -75,10 +77,25 @@ pub fn providers_for_model(model: &str) -> Vec<String> {
             (provider, manifest)
         })
         .collect();
+    let custom_list = custom_providers::shared_list();
+    providers_for_model_with(&rules, &manifests, &custom_list, model)
+}
+
+/// 复用已构建好的内置清单与自定义提供商快照执行同口径查询，避免在批量循环中重复构建所有提供商清单。
+pub(super) fn providers_for_model_with(
+    rules: &model_rules::ModelRules,
+    manifests: &[(String, Vec<Value>)],
+    custom_list: &[Value],
+    model: &str,
+) -> Vec<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Vec::new();
+    }
     let exact = manifests.iter().any(|(_, items)| {
         items.iter().any(|item| model_id(item).eq_ignore_ascii_case(model))
     });
-    let mut result: Vec<_> = manifests.into_iter().filter(|(provider, items)| {
+    let mut result: Vec<_> = manifests.iter().filter(|(provider, items)| {
         let declared = if exact {
             items.iter().any(|item| model_id(item).eq_ignore_ascii_case(model))
         } else {
@@ -90,8 +107,8 @@ pub fn providers_for_model(model: &str) -> Vec<String> {
                 && entry_id_in_manifest(items, &mapping.target).is_some()
         });
         declared || mapped
-    }).map(|(provider, _)| provider).collect();
-    result.extend(custom_providers::list().into_iter().filter_map(|provider| {
+    }).map(|(provider, _)| provider.clone()).collect();
+    result.extend(custom_list.iter().filter_map(|provider| {
         let models = provider.get("models")?.as_array()?;
         let declared = models.iter().any(|entry| model_id(entry).eq_ignore_ascii_case(model));
         let mapped = provider
@@ -165,4 +182,42 @@ pub fn source_wire_target_for_provider(model: &str, provider_id: &str) -> WireTa
         builtin_target(&model_rules::shared(), provider_id, &manifest_for_provider(provider_id), requested)
     };
     resolved.unwrap_or_else(|| WireTarget { model: requested.to_string(), reasoning: None })
+}
+
+/// 某一家实际会收到的上游模型真名（内置 / 插件与自定义提供商统一口径，供提示词规则与命中测试使用）。
+pub fn effective_upstream_model(model: &str, provider_id: &str, account: Option<&Value>) -> String {
+    let requested = model.trim();
+    if requested.is_empty() {
+        return String::new();
+    }
+    if custom_providers::is_custom_provider_id(provider_id) {
+        custom_providers::wire_model_for(provider_id, requested).0
+    } else {
+        wire_target_for_provider(requested, provider_id, account).model
+    }
+}
+
+/// 批量查询「哪些提供商可将某对话模型纳入转发」的一次性倒排索引。
+///
+/// 供管理面批量遍历全量模型（如并发请求配置页）复用：只构建一次全部提供商的
+/// 模型清单与自定义提供商快照，并按小写对外模型名建立倒排表，查询复杂度为 O(1)。
+pub struct ChatRoutingIndex {
+    by_model: HashMap<String, Vec<String>>,
+}
+
+impl ChatRoutingIndex {
+    pub fn build() -> Self {
+        let accounts: Vec<Value> = crate::server::core::account_store::plugin_accounts::shared()
+            .map(|store| store.routing_snapshot().accounts.iter().map(|account| (**account).clone()).collect())
+            .unwrap_or_default();
+        let profiles = crate::server::core::routing_discovery::effective_profiles(&crate::server::config::routing_profiles(), &accounts);
+        let by_model = crate::server::core::routing_groups::chat_provider_index(&accounts, &profiles);
+        Self { by_model }
+    }
+
+    /// 返回开启了绑定且属于对话模型的提供商列表（O(1) 查表，口径与 `forwarding_providers` + 排除非对话模型一致）。
+    pub fn eligible_providers(&self, model: &str) -> &[String] {
+        let key = model.trim().to_ascii_lowercase();
+        self.by_model.get(&key).map(Vec::as_slice).unwrap_or(&[])
+    }
 }

@@ -1,3 +1,4 @@
+import { useDocsBundle } from '../../../ui-islands/src/islands/docs-bundle-data'
 import { Badge, Button, Card, CardFooter } from '@ui'
 import { apiEndpoints } from '../../../ui-shared/docs-api-endpoints'
 import { DocumentationBrowser } from '../../../ui-shared/docs-api-browser'
@@ -42,11 +43,12 @@ function ApiAddresses({ origin }: { origin: string }) {
 }
 
 export function DocsPage() {
+  const docs = useDocsBundle()
   const origin = apiBase()
   const { packs, error, loading, refresh } = useProviderDocumentation()
 
   return <div className='m-page m-fixed docs-mobile-page'>
-    <DocumentationBrowser key={serverIdentity()} origin={origin} packs={packs}
+    <DocumentationBrowser key={serverIdentity()} origin={origin} packs={packs} bundle={docs.bundle} meta={docs.meta} loading={docs.loading} refreshing={docs.refreshing} onRefresh={() => void docs.refresh()}
       addresses={<ApiAddresses origin={origin} />} onCopy={copyWithToast}
       notice={error ? <div role='status' className='mb-3 flex flex-wrap items-center gap-2 text-[12px] text-subtle'>
         <span>{t('读取提供商能力表失败：{error}', { error })}</span>

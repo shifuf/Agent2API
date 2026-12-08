@@ -48,6 +48,17 @@ impl RequestRouting {
         }).flatten()
     }
 
+    pub(super) fn with_current_completion_configuration<T>(&self, provider: &str,
+        expected_provider: Option<&Value>, expected_policy: &std::sync::Arc<config::error_policy::ErrorPolicySnapshot>,
+        settle: impl FnOnce() -> T) -> Option<T> {
+        config::with_completion_snapshot(provider, |profiles, settings, policy, provider| {
+            if std::sync::Arc::ptr_eq(profiles, &self.configuration_profiles) && settings == self.configuration_settings
+                && std::sync::Arc::ptr_eq(policy, expected_policy) && provider == expected_provider {
+                Some(settle())
+            } else { None }
+        }).flatten()
+    }
+
     pub(super) fn sticky_faults(&self) -> bool {
         self.group.is_some() && (self.settings.sticky != config::StickyMode::Off
             || self.group_projection.accounts.iter().any(|account| account.get("routingStrategyPath").and_then(Value::as_array)
@@ -142,7 +153,7 @@ impl RequestRouting {
                             && continuation.get("model").and_then(Value::as_str) == routing_groups::candidate_model(account)
                     });
                 }
-                routing.settings = group.settings(base);
+                routing.settings = group.settings(profiles.settings_for("", base));
                 routing.profile = Some(group.profile());
                 routing.scope = group.model.clone();
                 routing.group = Some(group);
@@ -275,6 +286,7 @@ impl RequestRouting {
     pub fn json(&self) -> Value {
         json!({ "capturedAt": self.captured_at, "scope": self.scope,
             "strategy": self.settings.strategy.as_str(), "sticky": self.settings.sticky.as_str(),
+            "priority": self.settings.priority.as_str(),
             "providerScope": self.profile.as_ref().map(|profile| profile.scope()).unwrap_or(config::RoutingProviderScope::All),
             "providerCount": self.profile.as_ref().map(|profile| profile.providers.len()),
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },

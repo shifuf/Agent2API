@@ -135,7 +135,11 @@ pub(super) async fn short(
         deadline,
         async {
             let client = client.client().map_err(|_| error::unknown())?;
-            if let Some(dispatch) = dispatch { dispatch.mark(); }
+            if let Some(dispatch) = dispatch {
+                if route == Route::Round {
+                    if !dispatch.try_dispatch() { return Err(error::invalid()); }
+                } else { dispatch.mark(); }
+            }
             client.execute(request).await.map_err(|_| error::unknown())
         },
     )
@@ -189,6 +193,7 @@ pub(super) async fn short(
 pub(super) async fn open_turn(
     client: &FrozenHttpClient,
     prepared: PreparedRequest,
+    trace: Option<&str>,
     capture: Option<&Arc<crate::server::core::debug_traffic::TrafficCapture>>,
     call_deadline: Instant,
 ) -> Result<reqwest::Response, proto::WireError> {
@@ -209,13 +214,16 @@ pub(super) async fn open_turn(
         deadline,
         async {
             let client = client.client().map_err(|_| error::unknown())?;
-            if let Some(dispatch) = dispatch { dispatch.mark(); }
+            if dispatch.is_some_and(|dispatch| !dispatch.try_dispatch()) { return Err(error::invalid()); }
             client.execute(request).await.map_err(|_| error::unknown())
         },
     )
     .await
     .map_err(|_| error::unknown())?
     .map_err(|_| error::unknown())?;
+    if let Some(trace_id) = trace {
+        crate::server::core::plugin_host::script::note_upstream_request_id_for_trace(trace_id, response.headers());
+    }
     if let Some(capture) = capture { capture.attach_response(response.status().as_u16(), response.headers()); }
     if Instant::now() >= deadline { return Err(error::unknown()); }
     check_response(&response, Route::Turn)?;

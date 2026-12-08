@@ -1,7 +1,13 @@
 import { t } from '../i18n'
 import { summarizeNetworkError, updateErrorMessage } from '../../../ui-shared/updates'
 import { pluginPackName } from '../../../ui-shared/plugins'
-import type { PluginMutation } from './plugins-types'
+import { pluginFailed, type PluginLoadStatus } from '../../../ui-shared/plugin-startup'
+import type { HostState, PluginMutation } from './plugins-types'
+
+export function packLoadFailed(startup: PluginLoadStatus | null | undefined, host: HostState | undefined): boolean {
+  return startup ? pluginFailed(startup) || startup.phase === 'blocked'
+    : Boolean(!(host?.ready ?? host?.running) && host?.lastError)
+}
 
 export type PluginBridge = {
   __TAURI_INTERNALS__?: {
@@ -11,6 +17,7 @@ export type PluginBridge = {
     toast?: (message: string, kind?: 'err' | 'ok' | 'warn') => void
     refresh?: () => Promise<boolean>
     refreshPluginPages?: (payload?: PluginMutation) => Promise<void> | void
+    updatePluginsBadge?: (count: number) => void
     showPage?: (page: string) => void
     readonly currentPage?: string
   }
@@ -34,6 +41,7 @@ export async function api<T>(method: string, path: string, body?: unknown, optio
   const invoke = bridge().__TAURI_INTERNALS__?.invoke
   if (!invoke) throw new Error(t('桌面运行时不可用（Tauri 未初始化）'))
   const result = await invoke('api_request', {
+      connection: window.wbServerConnection,
     request: { method, path, body: body === undefined ? null : body, ...(options ? { retry: options.retry } : {}) },
   })
   if (result && typeof result === 'object' && 'success' in result) {

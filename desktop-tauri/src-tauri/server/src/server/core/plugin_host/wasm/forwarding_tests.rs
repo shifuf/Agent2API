@@ -93,7 +93,7 @@ impl Fixture {
                 "prefixPath":"/plugin"}),
             &json!({"uid":"wasm-forward-user", "name":"WASM forwarding fixture"}), false).unwrap();
         let account = account["id"].as_str().unwrap().to_string();
-        let key = api_keys::add("wasm-forwarding-fixture", None, vec![PROVIDER.into()], Vec::new()).unwrap();
+        let key = api_keys::add("wasm-forwarding-fixture", None, vec![PROVIDER.into()], Vec::new(), None, None).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {}", key.key).parse().unwrap());
         headers.insert("x-session-id", "wasm-forwarding-fixture-session".parse().unwrap());

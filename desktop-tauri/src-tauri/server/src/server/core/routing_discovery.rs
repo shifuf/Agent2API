@@ -24,7 +24,7 @@ pub fn source_models(accounts: &[Value]) -> Vec<Value> {
             .unwrap_or_else(|| providers::catalog::manifest_for_provider(&provider));
         for model in manifest {
             let id = model_id(&model);
-            if id.is_empty() || providers::images::model_is_image(&model) { continue; }
+            if id.is_empty() || super::routing_groups::model_kind(&model) != crate::server::config::RoutingGroupKind::Chat { continue; }
             // A credential must actually include this model. Disabled accounts
             // remain visible for configuration, and become usable when re-enabled.
             if !accounts.iter().any(|account| routing::provider_of(account) == provider

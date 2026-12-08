@@ -78,11 +78,23 @@ pub(super) fn prepare(
     if ctx.compact_routed || ctx.title_routed {
         crate::server::core::compact_routing::parameters::clear_source_reasoning(&mut body);
     }
+    let requested = ctx.body.get("model").and_then(Value::as_str).unwrap_or("").trim();
+    let direct_or_group = ctx
+        .direct_model
+        .as_deref()
+        .or_else(|| account.and_then(crate::server::core::routing_groups::candidate_model));
+    let prompt_upstream_model = direct_or_group
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            crate::server::core::providers::catalog::effective_upstream_model(
+                requested, provider, account,
+            )
+        });
     let preserve_content = native.protocol == WireProtocol::Anthropic;
     if preserve_content || native.requires_native() {
         // 第一轮的内容同样会被后续签名绑定，不能等出现签名才停止改写。
         if !ctx.preserve_system_prompt
-            && ctx.prompt.for_provider(provider).mode != PromptMode::Passthrough
+            && ctx.prompt.for_provider(provider, &prompt_upstream_model).mode != PromptMode::Passthrough
             || ctx.sanitize.applies_to(provider)
             || ctx.image_compress.enabled
             || degraded
@@ -94,7 +106,7 @@ pub(super) fn prepare(
             });
         }
     } else {
-        let prompt = ctx.prompt.for_provider(provider);
+        let prompt = ctx.prompt.for_provider(provider, &prompt_upstream_model);
         if !ctx.preserve_system_prompt {
             apply_prompt(
                 &mut body,
@@ -140,7 +152,7 @@ pub(super) fn prepare(
             &body,
             native.protocol,
             &ctx.privacy,
-            ctx.telemetry.privacy_vault(),
+            &ctx.privacy_vault,
         ) {
             crate::server::core::privacy::PrivacyBodyOutcome::Unchanged => {}
             crate::server::core::privacy::PrivacyBodyOutcome::Warned { hits } => {
@@ -187,6 +199,10 @@ pub(super) fn prepare(
                     body["reasoning"]["effort"] = level.clone().into();
                 }
                 WireProtocol::Chat => body["reasoning_effort"] = level.clone().into(),
+                WireProtocol::Gemini => {
+                    let model=body["model"].as_str().unwrap_or("").to_owned();
+                    crate::server::core::protocol::gemini::set_thinking_effort(&mut body,&model,level);
+                }
             }
         }
     }
@@ -212,6 +228,21 @@ pub(super) fn prepare(
                     body[key] = limit.into();
                 }
             }
+            if native.protocol == WireProtocol::Gemini {
+                for cfg_key in ["generationConfig", "generation_config"] {
+                    if let Some(cfg) = body.get_mut(cfg_key).and_then(Value::as_object_mut) {
+                        for max_key in ["maxOutputTokens", "max_output_tokens"] {
+                            if cfg
+                                .get(max_key)
+                                .and_then(Value::as_u64)
+                                .is_some_and(|value| value > limit)
+                            {
+                                cfg.insert(max_key.to_string(), limit.into());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(super::payload::SendBody {
@@ -232,10 +263,45 @@ fn apply_prompt(
         return;
     }
     let append = mode == PromptMode::Append && !degraded;
+    if protocol == WireProtocol::Gemini {
+        let Some(object) = body.as_object_mut() else {
+            return;
+        };
+        let key = if object.contains_key("system_instruction")
+            && !object.contains_key("systemInstruction")
+        {
+            "system_instruction"
+        } else {
+            "systemInstruction"
+        };
+        if append {
+            match object.get_mut(key) {
+                Some(Value::Object(sys)) => {
+                    if let Some(parts) = sys.get_mut("parts").and_then(Value::as_array_mut) {
+                        parts.push(serde_json::json!({ "text": text }));
+                    } else {
+                        sys.insert("parts".to_string(), serde_json::json!([{ "text": text }]));
+                    }
+                }
+                _ => {
+                    object.insert(
+                        key.to_string(),
+                        serde_json::json!({ "parts": [{ "text": text }] }),
+                    );
+                }
+            }
+        } else {
+            object.insert(
+                key.to_string(),
+                serde_json::json!({ "parts": [{ "text": text }] }),
+            );
+        }
+        return;
+    }
     let key = match protocol {
         WireProtocol::Anthropic => "system",
         WireProtocol::Responses => "instructions",
-        WireProtocol::Chat => return,
+        WireProtocol::Chat | WireProtocol::Gemini => return,
     };
     let Some(object) = body.as_object_mut() else {
         return;
@@ -288,6 +354,8 @@ mod tests {
         let prompt = PromptPlan::new(PromptChoice { mode: PromptMode::Passthrough,
             text: "", source: PromptSource::None }, &provider_prompts, &[], false);
         let mut ctx = ProviderContext { body, native: Some(native), routing, error_policy: Default::default(),
+            embeddings:false,rerank:false,decision:None,parallel_policy:Default::default(),
+            privacy_vault:crate::server::core::privacy::RequestVault::Ephemeral(Arc::clone(telemetry.privacy_vault())),
             vision: None, direct_provider: None, direct_model: None, compact_routed: false, title_routed: false,
             stream: false, images: None, client_headers: &headers, telemetry: &telemetry, sanitize: &sanitize,
             privacy: Default::default(), developer_role_compat: true, image_compress: Default::default(), prompt,

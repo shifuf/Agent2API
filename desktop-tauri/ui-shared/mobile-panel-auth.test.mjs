@@ -15,7 +15,7 @@ import vm from 'node:vm'
 const typescript = createRequire(new URL('../mobile/package.json', import.meta.url))('typescript')
 const root = new URL('../', import.meta.url)
 const sources = new Map()
-for (const relative of ['mobile/src/core/servers.ts', 'mobile/src/core/client.ts', 'mobile/src/core/desktop-bridge.ts', 'ui-islands/src/islands/assistant-api.ts']) {
+for (const relative of ['mobile/src/core/servers.ts', 'mobile/src/core/client.ts', 'mobile/src/core/desktop-bridge.ts', 'ui-islands/src/islands/assistant-api.ts', 'mobile/src/core/network.ts', 'ui-islands/src/islands/desktop-connection.ts', 'ui-islands/src/islands/about-tab-state.ts', 'ui-islands/src/connection-status.ts']) {
   const filename = path.resolve(new URL(relative, root).pathname.replace(/^\/([A-Z]:\/)/i, '$1'))
   sources.set(filename, typescript.transpileModule(await readFile(filename, 'utf8'), { compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 } }).outputText)
 }
@@ -23,15 +23,16 @@ for (const relative of ['mobile/src/core/servers.ts', 'mobile/src/core/client.ts
 export function mobileHarness(base, auth = {}) {
   const storage = new Map(), modules = new Map()
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key) }
-  const window = { Capacitor: { isNativePlatform: () => true }, dispatchEvent() {} }
-  const context = vm.createContext({ window, location: { origin: 'http://localhost' }, localStorage, fetch, DOMException, Event, AbortController, URL, console, setTimeout, clearTimeout })
+  const window = { Capacitor: { isNativePlatform: () => true }, dispatchEvent() {}, addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout, setInterval, clearInterval }
+  const context = vm.createContext({ window, location: { origin: 'http://localhost' }, localStorage, fetch, DOMException, Event, AbortController, URL, console, setTimeout, clearTimeout, setInterval, clearInterval, CustomEvent })
   function load(filename) {
     if (modules.has(filename)) return modules.get(filename).exports
     const module = { exports: {} }; modules.set(filename, module)
     const require = name => {
       if (name === '@capacitor/core') return { Capacitor: { isPluginAvailable: () => false }, registerPlugin: () => ({}) }
       if (name === './store') return { store: { getState: () => ({}), refresh: async () => {}, toast() {}, setTab() {} } }
-      if (name === '../i18n') return { t: value => value }
+      if (name === 'react') return createRequire(new URL('../mobile/package.json', import.meta.url))('react')
+      if (name === '../i18n' || name === './i18n') return { t: value => value }
       return load(path.resolve(path.dirname(filename), name + '.ts'))
     }
     assert.ok(sources.has(filename), 'Real source required: ' + filename)
@@ -45,7 +46,7 @@ export function mobileHarness(base, auth = {}) {
   servers.storeServerAuth(original.id, auth.access || 'expired-access', auth.refresh || 'valid-refresh', 3600)
   if (auth.expiresAt !== undefined) localStorage.setItem(`agent2api.panelAuth.${original.id}`, JSON.stringify({ access: auth.access || 'expired-access', refresh: auth.refresh || 'valid-refresh', expiresAt: auth.expiresAt }))
   load(filename('mobile/src/core/desktop-bridge.ts')).installDesktopBridge()
-  return { api: load(filename('ui-islands/src/islands/assistant-api.ts')), servers, original,
+  return { api: load(filename('ui-islands/src/islands/assistant-api.ts', 'mobile/src/core/network.ts', 'ui-islands/src/islands/desktop-connection.ts', 'ui-islands/src/islands/about-tab-state.ts', 'ui-islands/src/connection-status.ts')), servers, original,
     auth: () => servers.readServerAuth(original.id),
     switchTo(base) { const next = servers.saveServer({ name: 'disposable next', base }); servers.setActiveServer(next.id); servers.storeServerAuth(next.id, 'next-access', 'next-refresh', 3600); return next },
     replaceBase(base) { servers.saveServer({ id: original.id, base }) },

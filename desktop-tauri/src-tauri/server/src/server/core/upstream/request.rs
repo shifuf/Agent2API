@@ -27,6 +27,10 @@ use crate::server::core::egress;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 
+#[cfg(test)]
+#[path = "request_dispatch_tests.rs"]
+mod dispatch_tests;
+
 /// 单次对话请求的总超时（除退避重试外的等待时间）。
 ///
 /// 与 Node 版的差别：Node 的 proxyFetch 不设总超时（bodyTimeout: 0），
@@ -220,13 +224,17 @@ pub(super) async fn send_chat_with_client(
     // 上游连接随之关闭（与客户端断开时的取消是同一机制）
     let headers_budget = headers_timeout();
     let send = async {
-        let request = builder.build()?;
-        if let Some(dispatch) = dispatch { dispatch.mark(); }
-        client.execute(request).await
+        let request = builder.build().map_err(Some)?;
+        if dispatch.is_some_and(|dispatch| !dispatch.try_dispatch()) { return Err(None); }
+        client.execute(request).await.map_err(Some)
     };
     match tokio::time::timeout(headers_budget, send).await {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => {
+        Ok(Err(None)) => Err(UpstreamRequestError {
+            message: "本次请求已停止新的上游发送".into(), reason: "request_dispatch_blocked".into(),
+            safe_to_retry: false, network_failure: false,
+        }),
+        Ok(Err(Some(error))) => {
             // `send()` 阶段的超时只可能来自连接（等待响应头由外层计时器管，
             // 它的预算 ≤ 客户端 read_timeout，见 egress 的说明）：此时错误链
             // 对用户没有信息量（就是「没连上」），文案直接给设置页的旋钮名
@@ -284,6 +292,7 @@ pub struct UpstreamRequestError {
 
 impl UpstreamRequestError {
     pub fn to_gateway_error(&self) -> GatewayError {
+        if self.reason == "request_dispatch_blocked" { return super::replay_guard::blocked_error(); }
         let error = GatewayError::with_status(502, self.message.clone());
         if self.safe_to_retry { error } else { error.with_code("upstream_submission_unconfirmed") }
     }

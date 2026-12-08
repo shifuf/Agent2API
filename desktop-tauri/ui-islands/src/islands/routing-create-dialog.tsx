@@ -36,7 +36,7 @@ export function RoutingCreateDialog({ choices, accounts, reserved, disabled, onC
     <DialogBody>
       <RoutingGroupForm value={fields} onChange={setFields} disabled={disabled} />
       <RoutingKindSelect value={kind} disabled={disabled} onChange={value => { setKind(value); setSelectedMembers([]); setError('') }} />
-      <p className='routing-config-note'>{kind === 'image' ? t('图像路由用于图片生成与编辑，仅列出图像模型。') : t('对话路由用于文本和多模态对话，仅列出对话模型。')}</p>
+      <p className='routing-config-note'>{kind === 'image' ? t('图像路由用于图片生成与编辑，仅列出图像模型。') : kind === 'chat' ? t('对话路由用于文本和多模态对话，仅列出对话模型。') : t('仅列出与请求接口对应的上游模型。')}</p>
       <RoutingModelPicker key={kind} choices={memberChoices} selected={selectedMembers} onChange={setSelectedMembers} disabled={disabled} />
       {error ? <p className='routing-config-error' role='alert'>{error}</p> : null}
     </DialogBody>

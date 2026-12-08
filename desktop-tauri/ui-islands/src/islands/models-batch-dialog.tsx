@@ -46,7 +46,7 @@ import {
 import { isCustom, type ManageModel } from './models-custom-source'
 import { CUSTOM_LEVEL, POSITIVE_REASONING_LEVELS, commonLevels, modelReasoning } from './models-reasoning'
 import {
-  accept, bindingsOf, errorMessage, getSnapshot, shared, toast, writeBinding, writeRemoveModel, same,
+  accept, bindingsOf, errorMessage, getSnapshot, shared, toast, writeBinding, writeSourceState, writeRemoveModel, same,
 } from './models-panel-state'
 import { t } from '../i18n'
 
@@ -54,7 +54,7 @@ import { t } from '../i18n'
 const ACTIONS = [
   { value: 'enable', label: t('启用') },
   { value: 'disable', label: t('禁用') },
-  { value: 'reasoning', label: t('设置思考等级') },
+  { value: 'reasoning', label: t('管理路由组') },
   { value: 'delete', label: t('删除') },
 ] as const
 
@@ -110,36 +110,7 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
   async function run(): Promise<void> {
     if (busy) return
     if (!models.length) { toast(t('没有选中的模型'), 'err'); return }
-    if (action === 'enable') {
-      const selected = new Map<string, string>()
-      for (const model of models) {
-        for (const binding of bindingsOf(model)) {
-          const key = JSON.stringify([(model.provider || '').toLowerCase(), binding.alias.toLowerCase()])
-          const previous = selected.get(key)
-          if (previous && !same(previous, model.id)) {
-            setResult(<span className='text-destructive'>{t('所选模型含同一提供商的同名绑定「{id}」，请分别启用，避免相互关闭', { id: binding.alias })}</span>)
-            return
-          }
-          selected.set(key, model.id)
-        }
-      }
-    }
-    if (action === 'reasoning' && reasoning.select === CUSTOM_LEVEL && !level) {
-      setResult(<span className='text-destructive'>{t('请填写自定义思考等级，或改选候选档 / 「清除」')}</span>)
-      return
-    }
-    if (action === 'reasoning' && level && managedReasoning) {
-      const rank = POSITIVE_REASONING_LEVELS.findIndex(value => value === level.toLowerCase())
-      const incompatible = models.some(model => {
-        const info = modelReasoning(model)
-        return info.bindingSupported === false || (info.fixedLevel && info.fixedLevel.toLowerCase() !== level.toLowerCase())
-          || (rank < 0 && !info.levels.some(value => value.toLowerCase() === level.toLowerCase()))
-      })
-      if (incompatible) {
-        setResult(<span className='text-destructive'>{t('所选模型没有共同可用档位，请分别设置或清除绑定。')}</span>)
-        return
-      }
-    }
+    if (action === 'reasoning') { shared().wbApp?.showPage?.('routing'); onClose(); return }
     if (action === 'delete') {
       if (removableCount === 0) {
         setResult(<span className='text-destructive'>{t('选中的模型都不是手动登记，无法删除（开关映射才是它们的手段）')}</span>)
@@ -162,9 +133,7 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
           accept(await writeRemoveModel(provider, model.id))
         } else if (action === 'enable' || action === 'disable') {
           const next = action === 'enable'
-          for (const binding of bindingsOf(model)) {
-            accept(await writeBinding(provider, binding.alias, model.id, { enabled: next }))
-          }
+          accept(await writeSourceState(provider, model.id, next))
         } else {
           for (const binding of bindingsOf(model)) {
             accept(await writeBinding(provider, binding.alias, model.id, { reasoning: level }))

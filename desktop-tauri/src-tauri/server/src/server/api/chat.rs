@@ -69,6 +69,25 @@ use super::pipeline::{
 
 /// POST /v1/chat/completions
 pub async fn chat_completions(
+    state: State<ServerState>,
+    headers: HeaderMap,
+    key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
+    key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
+    key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    body: Bytes,
+) -> Response {
+    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    let streaming = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let model = parsed.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
+    super::stream_wait::response(
+        Box::pin(chat_completions_inner(state, headers, key_scope, key_identity, key_source, body)),
+        streaming,
+        crate::server::core::protocol::native::WireProtocol::Chat,
+        model,
+    ).await
+}
+
+async fn chat_completions_inner(
     State(state): State<ServerState>,
     headers: HeaderMap,
     // R9：中间件放进请求扩展的「命中 Key 的限制」。`Option` 是刻意的 ——
@@ -91,7 +110,7 @@ pub async fn chat_completions(
     let parsed = serde_json::from_slice::<Value>(&body).ok();
     let Some(mut payload) = parsed.filter(Value::is_object) else {
         let error = GatewayError::bad_request("请求体必须是 JSON 对象");
-        record_early_failure(&state, started_at, "", "", &request_source, &error);
+        record_early_failure(&state, started_at, "", "", "chat_completions", &request_source, &error);
         return error.payload_response();
     };
     // ② messages 必须是数组
@@ -103,7 +122,7 @@ pub async fn chat_completions(
         let error = GatewayError::bad_request("缺少 messages 数组");
         let model = model_field_text(&payload);
         let reasoning = pipeline::client_reasoning_of(&payload);
-        record_early_failure(&state, started_at, &model, &reasoning, &request_source, &error);
+        record_early_failure(&state, started_at, &model, &reasoning, "chat_completions", &request_source, &error);
         return error.payload_response();
     }
 
@@ -142,6 +161,7 @@ pub async fn chat_completions(
                 started_at,
                 &model_field_text(&payload),
                 &client_reasoning,
+                "chat_completions",
                 &request_source,
                 &error,
             );
@@ -159,6 +179,7 @@ pub async fn chat_completions(
 
     // 原始请求的去重键已在模型改写前计算。
     let telemetry = Arc::new(RequestTelemetry::with_model_key(key_source.map(|Extension(source)| source)));
+    telemetry.note_downstream_request_id(&headers);
     telemetry.capture_prompt_request(&request_source, &client_model);
     // 「进行中」行：模型解析已成功、转发即将开始 —— 先插一条 status=0 的明细，
     // 让请求日志在响应还没跑完时就能看到这条请求（收尾时由 `record` 的 UPDATE
@@ -173,6 +194,7 @@ pub async fn chat_completions(
             &requested_model,
             &client_model,
             &client_reasoning,
+            "chat_completions",
             &request_source,
             false,
         ).await;
@@ -209,7 +231,7 @@ pub async fn chat_completions(
         allowed_providers: scope.clone(),
         max_rounds,
     });
-    let outcome = super::stream_wait::forward(state.upstream().clone(), ForwardRequest {
+    let outcome = Box::pin(state.upstream().forward(ForwardRequest {
             body: payload,
             stream,
             dedupe_key,
@@ -224,7 +246,7 @@ pub async fn chat_completions(
             // 是模型测试的直达跳，见 `ForwardRequest` 的说明）
             ignore_model_gate: false,
             proxy_override: None,
-        })
+        }))
         .await;
     let stats = state.request_stats();
 
@@ -232,8 +254,8 @@ pub async fn chat_completions(
         Ok(ForwardOutcome::Native(response)) => {
             let context = RecordContext {
                 stats, telemetry, started_at, model: requested_model.clone(), client_model,
-                client_reasoning, status: i64::from(response.status), raw_request, raw_response: None,
-                is_test: false, source: request_source,
+                client_reasoning, client_protocol: "chat_completions".to_string(), status: i64::from(response.status), raw_request, raw_response: None,
+                is_test: false, is_stream: false, source: request_source,
             };
             super::protocol::native_response::respond(response, context, &mut guard)
         }
@@ -257,12 +279,14 @@ pub async fn chat_completions(
                 model: requested_model.clone(),
                 client_model: client_model.clone(),
                 client_reasoning: client_reasoning.clone(),
+                client_protocol: "chat_completions".to_string(),
                 status: i64::from(status.as_u16()),
                 // 请求侧正文已抄好；响应侧由 RecordingStream 在流结束时定稿
                 raw_request,
                 raw_response: None,
                 // 转发主链路：不是模型测试（见 `RecordContext::is_test`）
                 is_test: false,
+                is_stream: true,
                 // 来源客户端：入口判好带进来（见 `RecordContext::client`）
                 source: request_source.clone(),
             };
@@ -300,11 +324,13 @@ pub async fn chat_completions(
                     model: requested_model.clone(),
                     client_model: client_model.clone(),
                     client_reasoning: client_reasoning.clone(),
+                    client_protocol: "chat_completions".to_string(),
                     status: i64::from(response.status().as_u16()),
                     raw_request,
                     raw_response,
                     // 转发主链路：不是模型测试
                     is_test: false,
+                    is_stream: false,
                     // 来源客户端：入口判好带进来
                     source: request_source.clone(),
                 },
@@ -331,6 +357,7 @@ pub async fn chat_completions(
                     model: requested_model.clone(),
                     client_model: client_model.clone(),
                     client_reasoning: client_reasoning.clone(),
+                    client_protocol: "chat_completions".to_string(),
                     status,
                     // 请求侧正文沿用入口采好的那份（失败请求的请求体同样是
                     // 排障材料；调试模式关着时它本就是 None）；响应体由网关
@@ -339,6 +366,7 @@ pub async fn chat_completions(
                     raw_response: None,
                     // 转发主链路：不是模型测试
                     is_test: false,
+                    is_stream: false,
                     // 来源客户端：入口判好带进来
                     source: request_source.clone(),
                 },
@@ -444,6 +472,14 @@ fn anthropic_models_view(body: &Value) -> Value {
         "last_id": last,
     })
 }
+
+/// `count_tokens` 的请求体上限。
+///
+/// 客户端发来的是它准备发给 `/v1/messages` 的同一份请求：整段上下文，长上下文
+/// 加 base64 图片时有好几 MB。上限取太小会把这类客户端打成 413，所以与管理面
+/// 的 [`crate::server::http::MAX_BODY_SIZE`] 同为 32 MiB；但它不转发上游，没有谁
+/// 替它表达上限，这个数只能由网关自己给（挂在路由上，见 `gateway_router`）。
+pub const MAX_COUNT_TOKENS_BYTES: usize = 32 * 1024 * 1024;
 
 /// POST /v1/messages/count_tokens
 ///

@@ -244,6 +244,7 @@ impl Session {
                 request.request,
                 deadline,
                 super::types::MAX_CREATION_RESPONSE_BYTES,
+                true,
             )
             .await;
         match receipt::parse_creation(response.input()) {
@@ -266,6 +267,7 @@ impl Session {
                 request.request,
                 request.deadline,
                 super::types::MAX_STOP_RESPONSE_BYTES,
+                false,
             )
             .await;
         receipt::parse_stop(response.input())
@@ -276,6 +278,7 @@ impl Session {
         request: Request,
         deadline: Instant,
         limit: usize,
+        business_create: bool,
     ) -> BufferedResponse {
         #[cfg(test)]
         let request = {
@@ -296,7 +299,9 @@ impl Session {
                 .client()
                 .map_err(|_| IncompleteReason::Disconnected)?;
             // create/stop专用发送点；不采用观察的取消策略，不设send重试循环。
-            self.binding.mark_dispatched();
+            if business_create {
+                if !self.binding.try_dispatch() { return Err(IncompleteReason::Disconnected); }
+            } else { self.binding.mark_dispatched(); }
             let mut response = client.execute(request).await.map_err(classify)?;
             status = Some(response.status().as_u16());
             if response

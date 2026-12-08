@@ -12,18 +12,21 @@ import { RoutingMemberOptions } from './routing-group-options'
 import { RoutingModelRate } from './routing-model-source'
 
 export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name, credits, index, first, last, open, locked, query, drag, sorting, now,
-  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onAccount, onSort, onChange }: {
+  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onAccount, onSort, onChange, onOrderMode }: {
   member: RouteMember; kind?: RouteKind; accounts: AccountRecord[]; label: string; name: string; credits?: string | null; index: number; first: boolean; last: boolean; open: boolean; locked: boolean; query: string
   drag: ReturnType<typeof useRoutingDrag>; onOpen(open: boolean): void; onJoin(on: boolean): void; onMove(direction: number): void
   onAccounts(): void; onToggleAccount(id: string): void; onMoveAccount(id: string, direction: number): void; onAccount(id: string): void
   sorting?: AccountSorting | null; now: number; onSort(): void
+  onOrderMode?: (mode: import('./routing-types').RouteAccountOrderMode) => void
   onChange(patch: Partial<RouteMember>): void
 }) {
+  const followGroup = member.accountOrderMode !== 'manual'
   const available = accounts.filter(account => providerOf(account) === member.provider)
-  const order = [...new Set([...member.accounts, ...available.map(account => account.id)])]
+  const order = [...new Set([...(followGroup ? sorting?.accountOrder?.[member.provider] || [] : []), ...member.accounts, ...available.map(account => account.id)])]
   const searchingMember = `${label} ${name} ${member.model}`.toLowerCase().includes(query)
   const orderLocked = locked || Boolean(query)
   const accountDrag = drag.state?.kind === 'account' && drag.state.provider === member.id ? drag.state : null
+  const orderHint = followGroup ? t('当前跟随提供商组顺序，切为「本路由手动」后可单独调整') : undefined
   return <Collapsible render={<section />} open={open} onOpenChange={onOpen} data-route-sort={member.included ? member.id : undefined}
     data-route-node={member.included ? member.id : undefined} className={cn('routing-config-provider', !member.included && 'is-off',
       drag.state?.id === member.id && 'is-dragging', drag.state?.target === member.id && (drag.state.after ? 'drop-after' : 'drop-before'))}>
@@ -46,7 +49,7 @@ export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name
         { label: t('参与账号'), icon: 'accounts', disabled: locked || Boolean(member.group) || member.accountScope === 'all', onClick: onAccounts },
       ]} />
     </header>
-    {!member.group ? <RoutingConsumptionOrder provider={member.provider} sorting={sorting} independent disabled={locked} onSettings={onSort} /> : null}
+    {!member.group ? <RoutingConsumptionOrder provider={member.provider} sorting={sorting} independent disabled={locked} orderMode={followGroup ? 'followGroup' : 'manual'} onOrderModeChange={mode => onOrderMode ? onOrderMode(mode) : onChange({ accountOrderMode: mode })} onSettings={onSort} /> : null}
     <CollapsibleContent className='routing-config-accounts'>
       <RoutingMemberOptions kind={kind} member={member} disabled={locked} onChange={onChange} />
       {!member.group ? <>

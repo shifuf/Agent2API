@@ -1,8 +1,12 @@
+import { RoutingParallelPanel } from '../../../ui-shared/routing-parallel-panel'
+import { PARALLEL_POLICY_CHANGED, withTargetOverride, type ParallelOverride, type ParallelPolicyView } from '../../../ui-shared/routing-parallel-types'
+import { routingParallelApi } from './routing-parallel-api'
+import { target } from './desktop-connection'
 import * as React from 'react'
 import { RoutingUpstreamPanel } from './routing-upstream-panel'
 import { mountOnPage } from '../island-lazy'
 import { createRoot } from 'react-dom/client'
-import { Badge, Button, Empty, SegmentedControl, Spinner, confirmDialog } from '@ui'
+import { Dialog, DialogContent, DialogBody, DialogHeader, DialogTitle, Badge, Button, Empty, SegmentedControl, Spinner, confirmDialog } from '@ui'
 import { t } from '../i18n'
 import { AccountSettingsDialog } from './accounts-settings-dialog'
 import type { AccountSorting } from './accounts-shared'
@@ -35,6 +39,8 @@ let refreshWorkspace: (() => void) | undefined
 
 export function RoutingPage() {
   const [mode, setMode] = React.useState<'config' | 'replay' | 'upstream'>('config')
+  const [parallelView, setParallelView] = React.useState<ParallelPolicyView | null>(null)
+  const [parallelOpen, setParallelOpen] = React.useState(false)
   const [groupOverview, setGroupOverview] = React.useState(true)
   const [selected, setSelected] = React.useState<ReplayRow | null>(null)
   const [refreshToken, setRefreshToken] = React.useState(0)
@@ -68,7 +74,26 @@ export function RoutingPage() {
   const sticky = groups.draft?.group.sticky || profile?.sticky || workspace?.globalSettings?.routingSticky || workspace?.settings.routingSticky
   const scopeModel = groups.draft?.group.model || editor.scope
 
+  const refreshParallelSummary = React.useCallback(async () => {
+    try {
+      const next = await routingParallelApi.load()
+      setParallelView(next)
+    } catch { /* 下次打开并发面板时重试 */ }
+  }, [])
   React.useEffect(() => { void editor.load('') }, [editor.load])
+  React.useEffect(() => { void refreshParallelSummary() }, [refreshParallelSummary])
+  React.useEffect(() => {
+    const sync = (event: Event) => {
+      const detail = (event as CustomEvent<ParallelPolicyView | undefined>).detail
+      if (detail && typeof detail === 'object' && 'settings' in detail && Array.isArray(detail.targets)) {
+        setParallelView(detail)
+        return
+      }
+      void refreshParallelSummary()
+    }
+    window.addEventListener(PARALLEL_POLICY_CHANGED, sync)
+    return () => window.removeEventListener(PARALLEL_POLICY_CHANGED, sync)
+  }, [refreshParallelSummary])
   React.useEffect(() => { if (sortSnapshot) adoptAccountSorting(sortSnapshot) }, [sortSnapshot])
   React.useEffect(() => {
     if (!replay.workspace || accountControl.busy || editor.busy || sortingState.sortBusy || sortingSyncBusy) return
@@ -166,7 +191,16 @@ export function RoutingPage() {
     setModal({ kind: 'sort', id })
   }
 
+  const saveParallelTarget = async (targetId: string, enabled: boolean, override: ParallelOverride | null) => {
+    const current = parallelView || await routingParallelApi.load()
+    const next = await routingParallelApi.save({ settings: withTargetOverride(current.settings, targetId, enabled, override), revision: current.revision })
+    setParallelView(next)
+  }
   return <>
+    {parallelOpen ? <Dialog open onOpenChange={open => { if (!open) setParallelOpen(false) }}>
+      <DialogContent><DialogHeader><DialogTitle>{t('并发请求')}</DialogTitle></DialogHeader><DialogBody>
+        <RoutingParallelPanel api={routingParallelApi} t={t} active initialView={parallelView} onSaved={setParallelView} />
+      </DialogBody></DialogContent></Dialog> : null}
     <div className='routing-page-bar routing-workbench-bar'>
       <SegmentedControl aria-label={t('路由模式')} value={mode} onValueChange={setMode} options={[
         { value: 'config', label: <><RouteIcon name='route' />{t('路由配置')}{dirtyCount ? <Badge variant='warning' shape='tag'>{dirtyCount}</Badge> : null}</> },
@@ -181,6 +215,7 @@ export function RoutingPage() {
         {mode === 'config' ? <div className='routing-overview-tabs'><Button variant='ghost' size='sm' data-active={groupOverview ? '' : undefined} aria-pressed={groupOverview} onClick={() => { setGroupOverview(true); void groups.load() }}>{t('路由组概览')}</Button>
           <Button variant='ghost' size='sm' data-active={!groupOverview ? '' : undefined} aria-pressed={!groupOverview} onClick={() => openScope('')}>{t('全局网关设置')}</Button></div> : null}
         {mode === 'replay' ? <Button variant='ghost' size='sm' onClick={() => host().wbApp?.showPage('requests')}><RouteIcon name='requests' />{t('请求日志')}</Button> : null}
+        <Button variant='ghost' size='sm' onClick={() => setParallelOpen(true)}>{t('并发请求')}</Button>
         <Button variant='ghost' size='sm' onClick={() => setModal({ kind: 'sticky' })}><RouteIcon name='lock' />{t('会话粘滞')}</Button>
         <Button variant='ghost' size='sm' onClick={() => setModal({ kind: 'health' })}><RouteIcon name='lock' />{t('渠道冻结')}</Button>
         {mode === 'replay'
@@ -204,10 +239,10 @@ export function RoutingPage() {
         {rail}
         {groups.selected ? <RoutingGroupPanel key={groups.selected} editor={groups} accounts={replay.workspace?.accounts || workspace?.accounts || []}
           reserved={reserved} baseUrl={host().wbPortPanel?.gatewayBase() || `http://127.0.0.1:${workspace?.gateway.port || 3065}`}
-          onAccount={accountSettings} sorting={sorting} now={replay.now} onSort={groupSettings} /> :
+          onAccount={accountSettings} sorting={sorting} now={replay.now} onSort={groupSettings} parallelSettings={parallelView?.settings} onOpenParallel={() => setParallelOpen(true)} onSaveParallel={saveParallelTarget} /> :
           <RoutingConfigPanel key={editor.scope} editor={pageEditor} scope={editor.scope} now={replay.now} accountControl={accountControl} onScope={openScope}
             onAccount={accountSettings} onSort={groupSettings}
-            onProtection={workspace => setModal({ kind: 'protection', workspace })} />}
+            onProtection={workspace => setModal({ kind: 'protection', workspace })} parallelSettings={parallelView?.settings} onOpenParallel={() => setParallelOpen(true)} onSaveParallel={saveParallelTarget} />}
       </div>}
     </div> : <div className='routing-replay-layout'>
       <aside className='routing-request-rail'>

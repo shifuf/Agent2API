@@ -18,6 +18,12 @@ import {
   type UnitsPreference,
 } from './units'
 import { clearPanelAuth, setAuthLostHandler, storeApiKey } from './client'
+import {
+  beginInitialConnecting,
+  isNetworkEverConnected,
+  setNetworkHandlers,
+  syncNetworkTarget,
+} from './network'
 import { getCachedMobileUpdate, type MobileUpdateInfo } from './updater'
 import {
   activeServer,
@@ -65,6 +71,7 @@ export type SheetState =
   | { kind: 'requests' }
   | { kind: 'logs' }
   | { kind: 'forwarding-config' }
+  | { kind: 'usage-schedule' }
   | { kind: 'nav-customizer' }
   | { kind: 'password' }
   | { kind: 'notifications' }
@@ -288,6 +295,7 @@ export const store = {
 
   selectServer(id: string): void {
     setActiveServer(id)
+    syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
       servers: listServers(),
@@ -303,6 +311,7 @@ export const store = {
     const entry = saveServer(input)
     if (makeActive) {
       setActiveServer(entry.id)
+      syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     }
     patchState({
       server: activeServer(),
@@ -319,6 +328,7 @@ export const store = {
 
   deleteServer(id: string): void {
     removeServer(id)
+    syncNetworkTarget(serverIdentity(), Boolean(activeServer()?.base))
     patchState({
       server: activeServer(),
       servers: listServers(),
@@ -344,6 +354,7 @@ export const store = {
   async refresh(force = false): Promise<void> {
     const srv = activeServer()
     if (!srv || !srv.base) {
+      syncNetworkTarget('', false)
       patchState({
         server: null,
         servers: listServers(),
@@ -361,6 +372,10 @@ export const store = {
     const controller = new AbortController()
     refreshAbort = controller
     const identity = serverIdentity()
+    syncNetworkTarget(identity, true)
+    if (!isNetworkEverConnected()) {
+      beginInitialConnecting(identity)
+    }
 
     patchState({
       loading: true,
@@ -423,6 +438,16 @@ export const store = {
 
 setAuthLostHandler(mode => {
   store.setAuthLost(mode)
+})
+
+setNetworkHandlers({
+  onToast: text => store.toast(text, 'success'),
+  onReconnect: () => {
+    if (!state.authLost) void store.refresh(true)
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('wb:mobile-reconnected'))
+    }
+  },
 })
 
 if (typeof window !== 'undefined') {
