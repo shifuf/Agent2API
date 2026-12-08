@@ -132,9 +132,14 @@ impl Attempt {
         Some(Self { header, provider: provider_id.into(), entry, used: false })
     }
 
-    pub(super) fn apply(&self, headers: &mut Vec<(String, String)>) {
+    pub(super) fn apply(&self, headers: &mut Vec<(String, String)>, body: &mut Value) {
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case(&self.header));
         headers.push((self.header.clone(), self.entry.id.clone()));
+        // 星驰按 Responses 请求体里的 `prompt_cache_key` 计会话轮次；只换会话头
+        // 不会改变它，重发时必须同时换掉这个键（它是客户端带来的会话键）。
+        if body.is_object() {
+            body["prompt_cache_key"] = Value::String(self.entry.id.clone());
+        }
     }
 
     pub(super) fn matches(&self, config: &Value) -> bool {
@@ -213,7 +218,7 @@ fn eligible_client(headers: &HeaderMap) -> bool {
     // Pinned public outbound source: Roo-Code b867ec9145750d0ae1ff7f02d35406e9bf2a0b16,
     // src/api/providers/openai-native.ts; kilocode 06645885fbf95283e43095ee46ba9e4ce0b9093a,
     // packages/opencode/src/kilocode/const.ts. These are actual sent product names.
-    if ["roo-code/", "kilo-code/"].iter().any(|product| ua.strip_prefix(*product).is_some_and(|version| !version.is_empty())) { return true; }
+    if ["roo-code/", "kilo-code/", "pi/", "omp/"].iter().any(|product| ua.strip_prefix(*product).is_some_and(|version| !version.is_empty())) { return true; }
     if ["openai/", "anthropic/", "curl/", "wget/", "mozilla/", "python-httpx/", "python-requests/",
         "node-fetch/", "undici/", "axios/", "go-http-client/", "reqwest/"].iter().any(|product| ua.starts_with(*product)) {
         return false;
@@ -231,8 +236,13 @@ pub(crate) fn target_allowed(endpoint: &str) -> bool {
 }
 
 fn turn_limit(error: &GatewayError) -> bool {
-    error.status_code == 400 && (error.code.as_deref() == Some(TURN_LIMIT)
-        || error.plugin_metadata.as_ref().and_then(|metadata| metadata.provider_code.as_deref()) == Some(TURN_LIMIT))
+    if error.status_code != 400 { return false; }
+    let text = error.message.to_ascii_lowercase();
+    error.code.as_deref() == Some(TURN_LIMIT)
+        || error.plugin_metadata.as_ref().and_then(|metadata| metadata.provider_code.as_deref()) == Some(TURN_LIMIT)
+        || text.contains(TURN_LIMIT)
+        || (text.contains("model turns") && (text.contains("reached") || text.contains("limit")))
+        || (error.message.contains("达到上限") && error.message.contains('轮'))
 }
 
 fn self_contained(body: &Value) -> bool {

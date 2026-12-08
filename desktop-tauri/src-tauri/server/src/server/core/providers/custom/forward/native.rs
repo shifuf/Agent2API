@@ -143,7 +143,7 @@ pub(super) async fn forward(
     quirks.apply_to(&mut headers);
     apply_user_agent_override(&mut headers,
         crate::server::core::user_agent::override_value(provider_id, user_agent));
-    if let Some(recovery) = recovery { recovery.apply(&mut headers); }
+    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut outbound); }
     let level = match protocol {
         WireProtocol::Anthropic => anthropic_thinking::effort(&outbound),
         WireProtocol::Responses => outbound

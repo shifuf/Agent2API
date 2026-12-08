@@ -404,7 +404,7 @@ async fn forward_once(
     quirks.apply_to(&mut headers);
     // 只有提供商允许的账号覆盖才在配套请求头之后生效。
     apply_user_agent_override(&mut headers, user_agent);
-    if let Some(recovery) = recovery { recovery.apply(&mut headers); }
+    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut outbound); }
 
     let outbound_model = outbound.get("model").and_then(Value::as_str).unwrap_or("");
     logging::verbose(
@@ -763,7 +763,7 @@ async fn forward_translated(
             (url, headers, payload)
         }
     };
-    if let Some(recovery) = recovery { recovery.apply(&mut headers); }
+    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut payload); }
     super::tool_schema::normalize_grok_tools(&mut payload);
     let level = match kind {
         OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),

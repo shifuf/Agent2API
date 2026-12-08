@@ -102,10 +102,12 @@ fn header_rewrite_preserves_payload_and_other_headers() {
     let (headers, body) = request();
     let attempt = Attempt::prepare(&configured(), "header-p", "a", &headers, &body, TARGET).unwrap();
     let mut outgoing = vec![("session-id".into(), "old".into()), ("Authorization".into(), "Bearer synthetic-upstream".into())];
-    attempt.apply(&mut outgoing);
+    let mut outgoing_body = body.clone();
+    attempt.apply(&mut outgoing, &mut outgoing_body);
     assert_eq!(outgoing.iter().filter(|(name, _)| name.eq_ignore_ascii_case("session-id")).count(), 1);
     assert_eq!(outgoing[1].1, attempt.entry.id);
     assert!(outgoing.iter().any(|(name, value)| name == "Authorization" && value == "Bearer synthetic-upstream"));
+    assert_eq!(outgoing_body["prompt_cache_key"], attempt.entry.id);
     assert_eq!(body, request().1);
 }
 
@@ -177,13 +179,13 @@ fn sdk_scripts_browsers_chat_apps_and_display_declarations_do_not_activate_recov
 
 #[test]
 fn researched_roo_and_kilo_branding_is_recognized_without_guessing_other_user_agents() {
-    for ua in ["roo-code/3.0.0 (linux 6.0; x64) node/22.0", "Kilo-Code/1.0.0"] {
+    for ua in ["roo-code/3.0.0 (linux 6.0; x64) node/22.0", "Kilo-Code/1.0.0", "pi/1.0.0", "omp/1.0.0"] {
         let (mut headers, body) = request();
         headers.insert("user-agent", ua.parse().unwrap());
         assert!(eligible_client(&headers), "{ua}");
         assert!(Attempt::prepare(&configured(), "researched-client-p", "a", &headers, &body, TARGET).is_some());
     }
-    for ua in ["pi/1.0.0", "omp/1.0.0", "Qoder/1.0.0", "Minis/1.0.0", "Trae/1.0.0", "grok-cli/1.0.0"] {
+    for ua in ["Qoder/1.0.0", "Minis/1.0.0", "Trae/1.0.0", "grok-cli/1.0.0"] {
         let (mut headers, _) = request();
         headers.insert("user-agent", ua.parse().unwrap());
         assert!(!eligible_client(&headers), "unverified product signature must not be invented: {ua}");
