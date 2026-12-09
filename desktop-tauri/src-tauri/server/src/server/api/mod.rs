@@ -146,6 +146,7 @@ pub mod model_pricing;
 // 只把候选收窄到「这一家 × 这一个账号」并把流量标成测试，见该文件模块头
 pub mod model_fingerprint;
 pub mod model_test;
+mod model_test_images;
 pub mod models;
 pub mod public_model_catalog;
 pub mod notifications;

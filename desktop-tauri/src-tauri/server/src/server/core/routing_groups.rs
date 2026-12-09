@@ -407,7 +407,7 @@ pub(crate) fn chat_provider_index(accounts: &[Value], profiles: &config::Routing
 
 fn project_catalog_with_vision(group: &RoutingGroup, groups: &BTreeMap<String, RoutingGroup>, accounts: &[Value], needs: &RequestNeeds, scope: Option<&KeyScope>, manifests: &BTreeMap<String, Vec<Value>>, active: &HashSet<String>, vision: Option<&config::vision_compat::VisionSettings>) -> GroupProjection {
     let mut result = GroupProjection::default();
-    if !key_scope::allows_model(scope, &group.model) {
+    if !key_scope::allows_routing_group(scope, &group.id, &group.model) {
         result.blocked.push(json!({"id":group.id,"state":"unavailable","reason":"网关 Key 不允许此路由组模型"}));
         return result;
     }
@@ -446,6 +446,10 @@ fn project_catalog_with_vision(group: &RoutingGroup, groups: &BTreeMap<String, R
                 "name": actual, "state": "excluded", "reason": "该成员没有参与账号" }));
         }
         for id in selected {
+            if !key_scope::allows_account(scope, id) {
+                result.blocked.push(json!({"id":id,"memberId":outer,"memberPath":resolved.path,"provider":member.provider,"model":actual,"state":"unavailable","reason":"网关 Key 不允许此账号"}));
+                continue;
+            }
             let Some(account) = by_id.get(id).filter(|account| routing::provider_of(account) == member.provider) else {
                 result.blocked.push(json!({ "id": id, "memberId": outer, "memberPath": resolved.path, "provider": member.provider, "model": actual,
                     "name": id, "state": "unavailable", "reason": "参与账号已移除或不属于此提供商" }));
@@ -513,7 +517,7 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
     ordered.sort_by_key(|group| profiles.group_order.iter().position(|id| id == &group.id).unwrap_or(usize::MAX));
     let mut hide = HashSet::new();
     for group in ordered {
-        if !group.enabled || group.hidden || !key_scope::allows_model(scope, &group.model) { continue; }
+        if !group.enabled || group.hidden || !key_scope::allows_routing_group(scope, &group.id, &group.model) { continue; }
         let projection = project_with_groups(group, &profiles.groups, &accounts, &RequestNeeds::default(), scope);
         let mut seen = HashSet::new();
         let members: Vec<_> = projection.accounts.iter().filter_map(|account| {
@@ -851,5 +855,31 @@ mod tests {
             member_block_reason(&member, None, true, false, &RequestNeeds::default(), None, None).as_deref(),
             Some("模型已不在提供商目录中，配置保留但不参与转发")
         );
+    }
+
+    #[test]
+    fn key_scope_account_filter_and_routing_group_binding_work_independently() {
+        let scope_group_only = KeyScope::from_allowlists_full(
+            &[],
+            &[],
+            &["grp-1".into()],
+            &[],
+        );
+        assert!(scope_group_only.is_restricted());
+        assert!(scope_group_only.allows_routing_group("grp-1", "any-renamed-model"));
+        assert!(!scope_group_only.allows_routing_group("grp-2", "other-model"));
+        assert!(!scope_group_only.allows_model("gpt-4o"));
+
+        let scope_acct = KeyScope::from_allowlists_full(
+            &[],
+            &["acct-1".into()],
+            &[],
+            &[],
+        );
+        assert!(scope_acct.is_restricted());
+        assert!(scope_acct.allows_account("acct-1"));
+        assert!(!scope_acct.allows_account("acct-2"));
+        assert!(!scope_acct.allows_account(""));
+        assert!(scope_acct.allows_model("gpt-4o"));
     }
 }

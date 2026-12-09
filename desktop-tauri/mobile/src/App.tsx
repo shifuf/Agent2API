@@ -30,6 +30,7 @@ import { SettingsView } from './views/SettingsView'
 import { CloudSyncView, DocsView, PluginsView, ProxiesView, ReportView, RequestsView, ToolsView } from './views/ForkViews'
 import { mobileBrand } from './lib/panel-branding'
 import { useBrandDocument, useBranding } from '../../ui-shared/panel-branding'
+import { MobileClaimVerificationNotice } from './views/MobileClaimVerificationNotice'
 
 function ActiveSheetHost() {
   const { sheet } = useStore()
@@ -164,6 +165,7 @@ export function App() {
       {tab === 'report' ? <ReportView /> : null}
       {tab === 'requests' ? <RequestsView /> : null}
       <ConnectionBanner />
+      <MobileClaimVerificationNotice />
       <NavigationDock />
       <ActiveSheetHost />
       <ToastHost />

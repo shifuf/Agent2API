@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use crate::server::{config, core::{account_order, routing, routing_groups::{self, GroupProjection, RequestNeeds}}};
 
@@ -31,6 +31,7 @@ pub(crate) struct RequestRouting {
     configuration_settings: config::RoutingSettings,
     positions: HashMap<String, usize>,
     account_id: Option<String>,
+    allowed_accounts: Option<HashSet<String>>,
     require_account: bool,
     pub strict_vision: bool,
     vision_model: Option<String>,
@@ -88,7 +89,7 @@ impl RequestRouting {
         };
         Self { settings: profiles.settings_for(model, base), profile: profiles.effective(model).cloned(),
             scope: profiles.scope(model).to_string(), captured_at: crate::server::logging::now_ms(), group: None,
-            account_id: None, require_account: false, strict_vision: false, vision_model: None, image_model: None,
+            account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None, image_model: None,
             group_projection: Default::default(), vision_target: None, source_test: None, profiles: profiles.clone(), excluded: Vec::new(), rule_trace: Vec::new(), turn_id: String::new(),
             account_snapshot: accounts.to_vec(), classifier_stack: Vec::new(), retry_candidate: None, retry_exact: false,
             switches_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), failed_candidates: Default::default(),
@@ -119,10 +120,17 @@ impl RequestRouting {
         let mut routing = Self::capture_with(model, &accounts, &profiles, base, configuration_profiles);
         routing.turn_id = turn_identity(body);
         routing.account_id = scope.and_then(|scope| scope.account_id()).map(str::to_string);
+        routing.allowed_accounts = scope
+            .map(|scope| scope.allowed_account_ids())
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| ids.into_iter().collect());
         routing.require_account = scope.is_some_and(|scope| scope.requires_account());
         if let Some(id) = &routing.account_id { routing.positions.retain(|account, _| account == id); }
         if images.is_some() && routing.require_account {
             routing.image_model = Some(model.to_owned());
+        }
+        if let Some(allowed) = &routing.allowed_accounts {
+            routing.positions.retain(|account, _| allowed.contains(account));
         }
         if ignore { routing.source_test = Some(model.to_string()); }
         if !ignore && routing.image_model.is_none() {
@@ -130,7 +138,7 @@ impl RequestRouting {
                 if group.kind.is_image() != images.is_some() {
                     return Err(crate::server::errors::GatewayError::bad_request("路由组类型与请求端点不匹配"));
                 }
-                if !crate::server::core::key_scope::allows_model(scope, &group.model) {
+                if !crate::server::core::key_scope::allows_routing_group(scope, &group.id, &group.model) {
                     return Err(crate::server::errors::GatewayError::with_status(404, "此路由组不在网关 Key 的可用模型列表里").with_code("model_not_found"));
                 }
                 let needs = RequestNeeds::from_body(body);
@@ -193,11 +201,26 @@ impl RequestRouting {
         self.require_account
     }
 
+    pub fn restricts_accounts(&self) -> bool {
+        self.require_account || self.account_id.is_some() || self.allowed_accounts.is_some()
+    }
+
     pub fn account_id(&self) -> Option<&str> {
         self.account_id.as_deref()
     }
 
     pub fn accounts(&self, accounts: Vec<Value>) -> Vec<Value> {
+        let accounts: Vec<_> = accounts
+            .into_iter()
+            .filter(|account| {
+                self.account_id
+                    .as_deref()
+                    .is_none_or(|id| routing::account_id(account) == Some(id))
+                    && self.allowed_accounts.as_ref().is_none_or(|allowed| {
+                        routing::account_id(account).is_some_and(|id| allowed.contains(id))
+                    })
+            })
+            .collect();
         if let Some(model) = &self.source_test {
             return accounts.into_iter().map(|mut account| {
                 let provider = routing::provider_of(&account);
@@ -279,8 +302,15 @@ impl RequestRouting {
         let mut accounts: Vec<_> = self.positions.iter().map(|(id, position)| (id, position)).collect();
         accounts.sort_by_key(|(id, _)| *id);
         let candidates: Vec<_> = self.group_projection.accounts.iter().map(|account| routing_groups::attempt_key(account)).collect();
+        let mut allowed: Vec<&str> = self
+            .allowed_accounts
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        allowed.sort_unstable();
         json!({ "scope": self.scope, "accounts": accounts, "group": self.group, "candidates": candidates,
-            "account": self.account_id, "requireAccount": self.require_account }).to_string()
+            "account": self.account_id, "allowedAccounts": allowed, "requireAccount": self.require_account }).to_string()
     }
 
     pub fn json(&self) -> Value {

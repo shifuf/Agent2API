@@ -229,7 +229,7 @@ fn resolve_model_for(
         if !group.enabled || group.hidden {
             return Err(GatewayError::with_status(404, "路由组已停用").with_code("model_not_found"));
         }
-        if !key_scope::allows_model(scope, &requested_model) {
+        if !key_scope::allows_routing_group(scope, &group.id, &group.model) {
             return Err(GatewayError::with_status(404, "此路由组不在网关 Key 的可用模型列表里").with_code("model_not_found"));
         }
         if group.kind != group_kind(kind) { return Err(GatewayError::bad_request("路由组类型与请求接口不匹配").with_code("model_protocol_mismatch")); }
@@ -272,9 +272,12 @@ fn resolve_model_for(
         }
     }
     if !requested_model.is_empty() && !key_scope::allows_model(scope, &requested_model) {
-        return Err(GatewayError::with_status(404, format!(
-            "模型 '{requested_model}' 不可用：不在这把网关 Key 的可用模型列表里"
-        )).with_code("model_not_found"));
+        let message = if scope.is_some_and(KeyScope::restricts_routing_groups) {
+            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的绑定路由组或可用模型列表里")
+        } else {
+            format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的可用模型列表里")
+        };
+        return Err(GatewayError::with_status(404, message).with_code("model_not_found"));
     }
     if !requested_model.is_empty() {
         let providers = crate::server::core::providers::catalog::forwarding_providers(&requested_model);

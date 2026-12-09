@@ -9,10 +9,97 @@ use crate::server::core::capability;
 use crate::server::core::key_scope::KeyScope;
 use crate::server::core::model_meta;
 use crate::server::core::model_rules;
-use crate::server::core::models::{list_response_from, model_id, suggest_from};
+use crate::server::core::models::{list_item, list_response_from, model_id, suggest_from};
 
-use super::routing::{entry_id_in_manifest, providers_for_model_with};
+use super::routing::{builtin_target, entry_id_in_manifest, providers_for_model_with};
 use super::{active_manifests, all_provider_ids, managed_manifests, manifest_for_provider, refresh_meta_for_provider};
+
+/// 一家会对外广告哪些名字：清单里原生的上游 id + **已启用**的映射别名。
+///
+/// ── `enabled` 这一道过滤不能少（曾经的漏洞）──────────────────
+/// 漏掉它时，被关掉的别名仍会进候选名，然后在 [`builtin_target`] 里绕开
+/// 「映射分支」的启停判定走另一条路：`entry_id_in_manifest` 按 id 找不到会
+/// **回落到比对上一条目的展示名（`name`）**，命中后按 `default_enabled` 判定
+/// —— 那与别名映射的开关无关。于是「关了映射、`/v1/models` 里却还在」。
+/// 实测：`space-bunny-alpha`（与展示名逐字相同）会中，`mimo-v2.6-flash`
+/// （展示名是 `Mimo V2.6 Flash`，比不中）不会中 —— 同一个开关两种结果。
+/// 模块头那句「所有对外出口使用相同的开启绑定集合」说的就是这里必须过滤。
+fn advertised_names(
+    rules: &model_rules::ModelRules,
+    provider: &str,
+    manifest: &[Value],
+) -> Vec<String> {
+    let mut names: Vec<String> = manifest
+        .iter()
+        .map(model_id)
+        .filter(|id| !id.is_empty() && rules.default_enabled(provider, id))
+        .collect();
+    for mapping in rules
+        .mappings
+        .iter()
+        .filter(|mapping| mapping.enabled)
+        .filter(|mapping| {
+            mapping
+                .provider
+                .as_deref()
+                .map_or(true, |owner| owner.eq_ignore_ascii_case(provider))
+        })
+        .filter(|mapping| {
+            rules.binding_enabled(provider, &mapping.alias, &mapping.target, manifest)
+        })
+    {
+        if !names.iter().any(|existing| existing == &mapping.alias) {
+            names.push(mapping.alias.clone());
+        }
+    }
+    names
+}
+
+/// 先在各提供商内判断绑定，再按对外名去重；不能先合并上游 ID 再拼别名，
+/// 否则某家关闭的映射会借另一家的同名上游重新出现在列表中。
+fn public_builtin_items(active: &[(String, Vec<Value>)]) -> Vec<(String, Value)> {
+    let rules = model_rules::shared();
+    let mut claimed = std::collections::HashMap::<String, usize>::new();
+    let mut result: Vec<(String, Value)> = Vec::new();
+    for (provider, manifest) in active {
+        let names = advertised_names(&rules, provider, manifest);
+        for name in names {
+            let Some(wire) = builtin_target(&rules, provider, manifest, &name) else { continue };
+            let Some(upstream) = manifest.iter().find(|item| model_id(item) == wire.model) else { continue };
+            let mut item = list_item(upstream, provider);
+            if let Some(index) = claimed.get(&name.to_lowercase()).copied() {
+                let existing = &mut result[index].1;
+                if item.get("supports_image_generation").and_then(Value::as_bool) == Some(true)
+                    && existing.get("kind").and_then(Value::as_str) == Some("image")
+                { existing["supports_image_generation"] = Value::Bool(true); }
+                if item.get("supports_image_editing").and_then(Value::as_bool) == Some(true)
+                    && existing.get("kind").and_then(Value::as_str) == Some("image")
+                {
+                    existing["supports_image_editing"] = Value::Bool(true);
+                    existing["supports_images"] = Value::Bool(true);
+                    existing["input_modalities"] = json!(["text", "image"]);
+                }
+                continue;
+            }
+            claimed.insert(name.to_lowercase(), result.len());
+            if let Some(object) = item.as_object_mut() {
+                object.insert("id".to_string(), Value::String(name.clone()));
+                if !name.eq_ignore_ascii_case(&wire.model) {
+                    object.insert("name".to_string(), Value::String(name));
+                    object.insert("is_default".to_string(), Value::Bool(false));
+                } else if object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|display| display == wire.model && display != name)
+                {
+                    object.insert("name".to_string(), Value::String(name));
+                }
+            }
+            result.push((provider.to_string(), item));
+        }
+    }
+    result
+}
 
 pub fn models_response(store: &AccountStore, scope: Option<&KeyScope>) -> Value {
     models_response_with_active(store, scope, active_manifests(store))
@@ -142,8 +229,8 @@ fn push_managed_model(
                 continue;
             }
             attached.insert(index);
-            if mapping.alias.eq_ignore_ascii_case(&id)
-                || aliases.iter().any(|alias: &String| alias.eq_ignore_ascii_case(&mapping.alias))
+            if mapping.alias == id
+                || aliases.iter().any(|alias: &String| alias == &mapping.alias)
             { continue; }
             let Some(effective) = rules.binding(provider, &mapping.alias, &id) else { continue };
             aliases.push(mapping.alias.clone());
@@ -245,12 +332,20 @@ fn push_managed_model(
 /// 出路 —— 管理页的「未挂载的模型映射」正是给这批条目留的入口（见 [`manage_view`]
 /// 末尾的 dangling 分支）。这里与视图共用同一份「有没有行」的判据，免得出现
 /// 「界面显示为未挂载、点删除却被后端拒掉」的死锁。
-pub(crate) fn host_row_exists(store: &AccountStore, provider: Option<&str>, target: &str) -> bool {
+pub(crate) fn is_default_host_binding(
+    store: &AccountStore,
+    provider: Option<&str>,
+    alias: &str,
+    target: &str,
+) -> bool {
     managed_manifests(store)
         .into_iter()
         .any(|(owner, manifest)| {
             provider.map_or(true, |provider| owner.eq_ignore_ascii_case(provider))
-                && manifest.iter().any(|item| model_id(item).eq_ignore_ascii_case(target))
+                && manifest.iter().any(|item| {
+                    let id = model_id(item);
+                    id == alias && id.eq_ignore_ascii_case(target)
+                })
         })
 }
 
@@ -347,7 +442,7 @@ pub fn manage_view(store: &AccountStore) -> Value {
         mappings.push(json!({
             "alias": mapping.alias, "target": mapping.target, "provider": mapping.provider,
             "enabled": enabled, "reasoning": mapping.reasoning,
-            "isDefault": mapping.alias.eq_ignore_ascii_case(&mapping.target),
+            "isDefault": mapping.alias == mapping.target,
             "dangling": true, "carried": carried,
         }));
     }
@@ -362,4 +457,114 @@ pub fn manage_view(store: &AccountStore) -> Value {
         "modelsDev": model_meta::status(),
         "pricingSettings": crate::server::core::model_pricing::settings_view(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `from_raw` 收的是整份 config（它自己取 `modelRules` 键），所以包一层
+    fn rules_with(mappings: Value) -> model_rules::ModelRules {
+        let raw = json!({ "modelRules": { "mappings": mappings } });
+        model_rules::ModelRules::from_raw(raw.as_object().expect("对象字面量"))
+    }
+
+    /// 一条展示名与别名逐字相同的上游条目（`space-bunny-alpha` 是实测命中的那个）
+    fn manifest() -> Vec<Value> {
+        vec![json!({ "id": "stealth/space-bunny-alpha", "name": "space-bunny-alpha" })]
+    }
+
+    /// 被关掉的映射别名不能进广告候选名。漏了这道过滤时，别名会经由
+    /// `builtin_target` 的「展示名回落」绕开启停判定 —— 于是「关了映射，
+    /// `/v1/models` 里却还在」（2026-10-03 实测复现）。
+    #[test]
+    fn disabled_mapping_alias_is_not_advertised() {
+        let rules = rules_with(json!([
+            { "alias": "space-bunny-alpha", "target": "stealth/space-bunny-alpha",
+              "provider": "cline-free", "enabled": false }
+        ]));
+        let names = advertised_names(&rules, "cline-free", &manifest());
+        assert!(
+            !names.iter().any(|name| name == "space-bunny-alpha"),
+            "关掉的别名不该出现在候选名里: {names:?}"
+        );
+        // 原生 id 不受影响（开关只管别名）
+        assert!(names.iter().any(|name| name == "stealth/space-bunny-alpha"));
+    }
+
+    /// 开着的映射别名照旧进候选 —— 不能让这次修复把功能一起修没
+    #[test]
+    fn enabled_mapping_alias_is_advertised() {
+        let rules = rules_with(json!([
+            { "alias": "space-bunny-alpha", "target": "stealth/space-bunny-alpha",
+              "provider": "cline-free", "enabled": true }
+        ]));
+        let names = advertised_names(&rules, "cline-free", &manifest());
+        assert!(names.iter().any(|name| name == "space-bunny-alpha"));
+    }
+
+    /// 缺 `enabled` 键 = 开关功能上线前的历史条目 = 默认启用（升级不改行为）
+    #[test]
+    fn mapping_without_enabled_key_is_advertised() {
+        let rules = rules_with(json!([
+            { "alias": "space-bunny-alpha", "target": "stealth/space-bunny-alpha",
+              "provider": "cline-free" }
+        ]));
+        let names = advertised_names(&rules, "cline-free", &manifest());
+        assert!(names.iter().any(|name| name == "space-bunny-alpha"));
+    }
+
+    /// 别家的映射别名不该混进这一家的候选（provider 过滤仍在）
+    #[test]
+    fn other_providers_alias_is_not_included() {
+        let rules = rules_with(json!([
+            { "alias": "x-alias", "target": "stealth/space-bunny-alpha",
+              "provider": "workbuddy", "enabled": true }
+        ]));
+        let names = advertised_names(&rules, "cline-free", &manifest());
+        assert!(!names.iter().any(|name| name == "x-alias"));
+    }
+
+    #[test]
+    fn case_only_alias_advertises_alias_casing_while_routing_both_cases() {
+        let manifest = vec![json!({ "id": "Kimi-K3", "name": "Kimi-K3" })];
+        let raw = json!({
+            "modelRules": {
+                "disabled": [{ "provider": "workbuddy", "id": "Kimi-K3" }],
+                "mappings": [
+                    { "alias": "kimi-k3", "target": "Kimi-K3", "provider": "workbuddy", "enabled": true, "reasoning": "high" }
+                ]
+            }
+        });
+        let rules = model_rules::ModelRules::from_raw(raw.as_object().expect("对象字面量"));
+        let names = advertised_names(&rules, "workbuddy", &manifest);
+        assert_eq!(names, vec!["kimi-k3".to_string()]);
+
+        for requested in ["kimi-k3", "Kimi-K3", "KIMI-K3"] {
+            let wire = builtin_target(&rules, "workbuddy", &manifest, requested)
+                .expect("大小写不敏感路由都应命中 Kimi-K3");
+            assert_eq!(wire.model, "Kimi-K3");
+            assert_eq!(wire.reasoning.as_deref(), Some("high"));
+        }
+
+        // 切回默认启用、别名关闭时，对外仅展示默认大小写
+        let raw_default = json!({
+            "modelRules": {
+                "mappings": [
+                    { "alias": "Kimi-K3", "target": "Kimi-K3", "provider": "workbuddy", "enabled": true, "reasoning": "low" },
+                    { "alias": "kimi-k3", "target": "Kimi-K3", "provider": "workbuddy", "enabled": false, "reasoning": "high" }
+                ]
+            }
+        });
+        let rules_default =
+            model_rules::ModelRules::from_raw(raw_default.as_object().expect("对象字面量"));
+        assert_eq!(
+            advertised_names(&rules_default, "workbuddy", &manifest),
+            vec!["Kimi-K3".to_string()]
+        );
+        let wire = builtin_target(&rules_default, "workbuddy", &manifest, "kimi-k3")
+            .expect("默认启用时请求小写也应兼容路由");
+        assert_eq!(wire.model, "Kimi-K3");
+        assert_eq!(wire.reasoning.as_deref(), Some("low"));
+    }
 }

@@ -176,13 +176,23 @@ try {
   })
   await step('intent classifier is cached through tool continuation and failure opens normal routing', async () => {
     const ruled = group('intent', { classifier: `${providers[0]}/gpt-4.1`, rules: [{ use: 'south', intent: 'hard task' }] }); await save(ruled)
+    const bound = (await ok('/api/keys', { name: 'Bound classifier', allowedRoutingGroups: [ruled.id] })).created.key
     const history = [{ role: 'user', content: 'write a hard test' }], headers = { 'x-session-id': 'intent-session' }
     const before = calls.filter(call => call.classify).length
-    assert.equal(content(await chat(ruled.model, { messages: history }, adminKey, headers)), 'south:gpt-4.1')
+    assert.equal(content(await chat(ruled.model, { messages: history }, bound, headers)), 'south:gpt-4.1')
     const continued = [...history, { role: 'assistant', tool_calls: [{ id: 'tool1', type: 'function', function: { name: 'read', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'tool1', content: 'done' }]
-    assert.equal(content(await chat(ruled.model, { messages: continued }, adminKey, headers)), 'south:gpt-4.1')
+    assert.equal(content(await chat(ruled.model, { messages: continued }, bound, headers)), 'south:gpt-4.1')
     assert.equal(calls.filter(call => call.classify).length, before + 1)
-    classifierBad = true; assert.equal(content(await chat(ruled.model, { messages: [{ role: 'user', content: 'new uncached request' }] }, adminKey, { 'x-session-id': 'other' })), 'north:gpt-4.1'); classifierBad = false
+    classifierBad = true; assert.equal(content(await chat(ruled.model, { messages: [{ role: 'user', content: 'new uncached request' }] }, bound, { 'x-session-id': 'other' })), 'north:gpt-4.1'); classifierBad = false
+    const target = group('classifier-target', { members: [members[0]] }); await save(target)
+    const referenced = group('classifier-reference', { classifier: target.id, rules: [{ use: 'south', intent: 'hard task' }] }); await save(referenced)
+    const referenceKey = (await ok('/api/keys', { name: 'Bound reference classifier', allowedRoutingGroups: [referenced.id, target.id] })).created.key
+    const count = calls.filter(call => call.classify).length
+    assert.equal(content(await chat(referenced.model, { messages: [{ role: 'user', content: 'classify by referenced group' }] }, referenceKey)), 'south:gpt-4.1')
+    assert.equal(calls.filter(call => call.classify).length, count + 1)
+    const deniedKey = (await ok('/api/keys', { name: 'Unbound reference classifier', allowedRoutingGroups: [referenced.id] })).created.key
+    assert.equal(content(await chat(referenced.model, { messages: [{ role: 'user', content: 'classify by referenced group' }] }, deniedKey)), 'north:gpt-4.1')
+    assert.equal(calls.filter(call => call.classify).length, count + 1, 'Unbound classifier cannot reuse another Key scope cache or dispatch')
   })
   await step('turn affinity survives tool results and permits next user turn rotation', async () => {
     const turn = group('turn', { strategy: 'rotate', sticky: 'turn' }); await save(turn)
@@ -275,7 +285,7 @@ try {
     const reset = await save({ ...stored, firstToken: 0, rules: [] }); const cleared = reset.groups.find(row => row.group.id === legacy.id).group
     assert.equal(cleared.firstToken, 0); assert.deepEqual(cleared.rules, [])
   })
-  await step('strict affinity releases its bound account after two failures and selects the next account', async () => {
+  await step('strict affinity immediately tries the next available channel without freezing after one failure', async () => {
     const strict = group('strict', { sticky: 'strict' }); await save(strict)
     const headers = { 'x-session-id': 'strict-session' }
     const answer = content(await chat(strict.model, {}, adminKey, headers)); const selected = answer.split(':')[0]
@@ -283,8 +293,10 @@ try {
     const failed = await request('/v1/chat/completions', { model: strict.model, messages: [{ role: 'user', content: 'next' }] }, adminKey, 'POST', headers)
     failure = ''; assert.equal(failed.status, 200)
     const attempts = calls.slice(before).map(call => call.source)
-    assert.deepEqual(attempts.slice(0, 2), [selected, selected]); assert.equal(attempts.length, 3)
-    assert.notEqual(attempts[2], selected)
+    assert.equal(attempts.length, 2, 'A healthy next channel must not wait for a duplicate failed send')
+    assert.equal(attempts[0], selected); assert.notEqual(attempts[1], selected)
+    assert.equal((await ok(`/api/routing/health?model=${encodeURIComponent(strict.model)}`)).entries.length, 0,
+      'Trying the next channel must retain the two-failure freeze threshold')
   })
   console.log(`PASS ${results.length} routing integration scenarios`)
 } catch (error) { console.error(error); process.exitCode = 1 }

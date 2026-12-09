@@ -116,11 +116,11 @@ async function cloudMigration() {
     await writeFile(join(fixture.home, 'accounts.json'), JSON.stringify({ accounts: [
       { id: legacyId, provider: 'workbuddy', name: 'Legacy fixture', enabled: false },
     ] }))
+    assert.equal(fixture.withDb(db => db.prepare('SELECT count(*) AS n FROM accounts').get().n), 0,
+      'legacy account must remain outside SQLite until migration')
     operations.length = 0
     await fixture.start(true)
     assert.equal((await fixture.call('/api/upgrade')).pending, true)
-    assert.equal(fixture.withDb(db => db.prepare('SELECT count(*) AS n FROM accounts').get().n), 0,
-      'legacy account must remain outside SQLite until migration')
     // The worker's real debounce is one second. Observe past that deadline;
     // checking only immediately after health would miss the regression.
     await wait(6000)
@@ -163,11 +163,20 @@ async function schedulerStartup() {
         + 'BEGIN INSERT INTO startup_schedule_recovery(job_id) VALUES (NEW.id); END')
     })
     await fixture.start(true)
+    // Inspect the probe after shutdown instead of opening another SQLite
+    // process against a live WAL database (unsupported reliably by WSL1).
+    await fixture.stop()
     const recovered = fixture.withDb(db => db.prepare('SELECT count(*) AS n FROM startup_schedule_recovery WHERE job_id=?').get(job.id).n)
     assert.equal(recovered, 1, 'one process startup must recover an enabled schedule exactly once')
-    fixture.withDb(db => db.prepare('UPDATE task_jobs SET next_run_at=? WHERE id=?').run(Date.now(), job.id))
+    await fixture.start(true)
+    // Schedule a real annual occurrence at the next safe minute using the
+    // public API; no external live database write is needed to force it due.
+    const due = new Date(Math.ceil((Date.now() + 5000) / 60000) * 60000)
+    await fixture.call(`/api/task-jobs/${job.id}`, { pluginId: plugin.id, name: job.name, enabled: true,
+      cronExpression: `${due.getUTCMinutes()} ${due.getUTCHours()} ${due.getUTCDate()} ${due.getUTCMonth() + 1} *`,
+      timezone: 'UTC', timeoutSeconds: 5 }, 'PUT')
     let runs = []
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 900; attempt++) {
       runs = (await fixture.call(`/api/task-jobs/${job.id}/runs`)).runs
       if (runs.some(run => run.triggerType === 'schedule' && run.status === 'success')) break
       await wait(100)

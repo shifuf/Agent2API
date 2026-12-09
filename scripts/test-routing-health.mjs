@@ -145,9 +145,13 @@ try {
   console.log('PASS real two-failure freeze, safe member projection and scope filtering')
   await ok('/api/keys', { name: 'restricted', key: 'restricted-health', allowedModels: [group.model] })
   await ok('/api/keys', { name: 'provider restricted', key: 'provider-restricted-health', allowedProviders: [created.provider.id] })
+  await ok('/api/keys', { name: 'group restricted', key: 'group-restricted-health', allowedRoutingGroups: [group.id] })
+  await ok('/api/keys', { name: 'account restricted', key: 'account-restricted-health', allowedAccounts: [created.accounts[0].id] })
   for (const [endpoint, body] of [['/api/routing/health', undefined], ['/api/routing/health/recover', { id: entry.id, model: group.model }]]) {
     assert.equal((await request(endpoint, body, 'restricted-health')).status, 403)
     assert.equal((await request(endpoint, body, 'provider-restricted-health')).status, 403)
+    assert.equal((await request(endpoint, body, 'group-restricted-health')).status, 403)
+    assert.equal((await request(endpoint, body, 'account-restricted-health')).status, 403)
     assert.equal((await request(endpoint, body, '')).status, 401)
     assert.equal((await request(endpoint, body, 'invalid-health')).status, 401)
   }

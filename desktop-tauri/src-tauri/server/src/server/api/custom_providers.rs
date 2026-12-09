@@ -529,9 +529,9 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
             Ok(Err(response)) => return response,
             Err(error) => return errors::management_error(500, format!("模型列表请求准备失败: {error}")),
         };
-        match custom_providers::fetch_models_with_options_budget(
+        match custom_providers::fetch_models_with_headers_budget(
             &prepared.protocol, &prepared.base_url, &prepared.api_key,
-            prepared.proxy.as_ref(), &prepared.user_agent,
+            prepared.proxy.as_ref(), &prepared.user_agent, Some(&prepared.headers),
         ).await {
             Ok(models) => {
                 if let Some((provider_id, label)) = &prepared.log_provider {
@@ -553,6 +553,7 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
 }
 
 struct PreparedModelFetch {
+    headers: serde_json::Map<String, Value>,
     protocol: String,
     base_url: String,
     api_key: String,
@@ -592,6 +593,7 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
         }
         let user_agent = credential.as_ref().map(|value| crate::server::core::user_agent::override_value(provider_id, &value.user_agent)).unwrap_or("");
         return Ok(PreparedModelFetch {
+            headers: provider.as_ref().and_then(|value| value.get("headers")).and_then(Value::as_object).cloned().unwrap_or_default(),
             protocol: protocol.to_string(), base_url: resolved_url.to_string(), api_key: api_key.to_string(),
             proxy: credential.as_ref().and_then(|value| value.proxy.clone()), user_agent: user_agent.to_string(),
             log_provider: None,
@@ -615,6 +617,7 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
     ))?;
     if let Some(message) = &credential.proxy_error { return Err(errors::management_error(502, message)); }
     Ok(PreparedModelFetch {
+        headers: provider.get("headers").and_then(Value::as_object).cloned().unwrap_or_default(),
         protocol: provider.get("protocol").and_then(Value::as_str).unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS).to_string(),
         base_url: credential.base_url_override.as_deref().unwrap_or(base_url).to_string(),
         user_agent: crate::server::core::user_agent::override_value(&provider_id, &credential.user_agent).to_string(),

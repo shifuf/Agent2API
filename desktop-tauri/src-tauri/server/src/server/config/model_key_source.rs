@@ -129,7 +129,7 @@ pub(crate) fn capture(headers: &axum::http::HeaderMap) -> Result<Arc<Source>, cr
 
 impl Source {
     pub(crate) fn allows_model(&self, model: &str) -> bool {
-        self.scope.allows_model(model)
+        crate::server::core::key_scope::allows_model_or_group(Some(&self.scope), model)
     }
     /// 纯对象关系比较，不取门、不判存活；current 必须另由 with_current 核对。
     pub(crate) fn same(&self, other: &Self) -> bool {

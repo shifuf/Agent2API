@@ -108,6 +108,7 @@ fn cache_key(ctx: &ProviderContext<'_>, group: &RoutingGroup) -> String {
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(&ctx.routing.profiles).unwrap_or_default());
     hash.update(group.id.as_bytes());
+    if let Some(scope) = ctx.key_scope { hash.update(scope.cache_identity().as_bytes()); }
     hash.update(super::route_state::RouteState::conversation_key(ctx.client_headers, ctx.body).as_bytes());
     hash.update(ctx.routing.turn_id.as_bytes());
     let mut permitted: Vec<_> = ctx.routing.account_snapshot.iter().map(routing::provider_of)
@@ -116,7 +117,7 @@ fn cache_key(ctx: &ProviderContext<'_>, group: &RoutingGroup) -> String {
     hash.update(serde_json::to_vec(&permitted).unwrap_or_default());
     let mut models: Vec<_> = ctx.routing.profiles.groups.values().map(|group| group.model.clone()).collect();
     models.sort(); models.dedup();
-    for model in models { hash.update(model.as_bytes()); hash.update([key_scope::allows_model(ctx.key_scope, &model) as u8]); }
+    for model in models { hash.update(model.as_bytes()); hash.update([classifier_model_allowed(ctx.key_scope, &ctx.routing.profiles, &model) as u8]); }
     // Empty histories have no stable turn: cache only an identical request.
     if ctx.routing.turn_id.is_empty() { hash.update(serde_json::to_vec(ctx.body).unwrap_or_default()); }
     format!("{:x}", hash.finalize())
@@ -137,10 +138,16 @@ fn put_cached(key: String, entry: Cached, cancel: Option<&Arc<CancelToken>>) -> 
     Ok(())
 }
 
-fn classifier_public_model(scope: Option<&key_scope::KeyScope>, outer: &str, source: &str, own_member: bool,
+fn classifier_model_allowed(scope: Option<&key_scope::KeyScope>, profiles: &config::RoutingProfiles, model: &str) -> bool {
+    if let Some(group) = profiles.group_for_model(model) {
+        key_scope::allows_routing_group(scope, &group.id, &group.model)
+    } else { key_scope::allows_model(scope, model) }
+}
+
+fn classifier_public_model(scope: Option<&key_scope::KeyScope>, profiles: &config::RoutingProfiles, outer: &str, source: &str, own_member: bool,
     alias: Option<&str>) -> Option<String> {
-    if own_member && key_scope::allows_model(scope, outer) { return Some(outer.into()); }
-    if let Some(alias) = alias.filter(|alias| key_scope::allows_model(scope, alias)) { return Some(alias.into()); }
+    if own_member && classifier_model_allowed(scope, profiles, outer) { return Some(outer.into()); }
+    if let Some(alias) = alias.filter(|alias| classifier_model_allowed(scope, profiles, alias)) { return Some(alias.into()); }
     key_scope::allows_model(scope, source).then(|| source.into())
 }
 
@@ -154,7 +161,7 @@ fn classifier_route(ctx: &ProviderContext<'_>, group: &RoutingGroup) -> Result<R
     if let Some(target) = config::routing_groups::referenced_group(&group.classifier, &route.profiles.groups).cloned() {
         if !target.kind.is_chat() { return Err("classifier-requires-chat".into()); }
         if route.classifier_stack.contains(&target.id) { return Err("classifier-cycle".into()); }
-        if !key_scope::allows_model(ctx.key_scope, &target.model) { return Err("classifier-model-scope".into()); }
+        if !key_scope::allows_routing_group(ctx.key_scope, &target.id, &target.model) { return Err("classifier-model-scope".into()); }
         route.group_projection = routing_groups::project_with_groups(&target, &route.profiles.groups, &route.account_snapshot,
             &routing_groups::RequestNeeds::default(), ctx.key_scope);
         route.settings = target.settings(route.settings); route.profile = Some(target.profile());
@@ -165,7 +172,7 @@ fn classifier_route(ctx: &ProviderContext<'_>, group: &RoutingGroup) -> Result<R
         let own_member = ctx.routing.group_projection.accounts.iter().any(|account| routing::provider_of(account) == provider
             && routing_groups::candidate_model(account).is_some_and(|known| known.eq_ignore_ascii_case(model)));
         let public = route.profiles.groups.values().filter(|target| target.kind.is_chat() && target.enabled && !target.hidden
-            && key_scope::allows_model(ctx.key_scope, &target.model)).find_map(|target| {
+            && key_scope::allows_routing_group(ctx.key_scope, &target.id, &target.model)).find_map(|target| {
                 let selected: Vec<_> = routing_groups::project_with_groups(target, &route.profiles.groups, &route.account_snapshot,
                     &Default::default(), ctx.key_scope).accounts.into_iter().filter(|account| routing::provider_of(account) == provider
                         && routing_groups::candidate_model(account).is_some_and(|known| known.eq_ignore_ascii_case(model)))
@@ -174,10 +181,11 @@ fn classifier_route(ctx: &ProviderContext<'_>, group: &RoutingGroup) -> Result<R
             });
         if !own_member && public.is_none() { return Err("classifier-model-scope".into()); }
         let outer = ctx.routing.group.as_ref().map(|group| group.model.as_str()).unwrap_or(&group.model);
-        let public_model = classifier_public_model(ctx.key_scope, outer, model, own_member, public.as_ref().map(|(id, _)| id.as_str()))
+        let public_model = classifier_public_model(ctx.key_scope, &route.profiles, outer, model, own_member, public.as_ref().map(|(id, _)| id.as_str()))
             .ok_or_else(|| "classifier-model-scope".to_string())?;
         let mut target = group.clone();
-        target.id = format!("classifier-{}", group.id);
+        target.id = route.profiles.group_for_model(&public_model).map(|group| group.id.clone())
+            .unwrap_or_else(|| format!("classifier-{}", group.id));
         target.kind = config::RoutingGroupKind::Chat;
         target.model = public_model;
         target.strategy = "order".into(); target.sticky = "off".into(); target.rules.clear(); target.classifier.clear();
@@ -495,9 +503,9 @@ mod tests {
         let raw = json!({"apiKeys":[{"id":"test","key":"test-key","enabled":true,"allowedModels":["outer"]}]});
         let entries = crate::server::core::api_keys::entries_from(raw.as_object().unwrap());
         let scope = key_scope::KeyScope::from_entry(&entries[0]);
-        assert_eq!(classifier_public_model(Some(&scope), "outer", "upstream", true, None).as_deref(), Some("outer"));
-        assert!(classifier_public_model(Some(&scope), "outer", "unrelated", false, None).is_none());
-        assert!(classifier_public_model(Some(&scope), "denied-group", "upstream", true, None).is_none());
-        assert_eq!(classifier_public_model(None, "outer", "upstream", false, None).as_deref(), Some("upstream"));
+        assert_eq!(classifier_public_model(Some(&scope), &Default::default(), "outer", "upstream", true, None).as_deref(), Some("outer"));
+        assert!(classifier_public_model(Some(&scope), &Default::default(), "outer", "unrelated", false, None).is_none());
+        assert!(classifier_public_model(Some(&scope), &Default::default(), "denied-group", "upstream", true, None).is_none());
+        assert_eq!(classifier_public_model(None, &Default::default(), "outer", "upstream", false, None).as_deref(), Some("upstream"));
     }
 }

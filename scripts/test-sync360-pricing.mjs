@@ -41,14 +41,26 @@ const base = `http://127.0.0.1:${port}`
 const env = { ...process.env, AGENT2API_HOST: '127.0.0.1', AGENT2API_PROXY_HOME: directory, AGENT2API_PROXY_PORT: String(port), AGENT2API_PROXY_API_KEY: key, AGENT2API_ACCOUNT_KEY: '4'.repeat(64), AGENT2API_SELF_UPDATE: '0', AGENT2API_CAPTCHA_ENABLED: '0' }
 env.AGENT2API_UI_DIR = fileURLToPath(new URL('../desktop-tauri/ui/', import.meta.url))
 for (const name of ['AGENT2API_PANEL_PORT', 'AGENT2API_ADMIN_USER', 'AGENT2API_ADMIN_PASSWORD', 'AGENT2API_ADMIN_PASSWORD_HASH']) delete env[name]
-const child = spawn(path.resolve(process.argv[2]), [], { cwd: directory, env, windowsHide: true, stdio: 'ignore' })
-const ended = once(child, 'exit')
-try {
+let child, ended
+async function startGateway() {
+  child = spawn(path.resolve(process.argv[2]), [], { cwd: directory, env, windowsHide: true, stdio: 'ignore' })
+  ended = once(child, 'exit')
   for (let attempt = 0; attempt < 100; attempt++) {
     assert.equal(child.exitCode, null, 'fixture exited before health check')
-    try { if ((await fetch(base + '/health')).ok) break } catch {}
+    try { if ((await fetch(base + '/health')).ok) return } catch {}
     await delay(150)
   }
+  assert.fail('fixture did not become healthy')
+}
+async function stopGateway() {
+  if (child?.exitCode === null) {
+    child.kill()
+    await Promise.race([ended, delay(5000)])
+    if (child.exitCode === null) { child.kill('SIGKILL'); await ended }
+  }
+}
+try {
+  await startGateway()
   const credentials = { username: 'fixture-admin', password: randomUUID() + '!Aa' }
   let admin = await createFixturePanelSession(base, credentials)
   const bearer = { authorization: `Bearer ${key}` }
@@ -126,11 +138,17 @@ try {
     await call(endpoint, 'PUT', { modelPrices: { '*/wire-fixture': { currency: 'cny', input: 5, output: 10, cacheRead: 1 } } })
     const snapshots = []
     for (const rate of [8.03, null]) {
+      // Seed only while the gateway is stopped: WSL1 cannot reliably share WAL
+      // locks between Node's SQLite and the Rust process. Keep production WAL
+      // unchanged and still exercise the real backup export/import below.
+      await stopGateway()
       const database = new DatabaseSync(path.join(directory, 'agent2api.db'))
       try {
         if (rate) database.prepare('INSERT OR REPLACE INTO kv (key,value) VALUES (?,?)').run('fxRateCache', JSON.stringify({ rate, updatedAt: stamp }))
         else database.prepare('DELETE FROM kv WHERE key=?').run('fxRateCache')
       } finally { database.close() }
+      await startGateway()
+      admin = await createFixturePanelSession(base, credentials, 'login')
       const backup = { filePath: path.join(directory, `rate-${rate}.a2ab`), password: randomUUID() + 'Aa!', includeLogs: true }
       await call('/api/backup/export', 'POST', backup)
       await call('/api/backup/import', 'POST', backup)
@@ -177,6 +195,6 @@ try {
   }
   console.log('PASS request pricing: management access, actual model, cached usage, unknown vs zero, immutable historical cost and independent credit')
 } finally {
-  if (child.exitCode === null) { child.kill(); await ended }
+  await stopGateway()
   await new Promise(resolve => upstream.close(resolve))
 }

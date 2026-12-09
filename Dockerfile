@@ -149,7 +149,7 @@ RUN cd src-tauri \
 #   将来运行时基础镜像换代时，这里要么继续钉在旧世代构建，要么整体改
 #   musl 静态（那样就与发行版彻底解耦），不要跟着运行时一起换代。
 FROM scratch AS bundle
-COPY --from=builder /build/agent2api-server /bundle/agent2api-server
+COPY --from=builder --chmod=0755 /build/agent2api-server /bundle/agent2api-server
 COPY --from=ui-builder /build/ui /bundle/ui
 COPY LICENSE /bundle/LICENSE
 COPY licenses/ /bundle/licenses/
@@ -162,7 +162,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/agent2api-server /usr/local/bin/agent2api-server
+COPY --from=builder --chmod=0755 /build/agent2api-server /usr/local/bin/agent2api-server
 COPY --from=ui-builder /build/ui /app/ui
 COPY LICENSE /app/LICENSE
 COPY licenses/ /app/licenses/

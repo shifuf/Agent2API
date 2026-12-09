@@ -24,6 +24,12 @@ import {
   Button,
   Checkbox,
   DialogSection,
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+  Field,
+  FieldDescription,
+  FieldLabel,
   Input,
   Label,
   Select,
@@ -45,6 +51,16 @@ import {
   type CustomProviderRecord,
 } from './add-account-bridge'
 import { balanceSpecOf, type BalanceFieldKey } from './balance-query'
+import { AccountSettingsIcon, SettingGroup } from './accounts-settings-fields'
+import { CustomProviderPayloadFields } from './custom-provider-advanced-fields'
+import {
+  headersRecordToRows,
+  parseExtraBodyDraft,
+  parseHeaderRows,
+  type CustomHeaderRow,
+  type ExtraBodyMode,
+} from '../../../ui-shared/custom-provider-payload'
+import { customProtocolLabel, previewCustomEndpointUrl } from './models-custom-source'
 import { DuplicateProviderDialog } from './add-provider-duplicate-dialog'
 import { presetOfProvider, sameProviderEndpoint } from './add-provider-metadata'
 import { t } from '../i18n'
@@ -94,6 +110,25 @@ let submitBusy = false
 let activeCreatePreset: string | undefined
 const createFieldDrafts = new Map<string, { name: string; baseUrl: string; protocol: string; noAuth: boolean }>()
 const createDraftId = (presetKey: string) => `create-channel:${presetKey || 'custom'}`
+
+/** 新建自定义提供商的请求头/请求体草稿（供 CustomProviderBlock 与底部 CustomFootActions 同步读取） */
+let createPayloadDraft: {
+  headers: CustomHeaderRow[]
+  extraBodyText: string
+  extraBodyMode: ExtraBodyMode
+} = {
+  headers: [],
+  extraBodyText: '',
+  extraBodyMode: 'default',
+}
+
+function resetCreatePayloadDraft(headers: CustomHeaderRow[] = []): void {
+  createPayloadDraft = {
+    headers,
+    extraBodyText: '',
+    extraBodyMode: 'default',
+  }
+}
 
 const protocolOptions = (): Array<{ value: string; label: string }> =>
   shared().wbProviders?.PROTOCOL_OPTIONS || FALLBACK_PROTOCOLS
@@ -274,6 +309,8 @@ export function ChannelProviderSelector({ presetKey, onSelect }: { presetKey: st
   </nav>
 }
 
+const createPayloadDrafts = new Map<string, typeof createPayloadDraft>()
+
 export function CustomProviderBlock({
   mode,
   providerHint,
@@ -301,6 +338,10 @@ export function CustomProviderBlock({
   const [noAuth, setNoAuth] = React.useState(() => readNoAuthDraft(NOAUTH_ID))
   const [existingNoAuth, setExistingNoAuth] = React.useState(() => readNoAuthDraft(EXISTING_NOAUTH_ID))
   const [editGroups, setEditGroups] = React.useState(false)
+  const [createHeaders, setCreateHeaders] = React.useState<CustomHeaderRow[]>(() => createPayloadDraft.headers)
+  const [createExtraBodyText, setCreateExtraBodyText] = React.useState(() => createPayloadDraft.extraBodyText)
+  const [createExtraBodyMode, setCreateExtraBodyMode] = React.useState<ExtraBodyMode>(() => createPayloadDraft.extraBodyMode)
+  const [advancedOpen, setAdvancedOpen] = React.useState(false)
 
   const list = React.useMemo(() => customList(), [version])
   const pickedProvider = list.find(item => item.id === providerHint)
@@ -318,6 +359,7 @@ export function CustomProviderBlock({
       createFieldDrafts.set(activeCreatePreset, { name: readField(NAME_ID), baseUrl: readField(BASEURL_ID),
         protocol: readField(PROTOCOL_ID) || options[0].value, noAuth: readNoAuthDraft(NOAUTH_ID) })
     }
+    if (!restoreDraft && activeCreatePreset !== undefined) createPayloadDrafts.set(activeCreatePreset, createPayloadDraft)
     activeCreatePreset = presetKey
     if (!restoreDraft) {
       const previous = createFieldDrafts.get(presetKey)
@@ -327,6 +369,11 @@ export function CustomProviderBlock({
       setDraftValue(PROTOCOL_ID, previous?.protocol || preset?.protocol || options[0].value)
       setNoAuth(previous?.noAuth ?? presetNoAuth)
       writeNoAuthDraft(NOAUTH_ID, previous?.noAuth ?? presetNoAuth)
+      const payload = createPayloadDrafts.get(presetKey) || { headers: headersRecordToRows(preset?.quirks?.headers), extraBodyText: '', extraBodyMode: 'default' as ExtraBodyMode }
+      createPayloadDraft = payload
+      setCreateHeaders(payload.headers)
+      setCreateExtraBodyText(payload.extraBodyText)
+      setCreateExtraBodyMode(payload.extraBodyMode)
     }
     setBaseHintOverride(readField(PROTOCOL_ID) === preset?.protocol ? preset?.hint || '' : '')
     setBasePlaceholderOverride(preset?.placeholder || '')
@@ -424,6 +471,39 @@ export function CustomProviderBlock({
             />
             <span className='hint' id='custom-baseurl-hint'>{baseHint}</span>
           </div>
+        <div className='acct-dlg-group-label'>{t('高级请求配置')}</div>
+        <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen} className='acct-dlg-advanced'>
+          <CollapsibleTrigger className='acct-dlg-advanced-trigger'>
+            <AccountSettingsIcon name='sliders' />
+            <span>{t('自定义请求头与请求体')}</span>
+            <small>
+              {createHeaders.some(row => row.key.trim() || row.value.trim()) || createExtraBodyText.trim()
+                ? t('已配置')
+                : t('可选')}
+            </small>
+            <AccountSettingsIcon name='caretRight' size={13} />
+          </CollapsibleTrigger>
+          <CollapsibleContent className='acct-dlg-advanced-content'>
+            <CustomProviderPayloadFields
+              idPrefix='custom-create'
+              headers={createHeaders}
+              onHeadersChange={rows => {
+                setCreateHeaders(rows)
+                createPayloadDraft = { ...createPayloadDraft, headers: rows }
+              }}
+              extraBodyText={createExtraBodyText}
+              onExtraBodyTextChange={next => {
+                setCreateExtraBodyText(next)
+                createPayloadDraft = { ...createPayloadDraft, extraBodyText: next }
+              }}
+              extraBodyMode={createExtraBodyMode}
+              onExtraBodyModeChange={next => {
+                setCreateExtraBodyMode(next)
+                createPayloadDraft = { ...createPayloadDraft, extraBodyMode: next }
+              }}
+            />
+          </CollapsibleContent>
+        </Collapsible>
           <div className='add-field' hidden={!noAuth}>
             <Label htmlFor={APIKEY_ID}>API Key</Label>
             <Input
@@ -556,6 +636,25 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
   // 必填拦截在本地先做一次（弹窗不是 <form>，原生 required 不生效）
   if (!name) { toast(t('请填写名称'), 'err'); return }
   if (!baseUrl) { toast(t('请填写 Base URL'), 'err'); return }
+  let validatedHeaders: Record<string, string> = {}
+  let validatedExtraBody: Record<string, unknown> = {}
+  if (!target) {
+    const headersResult = parseHeaderRows(createPayloadDraft.headers, t)
+    if ('error' in headersResult) {
+      toast(headersResult.error, 'err')
+      context.setHint(headersResult.error)
+      return
+    }
+    const extraBodyResult = parseExtraBodyDraft(createPayloadDraft.extraBodyText, t)
+    if ('error' in extraBodyResult) {
+      toast(extraBodyResult.error, 'err')
+      context.setHint(extraBodyResult.error)
+      return
+    }
+    validatedHeaders = headersResult.headers
+    validatedExtraBody = extraBodyResult.extraBody
+  }
+
   await runSubmit(context.setBusy, async () => {
     if (!allowDuplicate) {
       await shared().wbProviders?.refreshCustom?.()
@@ -580,7 +679,11 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       if (preset) payload.presetKey = preset.key
       const quirks = preset?.quirks || {}
       if (quirks.urlSuffix) payload.urlSuffix = quirks.urlSuffix
-      if (quirks.headers && Object.keys(quirks.headers).length) payload.headers = { ...quirks.headers }
+      if (Object.keys(validatedHeaders).length) payload.headers = validatedHeaders
+      if (Object.keys(validatedExtraBody).length) {
+        payload.extraBody = validatedExtraBody
+        payload.extraBodyMode = createPayloadDraft.extraBodyMode
+      }
       if (quirks.anthropicToolType) payload.anthropicToolType = quirks.anthropicToolType
       if (preset?.clientEmulation) payload.clientEmulation = preset.clientEmulation
       if (scheme) payload.balanceScheme = scheme
@@ -611,6 +714,8 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       clearBalanceFields(scheme, BALANCE_CREATE_PREFIX)
       // 勾选框与草稿一起复位（下次进来是干净的默认态，不被上一家预勾影响）
       writeNoAuthDraft(NOAUTH_ID, false)
+      resetCreatePayloadDraft()
+      createPayloadDrafts.delete(context.presetKey)
       const message = target
         ? addedMessage(data?.account?.name || target.name || '', data?.created)
         : t('✅ 已创建自定义提供商「{name}」并添加账号', { name: data?.provider?.name || name })

@@ -18,7 +18,7 @@ use crate::server::http::{ok_json, parse_body};
 fn management_scope(headers: &HeaderMap) -> Result<Option<KeyScope>, Response> {
     if access::session_valid(headers) { return Ok(None); }
     let authenticated = super::model_access::authenticate(headers, "").map_err(|error| error.payload_response())?;
-    if authenticated.scope.as_ref().is_some_and(|scope| scope.restricts_models() || scope.restricts_providers()) {
+    if authenticated.scope.as_ref().is_some_and(KeyScope::is_restricted) {
         return Err(errors::GatewayError::with_status(403, "受限 API Key 不能访问管理接口，请使用管理员会话登录")
             .with_code("management_access_denied").payload_response());
     }

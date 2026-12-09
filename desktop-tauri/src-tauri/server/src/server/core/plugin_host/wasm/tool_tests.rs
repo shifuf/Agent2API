@@ -69,7 +69,7 @@ impl Fixture {
             assert!(refreshed.refreshed, "refresh the official guest's account catalog: {:?}; requests: {:?}",
                 refreshed.message, http.requests.lock().unwrap());
         }
-        let key = api_keys::add("official-tools-acceptance", None, vec![provider.into()], Vec::new(), None, None).unwrap();
+        let key = api_keys::add("official-tools-acceptance", None, vec![provider.into()], Vec::new(), Vec::new(), Vec::new(), None, None).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {}", key.key).parse().unwrap());
         headers.insert("x-session-id", "official-tools-acceptance-session".parse().unwrap());

@@ -15,6 +15,12 @@ import {
   type ProviderSummary,
 } from '../core/api'
 import { KeyUsageLimitCard, mobileDraftFromLimit, parseMobileUsageDraft } from './KeyUsageLimitCard'
+import {
+  DEFAULT_MOBILE_IMAGE_EDIT_PROMPT,
+  DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT,
+  ModelTestImageParams,
+  ModelTestImageResults,
+} from './ModelTestImageView'
 import { formatDuration, providerDisplayName } from '../core/format'
 import { store, useStore } from '../core/store'
 import {
@@ -35,7 +41,17 @@ import { useModelApiKeys } from '../../../ui-shared/use-model-api-keys'
 import { ModelApiKeyField } from '../../../ui-shared/model-api-key-field'
 import { modelApiKeyAllows } from '../../../ui-shared/model-api-key'
 
-type ProtocolType = 'chat_completions' | 'responses' | 'anthropic' | 'gemini' | 'embeddings' | 'rerank' | 'decisions' | 'systemone'
+type ProtocolType =
+  | 'chat_completions'
+  | 'responses'
+  | 'anthropic'
+  | 'gemini'
+  | 'images_generations'
+  | 'images_edits'
+  | 'embeddings'
+  | 'rerank'
+  | 'decisions'
+  | 'systemone'
 
 const PROTOCOL_OPTIONS: ReadonlyArray<{ id: ProtocolType; label: string }> = [
   { id: 'chat_completions', label: 'OpenAI Chat' },
@@ -68,13 +84,35 @@ export function ModelTestSheet({
 }) {
   const modelId = model.id || model.name || ''
   const provider = model.provider || ''
+  const isImage = model.kind === 'image'
+    || model.supports_image_generation === true
+    || model.supports_image_editing === true
+    || model.effectiveProtocol === 'images'
+  const supportsImageGen = isImage && (
+    model.supports_image_generation === true
+    || (model.supports_image_generation !== false && model.supports_image_editing !== true)
+  )
+  const supportsImageEdit = isImage && model.supports_image_editing === true
+  const imageUnavailable = isImage && !supportsImageGen && !supportsImageEdit
   const isEmbedding = model.kind === 'embedding' || model.supports_embeddings === true
   const isRerank = model.kind === 'rerank' || model.supports_rerank === true
   const isDecision = model.kind === 'decision' || model.supports_decisions === true
-  const initialProtocol: ProtocolType = isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions'
-  const initialPrompt = isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
+  const imageProtocolOptions: ReadonlyArray<{ id: ProtocolType; label: string }> = [
+    ...(supportsImageGen ? [{ id: 'images_generations' as const, label: '图片生成' }] : []),
+    ...(supportsImageEdit ? [{ id: 'images_edits' as const, label: '图片编辑' }] : []),
+  ]
+  const initialProtocol: ProtocolType = isImage
+    ? (supportsImageGen ? 'images_generations' : 'images_edits')
+    : isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions'
+  const defaultPromptFor = (proto: ProtocolType): string => (
+    proto === 'images_generations'
+      ? DEFAULT_MOBILE_IMAGE_GENERATE_PROMPT
+      : proto === 'images_edits'
+        ? DEFAULT_MOBILE_IMAGE_EDIT_PROMPT
+        : isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？'
+  )
   const [protocol, setProtocol] = useState<ProtocolType>(() => initialProtocol)
-  const [prompt, setPrompt] = useState(() => initialPrompt)
+  const [prompt, setPrompt] = useState(() => defaultPromptFor(initialProtocol))
   const { session } = useStore()
   const [accountId, setAccountId] = useState('')
   const keyState = useModelApiKeys(() => apiCall('/api/model-access/keys'))
@@ -82,31 +120,53 @@ export function ModelTestSheet({
   const selectedKey = keyState.keys.find(key => key.id === apiKeyId)
   const keyAllowed = Boolean(selectedKey && modelApiKeyAllows({ ...selectedKey, allowedModels: [] }, modelId, provider))
   const testAccounts = (session?.accounts?.accounts || []).filter(account => account.provider === provider && account.enabled !== false && account.hasCredentials !== false)
+  const [imageSize, setImageSize] = useState('')
+  const [refImages, setRefImages] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<ModelTestResponse | null>(null)
+  const isImageEdit = isImage && protocol === 'images_edits'
 
   useEffect(() => {
-    setProtocol(isEmbedding ? 'embeddings' : isRerank ? 'rerank' : isDecision ? 'decisions' : 'chat_completions')
-    setPrompt(isEmbedding ? '你好' : isRerank ? '人工智能' : isDecision ? '订单破损，请尽快退款' : '你好，请用一句话回答1+1等于几？')
+    setProtocol(initialProtocol)
+    setPrompt(defaultPromptFor(initialProtocol))
+    setImageSize('')
+    setRefImages([])
     setResult(null)
-  }, [modelId, provider, isEmbedding, isRerank, isDecision])
+  }, [modelId, provider, initialProtocol])
+
+  const handleProtocolChange = (next: ProtocolType) => {
+    const prevDefault = defaultPromptFor(protocol)
+    setProtocol(next)
+    if (!prompt.trim() || prompt.trim() === prevDefault) {
+      setPrompt(defaultPromptFor(next))
+    }
+  }
 
   const handleRunTest = async () => {
-    if (!modelId || !provider || busy || !selectedKey || !keyAllowed) return
+    if (!modelId || !provider || busy || imageUnavailable || !selectedKey || !keyAllowed) return
+    if (isImageEdit && !refImages.length) {
+      store.toast('图片编辑需要至少选择 1 张参考图', 'danger')
+      return
+    }
     setBusy(true)
     setResult(null)
     try {
-      const res = await testModelOnline({
-        provider,
-        model: modelId,
-        prompt: prompt.trim() || '你好',
-        protocol: isEmbedding
+      const effectiveProtocol: ProtocolType = isImage
+        ? (protocol === 'images_edits' && supportsImageEdit ? 'images_edits' : (supportsImageGen ? 'images_generations' : 'images_edits'))
+        : isEmbedding
           ? 'embeddings'
           : isRerank
             ? 'rerank'
             : isDecision
               ? (protocol === 'systemone' ? 'systemone' : 'decisions')
-              : protocol,
+              : protocol
+      const res = await testModelOnline({
+        provider,
+        model: modelId,
+        prompt: prompt.trim() || defaultPromptFor(effectiveProtocol),
+        protocol: effectiveProtocol,
+        ...(isImage && imageSize ? { size: imageSize } : {}),
+        ...(effectiveProtocol === 'images_edits' ? { images: refImages } : {}),
         account_id: accountId || undefined,
       }, undefined, selectedKey.key)
       setResult(res)
@@ -120,7 +180,10 @@ export function ModelTestSheet({
     }
   }
 
-  const succeeded = Boolean(result && (result.ok || result.success || result.reply || result.content))
+  const images = Array.isArray(result?.images) ? result.images : []
+  const durationMs = result?.durationMs ?? result?.duration_ms
+  const accountLabel = result?.accountName || result?.account_name || result?.accountId || result?.account_id
+  const succeeded = Boolean(result && !result.error && (result.ok || result.success || result.reply || result.content || images.length > 0))
 
   return (
     <BottomSheet open title='在线模型连通测试' onClose={onClose}>
@@ -146,24 +209,38 @@ export function ModelTestSheet({
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
-            调用协议
-          </span>
-          <ConnectedButtonGroup
-            inCard
-            options={isEmbedding ? EMBEDDING_PROTOCOL_OPTIONS : isRerank ? RERANK_PROTOCOL_OPTIONS : isDecision ? DECISION_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS}
-            value={protocol}
-            onChange={setProtocol}
-          />
-        </div>
+        {!imageUnavailable ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--fc-text-secondary)' }}>
+              调用协议
+            </span>
+            <ConnectedButtonGroup
+              inCard
+              options={
+                isImage
+                  ? imageProtocolOptions
+                  : isEmbedding ? EMBEDDING_PROTOCOL_OPTIONS : isRerank ? RERANK_PROTOCOL_OPTIONS : isDecision ? DECISION_PROTOCOL_OPTIONS : PROTOCOL_OPTIONS
+              }
+              value={protocol}
+              onChange={handleProtocolChange}
+            />
+          </div>
+        ) : (
+          <div className='fc-inner-block' style={{ color: 'var(--fc-danger)', fontSize: 12.5 }}>
+            该提供商当前未启用图片生成或图片编辑通道，请检查并更新提供商插件。
+          </div>
+        )}
 
         <textarea
           className='fc-textarea'
           rows={2}
           value={prompt}
           onChange={e => setPrompt(e.target.value)}
-          placeholder={isEmbedding ? '输入测试文本…' : isRerank ? '输入测试查询语句…' : isDecision ? '输入待评估材料…' : '输入测试提示词…'}
+          placeholder={
+            isImage
+              ? (isImageEdit ? '输入图片编辑指令…' : '输入生图提示词…')
+              : isEmbedding ? '输入测试文本…' : isRerank ? '输入测试查询语句…' : isDecision ? '输入待评估材料…' : '输入测试提示词…'
+          }
         />
         <label className='flex flex-col gap-2'>选择测试账号
           <select className='fc-input' value={accountId} onChange={event => setAccountId(event.target.value)}>
@@ -174,14 +251,24 @@ export function ModelTestSheet({
         <ModelApiKeyField {...keyState} value={apiKeyId} onChange={setApiKeyId}
           onRefresh={() => { void keyState.refresh().catch(() => {}) }} t={text => text} />
 
+        {isImage && !imageUnavailable ? (
+          <ModelTestImageParams
+            editing={isImageEdit}
+            size={imageSize}
+            onSizeChange={setImageSize}
+            images={refImages}
+            onImagesChange={setRefImages}
+          />
+        ) : null}
+
         <button
           type='button'
           className='fc-btn is-primary'
-          disabled={busy || !keyState.ready || !keyAllowed}
+          disabled={busy || imageUnavailable || !keyState.ready || !keyAllowed || (isImageEdit && !refImages.length)}
           onClick={handleRunTest}
         >
           <GlyphIcon name='bolt' size={16} />
-          <span>{busy ? '正在请求上游模型…' : '发送测试请求'}</span>
+          <span>{busy ? (isImage ? '正在等待上游出图…' : '正在请求上游模型…') : '发送测试请求'}</span>
         </button>
       </CommonCard>
 
@@ -190,8 +277,8 @@ export function ModelTestSheet({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 14, fontWeight: 700 }}>测试结果</span>
             <div style={{ display: 'flex', gap: 6 }}>
-              {result.durationMs !== undefined ? (
-                <TonalChip>{formatDuration(result.durationMs)}</TonalChip>
+              {durationMs !== undefined ? (
+                <TonalChip>{formatDuration(durationMs)}</TonalChip>
               ) : null}
               <TonalChip tone={succeeded ? 'success' : 'danger'}>
                 {succeeded ? '连通正常' : '调用失败'}
@@ -199,9 +286,9 @@ export function ModelTestSheet({
             </div>
           </div>
 
-          {result.accountName || result.accountId ? (
+          {accountLabel ? (
             <div style={{ fontSize: 12, color: 'var(--fc-text-secondary)' }}>
-              命中账号：{result.accountName || result.accountId}
+              命中账号：{accountLabel}
             </div>
           ) : null}
 
@@ -228,7 +315,9 @@ export function ModelTestSheet({
             </div>
           ) : null}
 
-          {result.reply || result.content ? (
+          {images.length > 0 ? (
+            <ModelTestImageResults images={images} />
+          ) : result.reply || result.content ? (
             <div
               className='fc-inner-block'
               style={{
@@ -466,6 +555,12 @@ export function KeyEditorSheet({
   const [allowedProviders, setAllowedProviders] = useState<string[]>(
     () => item?.allowedProviders || [],
   )
+  const [allowedAccounts, setAllowedAccounts] = useState<string[]>(
+    () => item?.allowedAccounts || [],
+  )
+  const [allowedRoutingGroups, setAllowedRoutingGroups] = useState<string[]>(
+    () => item?.allowedRoutingGroups || [],
+  )
   const [maxConcurrentInput, setMaxConcurrentInput] = useState<string>(() =>
     item?.maxConcurrent && item.maxConcurrent > 0 ? String(item.maxConcurrent) : '',
   )
@@ -473,18 +568,37 @@ export function KeyEditorSheet({
   const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [allowedModels, setAllowedModels] = useState<string[]>(() => item?.allowedModels || [])
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({})
+  const [accounts, setAccounts] = useState<Array<{ id: string; name?: string; provider: string; providerLabel?: string; enabled?: boolean }>>([])
+  const [routingGroups, setRoutingGroups] = useState<Array<{ id: string; name: string; model: string }>>([])
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
 
   useEffect(() => {
     fetchKeys()
-      .then(res => { setProviders(res.providers || []); setModelsByProvider(res.modelsByProvider || {}) })
+      .then(res => {
+        setProviders(res.providers || [])
+        setAccounts(res.accounts || [])
+        setRoutingGroups(res.routingGroups || [])
+        setModelsByProvider(res.modelsByProvider || {})
+      })
       .catch(() => {})
   }, [])
 
   const toggleProvider = (id: string) => {
     setAllowedProviders(prev =>
       prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id],
+    )
+  }
+
+  const toggleAccount = (id: string) => {
+    setAllowedAccounts(prev =>
+      prev.includes(id) ? prev.filter(a => a !== id) : [...prev, id],
+    )
+  }
+
+  const toggleRoutingGroup = (id: string) => {
+    setAllowedRoutingGroups(prev =>
+      prev.includes(id) ? prev.filter(g => g !== id) : [...prev, id],
     )
   }
 
@@ -532,6 +646,8 @@ export function KeyEditorSheet({
           name: name.trim(),
           allowedProviders,
           allowedModels,
+          allowedAccounts,
+          allowedRoutingGroups,
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
         })
@@ -541,6 +657,8 @@ export function KeyEditorSheet({
           name: name.trim(),
           key: customKey.trim() || undefined,
           allowedProviders,
+          allowedAccounts,
+          allowedRoutingGroups,
           allowedModels,
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
@@ -634,6 +752,91 @@ export function KeyEditorSheet({
                 </button>
               )
             })}
+          </div>
+        </CommonCard>
+      ) : null}
+
+      {routingGroups.length > 0 || allowedRoutingGroups.length > 0 ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13, fontWeight: 700 }}>绑定路由组</span>
+            {allowedRoutingGroups.length > 0 ? (
+              <button
+                type='button'
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--fc-primary)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+                onClick={() => setAllowedRoutingGroups([])}
+              >
+                重置为全部
+              </button>
+            ) : (
+              <TonalChip tone='success'>不限</TonalChip>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {routingGroups.map(g => {
+              const active = allowedRoutingGroups.includes(g.id)
+              return (
+                <button
+                  key={g.id}
+                  type='button'
+                  className={`fc-btn is-sm is-pill ${active ? 'is-primary' : ''}`}
+                  onClick={() => toggleRoutingGroup(g.id)}
+                >
+                  {`${g.name} (${g.model})`}
+                </button>
+              )
+            })}
+          </div>
+        </CommonCard>
+      ) : null}
+
+      {accounts.length > 0 || allowedAccounts.length > 0 ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontSize: 13, fontWeight: 700 }}>指定账号</span>
+            {allowedAccounts.length > 0 ? (
+              <button
+                type='button'
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'var(--fc-primary)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+                onClick={() => setAllowedAccounts([])}
+              >
+                重置为全部
+              </button>
+            ) : (
+              <TonalChip tone='success'>不限</TonalChip>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {accounts
+              .filter(a => allowedProviders.length === 0 || allowedProviders.includes(a.provider) || allowedAccounts.includes(a.id))
+              .map(a => {
+                const active = allowedAccounts.includes(a.id)
+                const label = `${providerDisplayName(a.provider, a.providerLabel)} · ${a.name || a.id}`
+                return (
+                  <button
+                    key={a.id}
+                    type='button'
+                    className={`fc-btn is-sm is-pill ${active ? 'is-primary' : ''}`}
+                    onClick={() => toggleAccount(a.id)}
+                  >
+                    {label}
+                  </button>
+                )
+              })}
           </div>
         </CommonCard>
       ) : null}

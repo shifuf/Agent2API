@@ -391,19 +391,42 @@ pub fn resolve_reference(
             display_name(&item, proxy_id)
         ));
     }
-    resolve_entry(&item, proxy_id)
+    match resolve_entry(&item, proxy_id) {
+        Ok(proxy) => Ok(proxy),
+        Err(error) if is_clash_item(&item) => {
+            // EasyClash 同端口刚更换节点但尚未打开界面触发列表同步时，
+            // 顺手做一次对账；若原地迁移成功（沿用原 proxy_id），直接重解析生效。
+            if sync_clash(false).changes > 0 {
+                if let Some(refreshed) = find_raw(proxy_id) {
+                    if !is_enabled(&refreshed) {
+                        return Err(format!(
+                            "代理「{}」已禁用（在「网络代理」页启用它）",
+                            display_name(&refreshed, proxy_id)
+                        ));
+                    }
+                    return resolve_entry(&refreshed, proxy_id);
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// 出口测试专用解析：与 `resolve_reference` 只差**不看禁用位** ——
-/// 「先测通、再启用」是常见操作顺序，禁用的条目也要能测（只有引用解析
-/// 那条链必须挡住禁用项，理由见 `resolve_reference`）。
-pub fn resolve_for_test(
-    proxy_id: &str,
-) -> Result<crate::server::core::proxies::ResolvedProxy, String> {
-    let Some(item) = find_raw(proxy_id) else {
-        return Err(format!("代理「{proxy_id}」不存在或已被删除"));
-    };
-    resolve_entry(&item, proxy_id)
+pub fn resolve_for_test(proxy_id: &str) -> Result<crate::server::core::proxies::ResolvedProxy, String> {
+    let Some(item) = find_raw(proxy_id) else { return Err(format!("代理「{proxy_id}」不存在或已被删除")); };
+    match resolve_entry(&item, proxy_id) {
+        Ok(proxy) => Ok(proxy),
+        Err(error) if is_clash_item(&item) => {
+            if sync_clash(true).changes > 0 {
+                if let Some(refreshed) = find_raw(proxy_id) {
+                    return resolve_entry(&refreshed, proxy_id);
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn display_name(item: &Value, fallback: &str) -> String {
@@ -706,25 +729,148 @@ pub struct ClashSyncReport {
     pub error: Option<String>,
 }
 
-/// 一个待镜像的 Clash 出口（合并「混合端口 + 各监听器」两种来源）
-struct SyncTarget {
+struct ClashSyncTarget {
     uid: String,
     name: String,
+    port: Option<u16>,
     enabled: bool,
+    is_mixed: bool,
 }
 
-/// 把 Clash 当前出口集合整体镜像进池（详见模块头「同步」一节）。
-///
-/// 返回值语义：
-///   · `error: Some(..)` 只表示**这一次没能同步**（找不到 Clash 配置 / verge.yaml
-///     读不出来）—— 池原样保留、不算失败（绝大多数机器上没装 Clash，那是最常见
-///     的正常状态，页面上只在 Clash 那一栏给一句说明）；
-///   · 同步成功但**什么都没变**时 `changes = 0`，界面提示「已是最新」而不是
-///     假装做了事。
-///
-/// 手动条目从不被碰；镜像集合的判据是 `listenerUid`（条目里存的 Clash 出口 uid）。
-/// 手工改库造出的重复 uid（同一条 Clash 出口两条池条目）在收尾的 retain 里去重，
-/// 只留第一行 —— 结果自然收敛到一 uid 一条。
+/// 将 EasyClash 快照对账到代理池条目列表（服务端代理池与桌面端本机代理池共用）：
+/// 1. 优先按 `listenerUid`（节点名）精确匹配，并记录最新 `port` —— 节点改端口时账号自动跟随；
+/// 2. 未命中的非混合端口条目，再按**同 `port`**匹配已消失的旧 EasyClash 条目并原地迁移，
+///    保留原 `id` / `createdAt` / `localDisabled`，仅更新 `listenerUid` / `name` / `enabled`
+///    并清空过期的 `lastTest` —— 在 EasyClash 里把端口背后换成更快的节点时，绑在该端口上的账号不会断绑；
+/// 3. 删除确实不再存在（或重复）的 EasyClash 条目，其余新增项插入顶部。
+pub fn reconcile_clash_items(
+    items: &mut Vec<Value>,
+    snapshot: &crate::server::core::clash::ClashSnapshot,
+    now: i64,
+    new_id: impl Fn() -> String,
+) -> usize {
+    let mut targets = Vec::new();
+    if let Some(port) = snapshot.mixed_port {
+        targets.push(ClashSyncTarget {
+            uid: crate::server::core::clash::CLASH_MIXED_UID.to_string(),
+            name: crate::server::core::clash::CLASH_MIXED_NAME.to_string(),
+            port: Some(port),
+            enabled: true,
+            is_mixed: true,
+        });
+    }
+    for listener in &snapshot.listeners {
+        targets.push(ClashSyncTarget {
+            uid: listener.uid.clone(),
+            name: listener.name.clone(),
+            port: Some(listener.port),
+            enabled: listener.enabled,
+            is_mixed: false,
+        });
+    }
+
+    let mut matched_items = std::collections::HashSet::new();
+    let mut matched_targets = std::collections::HashSet::new();
+    let mut changes = 0usize;
+
+    // 第一轮：按 listenerUid 精确匹配（保留节点换端口自动跟随的既有语义，同时补齐/更新 port 快照）
+    for (target_idx, target) in targets.iter().enumerate() {
+        let Some(item_idx) = items.iter().enumerate().position(|(idx, item)| {
+            !matched_items.contains(&idx)
+                && is_clash_item(item)
+                && item.get("listenerUid").and_then(Value::as_str) == Some(target.uid.as_str())
+        }) else {
+            continue;
+        };
+        matched_items.insert(item_idx);
+        matched_targets.insert(target_idx);
+        let current_enabled = !matches!(items[item_idx].get("enabled"), Some(Value::Bool(false)));
+        let current_port = valid_port(items[item_idx].get("port"));
+        if text_of(&items[item_idx], "name") != target.name
+            || current_enabled != target.enabled
+            || current_port != target.port
+        {
+            if let Some(object) = items[item_idx].as_object_mut() {
+                object.insert("name".to_string(), json!(target.name));
+                object.insert("enabled".to_string(), json!(target.enabled));
+                if let Some(port) = target.port {
+                    object.insert("port".to_string(), json!(port));
+                } else {
+                    object.remove("port");
+                }
+                object.insert("updatedAt".to_string(), json!(now));
+            }
+            changes += 1;
+        }
+    }
+
+    // 第二轮：同端口原地迁移（端口未变，仅在 EasyClash 中把该端口指向了新节点）
+    for (target_idx, target) in targets.iter().enumerate() {
+        if matched_targets.contains(&target_idx) || target.is_mixed {
+            continue;
+        }
+        let Some(target_port) = target.port else {
+            continue;
+        };
+        let Some(item_idx) = items.iter().enumerate().position(|(idx, item)| {
+            !matched_items.contains(&idx)
+                && is_clash_item(item)
+                && item.get("listenerUid").and_then(Value::as_str)
+                    != Some(crate::server::core::clash::CLASH_MIXED_UID)
+                && valid_port(item.get("port")) == Some(target_port)
+        }) else {
+            continue;
+        };
+        matched_items.insert(item_idx);
+        matched_targets.insert(target_idx);
+        if let Some(object) = items[item_idx].as_object_mut() {
+            object.insert("listenerUid".to_string(), json!(target.uid));
+            object.insert("name".to_string(), json!(target.name));
+            object.insert("port".to_string(), json!(target_port));
+            object.insert("enabled".to_string(), json!(target.enabled));
+            object.insert("updatedAt".to_string(), json!(now));
+            // 出口节点已更换，旧测速里的出口 IP / 耗时不再有效
+            object.insert("lastTest".to_string(), Value::Null);
+        }
+        changes += 1;
+    }
+
+    // 清理未命中的旧 Clash 条目与重复项，其它来源的条目原样保留
+    let before = items.len();
+    let mut kept = Vec::with_capacity(items.len());
+    for (idx, item) in items.drain(..).enumerate() {
+        if !is_clash_item(&item) || matched_items.contains(&idx) {
+            kept.push(item);
+        }
+    }
+    *items = kept;
+    changes += before - items.len();
+
+    // 第三轮：仍未命中的新出口插入列表顶部
+    for (target_idx, target) in targets.iter().enumerate() {
+        if matched_targets.contains(&target_idx) {
+            continue;
+        }
+        let mut entry = json!({
+            "id": new_id(),
+            "name": target.name,
+            "source": "clash",
+            "listenerUid": target.uid,
+            "enabled": target.enabled,
+            "createdAt": now,
+            "updatedAt": now,
+            "lastTest": Value::Null,
+        });
+        if let Some(port) = target.port {
+            entry["port"] = json!(port);
+        }
+        items.insert(0, entry);
+        changes += 1;
+    }
+
+    changes
+}
+
 pub fn sync_clash(force: bool) -> ClashSyncReport {
     let snapshot = crate::server::core::clash::clash_snapshot_with(force);
     let _guard = mutation_lock();
@@ -738,91 +884,9 @@ pub fn sync_clash(force: bool) -> ClashSyncReport {
             ),
         };
     }
-
-    let mut targets: Vec<SyncTarget> = Vec::new();
-    // 混合端口排在最前（与账号代理下拉里的顺序一致：它是最常用的那条）
-    if snapshot.mixed_port.is_some() {
-        targets.push(SyncTarget {
-            uid: crate::server::core::clash::CLASH_MIXED_UID.to_string(),
-            name: crate::server::core::clash::CLASH_MIXED_NAME.to_string(),
-            enabled: true,
-        });
-    }
-    for listener in &snapshot.listeners {
-        targets.push(SyncTarget {
-            uid: listener.uid.clone(),
-            name: listener.name.clone(),
-            enabled: listener.enabled,
-        });
-    }
-
-    let now = logging::now_ms();
     let mut items = read_items();
-    let mut changes = 0usize;
-
-    // ① 目标集合逐条 upsert
-    for target in &targets {
-        let existing = items.iter().position(|item| {
-            is_clash_item(item)
-                && item.get("listenerUid").and_then(Value::as_str) == Some(target.uid.as_str())
-        });
-        match existing {
-            Some(index) => {
-                // 先读完旧值再拿可变借用（同一元素不能同时借两次）
-                let name_changed = text_of(&items[index], "name") != target.name;
-                let current_enabled =
-                    !matches!(items[index].get("enabled"), Some(Value::Bool(false)));
-                if name_changed || current_enabled != target.enabled {
-                    if let Some(object) = items[index].as_object_mut() {
-                        object.insert("name".to_string(), Value::String(target.name.clone()));
-                        object.insert("enabled".to_string(), Value::Bool(target.enabled));
-                        object.insert("updatedAt".to_string(), Value::from(now));
-                    }
-                    changes += 1;
-                }
-            }
-            None => {
-                // 端口不落库：clash 条目的地址每次从 Clash 实时解析（见 resolve_item）
-                items.insert(
-                    0,
-                    json!({
-                        "id": new_id(),
-                        "name": target.name,
-                        "source": "clash",
-                        "listenerUid": target.uid,
-                        "enabled": target.enabled,
-                        "createdAt": now,
-                        "updatedAt": now,
-                        "lastTest": Value::Null,
-                    }),
-                );
-                changes += 1;
-            }
-        }
-    }
-
-    // ② Clash 侧已消失的镜像条目摘掉（严格镜像：池里不存在「半套」状态）
-    //
-    // 判据是「listenerUid 在不在本次目标集合里」：不在 = Clash 那边删了这个出口。
-    // 顺手去重（同一条 Clash 出口只留第一行）—— 正常路径产不出重复（create 不收
-    // clash，上一步的 upsert 按 uid 定位），防的是手工改库；没有 listenerUid 的
-    // 坏行也在这里被清掉。
-    let before = items.len();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    items.retain(|item| {
-        if !is_clash_item(item) {
-            return true;
-        }
-        let Some(uid) = item.get("listenerUid").and_then(Value::as_str) else {
-            return false;
-        };
-        if !targets.iter().any(|target| target.uid == uid) {
-            return false;
-        }
-        seen.insert(uid.to_string())
-    });
-    changes += before - items.len();
-
+    let now = logging::now_ms();
+    let changes = reconcile_clash_items(&mut items, &snapshot, now, new_id);
     if changes > 0 {
         if let Err(error) = write_items(&items) {
             return ClashSyncReport {
@@ -1297,6 +1361,43 @@ pub fn subscription_entries_with_ports() -> Vec<(String, String, Option<u16>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::core::clash::{ClashListener, ClashSnapshot, CLASH_MIXED_UID, CLASH_UNAVAILABLE};
+
+    fn clash_snapshot(available: bool, mixed_port: Option<u16>, listeners: Vec<ClashListener>) -> ClashSnapshot {
+        ClashSnapshot {
+            available,
+            dir: available.then(|| "/tmp/easyclash".to_string()),
+            mixed_port,
+            socks_port: None,
+            http_port: None,
+            listeners,
+            current_profile_uid: None,
+            error: (!available).then(|| CLASH_UNAVAILABLE.to_string()),
+        }
+    }
+
+    fn manual_item(id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": "Manual",
+            "source": "manual",
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": 7890,
+            "enabled": true,
+        })
+    }
+
+    fn clash_item(id: &str, uid: &str, enabled: bool) -> Value {
+        json!({
+            "id": id,
+            "name": format!("Clash-{uid}"),
+            "source": "clash",
+            "listenerUid": uid,
+            "enabled": enabled,
+        })
+    }
+
 
     #[test]
     fn manual_proxy_preserves_chain_flag_and_exact_credentials() {
@@ -1454,5 +1555,179 @@ mod tests {
         let mut disabled = items;
         disabled[0]["localDisabled"] = json!(true);
         assert!(collect_subscription_node_keys(&disabled, &referenced, &enabled).is_empty());
+    }
+
+    fn listener(name: &str, port: u16, enabled: bool) -> ClashListener {
+        ClashListener {
+            uid: name.to_string(),
+            name: name.to_string(),
+            proxy: name.to_string(),
+            port,
+            profile_uid: None,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn reconcile_migrates_swapped_node_on_same_port_in_place() {
+        let mut items = vec![
+            manual_item("px_manual"),
+            json!({
+                "id": "px_tw13",
+                "name": "🇹🇼 台湾13",
+                "source": "clash",
+                "listenerUid": "🇹🇼 台湾13",
+                "port": 18001,
+                "enabled": true,
+                "localDisabled": true,
+                "createdAt": 100,
+                "updatedAt": 100,
+                "lastTest": { "success": true, "ip": "143.246.48.28" },
+            }),
+            json!({
+                "id": "px_tw05",
+                "name": "🇹🇼 台湾05",
+                "source": "clash",
+                "listenerUid": "🇹🇼 台湾05",
+                "port": 18002,
+                "enabled": true,
+                "createdAt": 100,
+                "updatedAt": 100,
+                "lastTest": { "success": true, "ip": "143.246.48.20" },
+            }),
+        ];
+        let snap = clash_snapshot(
+            true,
+            None,
+            vec![
+                listener("🇹🇼 台湾12", 18001, true),
+                listener("🇹🇼 台湾05", 18002, true),
+            ],
+        );
+        let counter = std::cell::Cell::new(0);
+        let changes = reconcile_clash_items(&mut items, &snap, 200, || {
+            let n = counter.get() + 1;
+            counter.set(n);
+            format!("px_new_{n}")
+        });
+
+        assert_eq!(changes, 1);
+        assert_eq!(counter.get(), 0, "must reuse existing id instead of creating a new one");
+        assert_eq!(items.len(), 3);
+        let migrated = items.iter().find(|it| it["id"] == "px_tw13").unwrap();
+        assert_eq!(migrated["listenerUid"], "🇹🇼 台湾12");
+        assert_eq!(migrated["name"], "🇹🇼 台湾12");
+        assert_eq!(migrated["port"], 18001);
+        assert_eq!(migrated["createdAt"], 100);
+        assert_eq!(migrated["updatedAt"], 200);
+        assert_eq!(migrated["localDisabled"], true);
+        assert!(migrated["lastTest"].is_null(), "stale exit IP test should be cleared");
+
+        let untouched = items.iter().find(|it| it["id"] == "px_tw05").unwrap();
+        assert_eq!(untouched["lastTest"]["ip"], "143.246.48.20");
+    }
+
+    #[test]
+    fn reconcile_keeps_uid_when_node_changes_port_and_does_not_hijack_old_port() {
+        let mut items = vec![json!({
+            "id": "px_tw13",
+            "name": "🇹🇼 台湾13",
+            "source": "clash",
+            "listenerUid": "🇹🇼 台湾13",
+            "port": 18001,
+            "enabled": true,
+            "createdAt": 100,
+            "updatedAt": 100,
+            "lastTest": { "success": true, "ip": "143.246.48.28" },
+        })];
+        // 台湾13 moved from 18001 -> 18009, and 台湾12 took over 18001
+        let snap = clash_snapshot(
+            true,
+            None,
+            vec![
+                listener("🇹🇼 台湾13", 18009, true),
+                listener("🇹🇼 台湾12", 18001, true),
+            ],
+        );
+        let changes = reconcile_clash_items(&mut items, &snap, 300, || "px_new".to_string());
+        assert_eq!(changes, 2);
+        let moved = items.iter().find(|it| it["id"] == "px_tw13").unwrap();
+        assert_eq!(moved["listenerUid"], "🇹🇼 台湾13");
+        assert_eq!(moved["port"], 18009);
+        assert_eq!(moved["lastTest"]["ip"], "143.246.48.28");
+
+        let created = items.iter().find(|it| it["id"] == "px_new").unwrap();
+        assert_eq!(created["listenerUid"], "🇹🇼 台湾12");
+        assert_eq!(created["port"], 18001);
+    }
+
+    #[test]
+    fn reconcile_does_not_migrate_across_different_ports_or_mixed_port() {
+        let mut items = vec![
+            json!({
+                "id": "px_mixed",
+                "name": "EasyClash 混合端口",
+                "source": "clash",
+                "listenerUid": CLASH_MIXED_UID,
+                "port": 7897,
+                "enabled": true,
+                "createdAt": 100,
+                "updatedAt": 100,
+                "lastTest": Value::Null,
+            }),
+            json!({
+                "id": "px_tw13",
+                "name": "🇹🇼 台湾13",
+                "source": "clash",
+                "listenerUid": "🇹🇼 台湾13",
+                "port": 18001,
+                "enabled": true,
+                "createdAt": 100,
+                "updatedAt": 100,
+                "lastTest": Value::Null,
+            }),
+        ];
+        // Mixed port removed, 台湾13 (18001) removed, new node on 18009 and another on 7897
+        let snap = clash_snapshot(
+            true,
+            None,
+            vec![
+                listener("🇹🇼 台湾12", 18009, true),
+                listener("🇹🇼 台湾08", 7897, true),
+            ],
+        );
+        let counter = std::cell::Cell::new(0);
+        let changes = reconcile_clash_items(&mut items, &snap, 400, || {
+            let n = counter.get() + 1;
+            counter.set(n);
+            format!("px_new_{n}")
+        });
+        assert_eq!(changes, 4);
+        assert!(items.iter().all(|it| it["id"] != "px_tw13" && it["id"] != "px_mixed"));
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn reconcile_backfills_port_on_legacy_item_and_then_supports_in_place_swap() {
+        // Legacy item created before `port` was stored on clash pool entries
+        let mut items = vec![clash_item("px_legacy", "🇹🇼 台湾14", true)];
+        let snap1 = clash_snapshot(true, Some(7897), vec![listener("🇹🇼 台湾14", 18004, true)]);
+        let c1 = reconcile_clash_items(&mut items, &snap1, 500, || "px_mixed".to_string());
+        assert_eq!(c1, 2); // backfilled port on px_legacy + inserted __mixed__
+        let legacy = items.iter().find(|it| it["id"] == "px_legacy").unwrap();
+        assert_eq!(legacy["port"], 18004);
+
+        // Second sync with same snapshot must be a no-op
+        let c2 = reconcile_clash_items(&mut items, &snap1, 600, || "px_unused".to_string());
+        assert_eq!(c2, 0);
+
+        // Now swap 18004 from 台湾14 -> 台湾08: must preserve px_legacy!
+        let snap2 = clash_snapshot(true, Some(7897), vec![listener("🇹🇼 台湾08", 18004, true)]);
+        let c3 = reconcile_clash_items(&mut items, &snap2, 700, || "px_unused".to_string());
+        assert_eq!(c3, 1);
+        let migrated = items.iter().find(|it| it["id"] == "px_legacy").unwrap();
+        assert_eq!(migrated["listenerUid"], "🇹🇼 台湾08");
+        assert_eq!(migrated["name"], "🇹🇼 台湾08");
+        assert_eq!(migrated["port"], 18004);
     }
 }

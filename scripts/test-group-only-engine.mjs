@@ -154,7 +154,8 @@ try {
   })
   await step('image fallback preserves provider scope and filters editing support per candidate', async () => {
     const scopedKey = 'image-group-only-b'
-    await ok('/api/keys', { name: scopedKey, key: scopedKey, allowedProviders: [imageProviders[1]], allowedModels: [imageGroup.model] })
+    await ok('/api/keys', { name: scopedKey, key: scopedKey, allowedProviders: [imageProviders[1]],
+      allowedAccounts: [imageAccounts[1]], allowedRoutingGroups: [imageGroup.id] })
     await ok('/v1/images/generations', { model: imageGroup.model, prompt: 'scoped pixel' }, scopedKey)
     assert.equal(calls.at(-1).source, imageAccounts[1])
     await ok('/v1/images/edits', { prompt: 'default scoped pixel', images: [{ image_url: `data:image/png;base64,${pixel}` }] }, scopedKey)
