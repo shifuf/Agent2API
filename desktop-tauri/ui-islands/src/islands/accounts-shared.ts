@@ -160,7 +160,7 @@ export type TokenReading = {
  * 只能按动态键读。
  */
 export type AccountRecord = {
-  keyGroup?: { id?: string; enabled?: boolean; models?: string[] }
+  keyGroup?: { id?: string; enabled?: boolean; models?: string[]; keyModels?: string[] }
   id: string
   detailsLoaded?: boolean
   provider?: string

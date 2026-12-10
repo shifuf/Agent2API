@@ -634,6 +634,25 @@ mod key_group_tests {
     }
 
     #[test]
+    fn per_key_models_exclude_wrong_credentials_before_routing_a_group() {
+        let accounts = vec![
+            json!({"id":"claude-key","provider":"relay","enabled":true,"hasCredentials":true,
+                "keyGroup":{"enabled":true,"models":["gpt","claude"],"keyModels":["claude"]}}),
+            json!({"id":"gpt-key","provider":"relay","enabled":true,"hasCredentials":true,
+                "keyGroup":{"enabled":true,"models":["gpt","claude"],"keyModels":["gpt"]}}),
+        ];
+        let catalog = BTreeMap::from([("relay".into(), vec![json!({"id":"gpt"}),json!({"id":"claude"})])]);
+        let active = HashSet::from(["relay".into()]);
+        for (model, allowed, rejected) in [("gpt", "gpt-key", "claude-key"), ("claude", "claude-key", "gpt-key")] {
+            let route = group("public", json!([{"id":"relay","provider":"relay","model":model,"included":true,"accountScope":"all"}]));
+            let projection = project_catalog(&route, &BTreeMap::new(), &accounts, &RequestNeeds::default(), None, &catalog, &active);
+            assert_eq!(projection.accounts.len(), 1);
+            assert_eq!(projection.accounts[0]["id"], allowed);
+            assert!(projection.blocked.iter().any(|entry| entry["id"] == rejected));
+        }
+    }
+
+    #[test]
     fn group_only_image_projection_keeps_exact_upstream_and_account_scope() {
         let (mut accounts, mut catalog, active) = fixture();
         catalog.insert("relay".into(), vec![json!({"id":"Wire-Image","kind":"image"}),json!({"id":"chat"})]);

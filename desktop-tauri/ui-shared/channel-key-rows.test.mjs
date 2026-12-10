@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createKeyRow, pasteKeyRows, keyGroupPayload } from './channel-key-rows.ts'
+import { createKeyRow, pasteKeyRows, keyGroupPayload, keyModelTargets, applyKeyModelSelections } from './channel-key-rows.ts'
 
 test('multiple pasted Keys preserve the original name and keep other row identities', () => {
   const first = { ...createKeyRow(), name: 'Personal', enabled: false }
@@ -30,4 +30,29 @@ test('legacy Key drafts keep credentials and safe saved-account metadata', () =>
   const body = keyGroupPayload({ id: 'g', apiKeys: ['key-a'], accountIds: ['a'], keys: [{ accountId: 'a', tail: 'abcd' }] })
   assert.deepEqual(body.keyEntries, [{ apiKey: 'key-a', name: '', enabled: true }])
   assert.deepEqual(body.keys, [{ accountId: 'a' }])
+})
+
+test('each Key submits its own model selection, including an explicit empty selection', () => {
+  const draft = { ...createKeyRow(), apiKey: 'new-key', models: ['gpt'] }
+  const body = keyGroupPayload({ id: 'group', models: ['gpt', 'claude'], accountIds: ['saved'],
+    keyEntries: [draft], keys: [{ accountId: 'saved', models: [] }] })
+  assert.deepEqual(body.keyEntries[0].models, ['gpt'])
+  assert.deepEqual(body.keys[0].models, [])
+})
+
+test('model discovery and confirmation address individual Keys inside the same group', () => {
+  const blank = createKeyRow()
+  const fresh = { ...createKeyRow(), apiKey: 'new-key', name: 'GPT' }
+  const group = { id: 'group', models: ['legacy'], accountIds: ['saved'],
+    keys: [{ accountId: 'saved', name: 'Claude', models: ['claude'] }], keyEntries: [blank, fresh] }
+  const targets = keyModelTargets(group)
+  assert.deepEqual(targets.map(target => [target.choice, target.name, target.models]), [
+    ['saved:saved', 'Claude', ['claude']], ['new:0', 'GPT', ['legacy']]])
+  assert.deepEqual(targets.map(target => target.inherited), [false, true])
+  const edited = applyKeyModelSelections(group, { [targets[1].id]: ['gpt'] })
+  assert.deepEqual(edited.keys, group.keys)
+  assert.deepEqual(edited.keyEntries[1].models, ['gpt'])
+  assert.equal(edited.keyEntries[0].models, undefined)
+  assert.deepEqual(edited.models, ['legacy'])
+  assert.deepEqual(group.keyEntries[1].models, undefined)
 })

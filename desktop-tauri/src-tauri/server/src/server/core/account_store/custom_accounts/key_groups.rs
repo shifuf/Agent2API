@@ -1,6 +1,6 @@
 //! Channel credential groups. Keys remain ordinary encrypted account rows.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use super::{identity, AccountStore, AccountStoreError, StoredAccount, sql, next_free_priority, token_tail_of};
 use crate::server::logging;
@@ -11,6 +11,7 @@ pub struct KeyEntry {
     pub api_key: String,
     pub name: Option<String>,
     pub enabled: Option<bool>,
+    pub models: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -18,6 +19,7 @@ pub struct AccountEdit {
     pub account_id: String,
     pub name: Option<String>,
     pub enabled: Option<bool>,
+    pub models: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,7 +48,7 @@ fn optional_enabled(object: &serde_json::Map<String, Value>, field: &str) -> Res
 fn key_entries(object: &serde_json::Map<String, Value>) -> Result<Vec<KeyEntry>, String> {
     let legacy = strings(object.get("apiKeys"), "apiKeys", super::MAX_API_KEY_LENGTH)?;
     let Some(value) = object.get("keyEntries") else {
-        return Ok(legacy.into_iter().map(|api_key| KeyEntry { api_key, name: None, enabled: None }).collect());
+        return Ok(legacy.into_iter().map(|api_key| KeyEntry { api_key, name: None, enabled: None, models: None }).collect());
     };
     if !legacy.is_empty() { return Err("apiKeys 与 keyEntries 不能同时提供 Key".into()); }
     let values = value.as_array().ok_or("keyEntries 必须是数组")?;
@@ -59,7 +61,8 @@ fn key_entries(object: &serde_json::Map<String, Value>) -> Result<Vec<KeyEntry>,
         let name = optional_name(entry, "keyEntries")?.filter(|name| !name.is_empty());
         let enabled = optional_enabled(entry, "keyEntries")?;
         if api_key.is_empty() { continue; }
-        result.push(KeyEntry { api_key: api_key.to_string(), name, enabled });
+        let models = entry.get("models").map(|value| strings(Some(value), "keyEntries.models", 128)).transpose()?;
+        result.push(KeyEntry { api_key: api_key.to_string(), name, enabled, models });
     }
     Ok(result)
 }
@@ -77,7 +80,8 @@ fn account_edits(object: &serde_json::Map<String, Value>, account_ids: &[String]
         if !used.insert(id.to_string()) { return Err("keys 不能重复修改同一账号".into()); }
         let name = optional_name(entry, "keys")?;
         if name.as_ref().is_some_and(|name| name.is_empty()) { return Err("keys.name 备注名不能为空".into()); }
-        result.push(AccountEdit { account_id: id.to_string(), name, enabled: optional_enabled(entry, "keys")? });
+        let models = entry.get("models").map(|value| strings(Some(value), "keys.models", 128)).transpose()?;
+        result.push(AccountEdit { account_id: id.to_string(), name, enabled: optional_enabled(entry, "keys")?, models });
     }
     Ok(result)
 }
@@ -133,7 +137,7 @@ pub fn parse_groups(value: &Value) -> Result<Vec<KeyGroup>, String> {
 pub fn allows_model(account: &Value, upstream_model: &str) -> bool {
     let Some(group) = account.get("keyGroup") else { return true };
     group.get("enabled").and_then(Value::as_bool) == Some(true)
-        && group.get("models").and_then(Value::as_array).is_some_and(|models| {
+        && group.get("keyModels").or_else(|| group.get("models")).and_then(Value::as_array).is_some_and(|models| {
             models.iter().any(|model| model.as_str().is_some_and(|model| model.eq_ignore_ascii_case(upstream_model.trim())))
         })
 }
@@ -153,18 +157,23 @@ pub fn allows_request(account: &Value, requested: &str, selected_upstream: Optio
 pub fn public_metadata(group: &Value) -> Value {
     let models: Vec<&str> = group.get("models").and_then(Value::as_array).into_iter()
         .flatten().filter_map(Value::as_str).collect();
-    json!({
+    let mut public = json!({
         "id": group.get("id").and_then(Value::as_str).unwrap_or(""),
         "name": group.get("name").and_then(Value::as_str).unwrap_or(""),
         "enabled": group.get("enabled").and_then(Value::as_bool) == Some(true),
         "models": models,
-    })
+    });
+    if let Some(models) = group.get("keyModels") {
+        public["keyModels"] = json!(models.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>());
+    }
+    public
 }
 
 pub fn selected_models(groups: &[KeyGroup]) -> Vec<Value> {
     let mut models: Vec<Value> = Vec::new();
     for group in groups {
-        for model in &group.models {
+        for model in group.models.iter().chain(group.key_entries.iter().filter_map(|entry| entry.models.as_ref()).flatten())
+            .chain(group.account_edits.iter().filter_map(|entry| entry.models.as_ref()).flatten()) {
             if !models.iter().any(|item| item.get("id").and_then(Value::as_str).is_some_and(|id| id.eq_ignore_ascii_case(model))) {
                 models.push(json!({ "id": model, "enabled": true }));
             }
@@ -196,6 +205,7 @@ impl AccountStore {
         let mut priorities = self.with_conn(&guard, sql::priorities_all)?;
         for group in groups {
             let mut members = Vec::new();
+            let mut model_edits = HashMap::new();
             for id in &group.account_ids {
                 let record = existing.iter().find(|record| record.id() == id)
                     .ok_or_else(|| AccountStoreError::bad_request("分组引用的账号不存在或属于其他渠道"))?;
@@ -208,6 +218,7 @@ impl AccountStore {
                         }
                     }
                     if let Some(enabled) = edit.enabled { record.set("enabled", enabled.into()); }
+                    if let Some(models) = &edit.models { model_edits.insert(record.id().to_string(), json!(models)); }
                 }
                 members.push(record);
             }
@@ -250,11 +261,16 @@ impl AccountStore {
                     }
                 }
                 if let Some(enabled) = entry.enabled { record.set("enabled", enabled.into()); }
+                if let Some(models) = &entry.models { model_edits.insert(record.id().to_string(), json!(models)); }
                 members.push(record);
             }
             for mut record in members {
                 if !used.insert(record.id().to_string()) { return Err(AccountStoreError::bad_request("同一把 Key 不能重复或属于多个分组")); }
-                record.set("keyGroup", json!({ "id": group.id, "name": group.name, "models": group.models, "enabled": group.enabled }));
+                let key_models = model_edits.remove(record.id())
+                    .or_else(|| record.fields().get("keyGroup").and_then(|value| value.get("keyModels")).cloned());
+                let mut metadata = json!({ "id": group.id, "name": group.name, "models": group.models, "enabled": group.enabled });
+                if let Some(models) = key_models { metadata["keyModels"] = models; }
+                record.set("keyGroup", metadata);
                 record.set_updated_at(logging::now_ms());
                 records.push(record);
             }
@@ -294,7 +310,9 @@ impl AccountStore {
                 });
             if let Some(ids) = groups[index].get_mut("accountIds").and_then(Value::as_array_mut) { ids.push(record.id().into()); }
             if let Some(keys) = groups[index].get_mut("keys").and_then(Value::as_array_mut) {
-                keys.push(json!({"accountId":record.id(),"tail":value.get("tokenTail"),"name":record.name(),"enabled":record.enabled()}));
+                let mut key = json!({"accountId":record.id(),"tail":value.get("tokenTail"),"name":record.name(),"enabled":record.enabled()});
+                if let Some(models) = group.get("keyModels") { key["models"] = models.clone(); }
+                keys.push(key);
             }
         }
         groups
@@ -312,6 +330,33 @@ mod tests {
         assert!(parse_groups(&json!([{ "apiKeys":["a"], "models":["m"] }, {"apiKeys":["a"],"models":["n"]}])).is_err());
         assert!(parse_groups(&json!([{ "apiKeys":["a"], "models":"m" }])).is_err());
         assert!(parse_groups(&json!([{ "apiKeys":["a"] }])).is_err());
+    }
+
+    #[test]
+    fn keys_in_one_group_keep_independent_models_after_save_and_reload() {
+        let (db, _temp) = crate::server::db::test_temp::TempDb::open("key-specific-models");
+        let store = AccountStore::with_db(Some(db));
+        let groups = parse_groups(&json!([{"id":"shared","models":["gpt","claude"],"keyEntries":[
+            {"apiKey":"claude-test-key","name":"Claude","models":["claude"]},
+            {"apiKey":"gpt-test-key","name":"GPT","models":["gpt"]}
+        ]}])).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        let saved = records(&store);
+        assert!(!allows_model(&saved[0], "gpt"));
+        assert!(allows_model(&saved[0], "CLAUDE"));
+        assert!(allows_model(&saved[1], "gpt"));
+        assert!(!allows_model(&saved[1], "claude"));
+        let public = store.custom_key_groups_public("custom-a");
+        assert_eq!(public[0]["keys"][0]["models"], json!(["claude"]));
+        let groups = parse_groups(&json!(public)).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        assert!(!allows_model(&records(&store)[0], "gpt"));
+        let mut edit = json!(public);
+        edit[0]["keys"][0]["models"] = json!([]);
+        let groups = parse_groups(&edit).unwrap();
+        store.save_custom_key_groups("custom-a", &groups, &json!({})).unwrap();
+        assert!(!allows_model(&records(&store)[0], "claude"));
+        assert!(allows_model(&records(&store)[1], "gpt"));
     }
 
     #[test]

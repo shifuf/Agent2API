@@ -4,17 +4,12 @@ import { t } from '../i18n'
 import { providerOf } from './accounts-domain'
 import type { AccountRecord } from './accounts-shared'
 import type { RouteGroup, RouteKind, RouteMember, RouteModelChoice } from './routing-types'
+import { accountCanRouteModel } from '../../../ui-shared/account-model-scope'
+export { accountCanRouteModel } from '../../../ui-shared/account-model-scope'
 
 export type RoutingGroupFields = Pick<RouteGroup, 'name' | 'model' | 'description'>
 export const ROUTING_MEMBER_LIMIT = 256
 export const routeModelKey = (choice: RouteModelChoice) => `${choice.provider}\0${choice.model.toLowerCase()}`
-
-export function accountCanRouteModel(account: AccountRecord, model: string) {
-  if (account.enabled === false || account.hasCredentials === false) return false
-  const group = account.keyGroup
-  return !group || (group.enabled !== false && Array.isArray(group.models)
-    && group.models.some(candidate => candidate.toLowerCase() === model.toLowerCase()))
-}
 
 export function newRouteId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') return crypto.randomUUID()

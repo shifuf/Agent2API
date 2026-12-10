@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { createPortal } from 'react-dom'
 import { Alert, Button, Checkbox, Dialog, Input, Label } from '@ui'
-import { createKeyRow, pasteKeyRows, keyGroupPayload, type ChannelKeyRow } from '../../../ui-shared/channel-key-rows'
+import { createKeyRow, pasteKeyRows, keyGroupPayload, keyModelTargets, applyKeyModelSelections, type SavedKey, type ChannelKeyRow } from '../../../ui-shared/channel-key-rows'
 import { shared, describeError } from './add-account-bridge'
 import { ChannelDialogContent, useChannelPanel } from './channel-dialog'
 import { t } from '../i18n'
@@ -9,7 +9,7 @@ import { t } from '../i18n'
 export type KeyGroupDraft = {
   id: string; name: string; enabled: boolean; apiKeys: string[]; accountIds: string[]; models: string[]
   keyEntries?: ChannelKeyRow[]
-  keys?: Array<{ accountId: string; tail?: string; name?: string; enabled?: boolean }>
+  keys?: SavedKey[]
 }
 type ChannelRecord = { id: string; name?: string; baseUrl?: string; protocol?: string; keyGroups?: KeyGroupDraft[] }
 export type ChannelRequest = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<unknown>
@@ -24,7 +24,7 @@ export function readChannelGroups(id: string): KeyGroupDraft[] { return drafts.g
 export function channelGroupsPayload(groups: KeyGroupDraft[]) { return groups.map(keyGroupPayload) }
 export function clearChannelGroups(id: string): void { drafts.delete(id); candidateDrafts.delete(id); keyChoiceDrafts.delete(id) }
 
-type ModelGroup = { row: KeyGroupDraft; candidates: string[]; label: string }
+type ModelGroup = { row: KeyGroupDraft; candidates: string[]; label: string; groupId: string; choice: string }
 
 function GroupModelSelection({ groups, title, onApply, onClose }: {
   groups: ModelGroup[]; title: string; onApply: (models: Record<string, string[]>) => void; onClose: () => void
@@ -113,8 +113,7 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
     if (current?.startsWith('new:') && row.apiKeys[Number(current.slice(4))]) return current
     return row.accountIds[0] ? `saved:${row.accountIds[0]}` : 'new:0'
   }
-  const candidateKey = (row: KeyGroupDraft) => {
-    const choice = keyChoice(row)
+  const candidateKey = (row: KeyGroupDraft, choice = keyChoice(row)) => {
     const credential = choice.startsWith('saved:') ? choice : row.apiKeys[Number(choice.slice(4))] || ''
     return JSON.stringify([row.id, baseUrl().trim(), protocol(), credential])
   }
@@ -188,18 +187,19 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
       const api = request || shared().wbProviders?.customRequest
       if (!api) throw new Error(t('接口尚未就绪'))
       for (const row of eligible) {
-        if (generation.current !== version || baseUrl().trim() !== endpoint || protocol() !== selectedProtocol) return
-        const choice = keyChoice(row)
-        const cacheKey = candidateKey(row)
-        const payload: Record<string, unknown> = { providerId, baseUrl: endpoint, protocol: selectedProtocol }
-        if (choice.startsWith('saved:')) payload.accountId = choice.slice(6)
-        else payload.apiKey = row.apiKeys[Number(choice.slice(4))] || ''
-        try {
-          const result = await api('POST', '/api/custom-providers/fetch-models', payload) as { models?: string[] }
-          discovered[cacheKey] = [...new Set(result.models || [])]
-          groupKeys[row.id] = cacheKey
-        } catch (error) {
-          errors.push(`${row.name || `${t('分组')} ${rows.indexOf(row) + 1}`}：${describeError(error)}`)
+        for (const target of keyModelTargets(row)) {
+          if (generation.current !== version || baseUrl().trim() !== endpoint || protocol() !== selectedProtocol) return
+          const cacheKey = candidateKey(row, target.choice)
+          const payload: Record<string, unknown> = { providerId, baseUrl: endpoint, protocol: selectedProtocol }
+          if (target.choice.startsWith('saved:')) payload.accountId = target.choice.slice(6)
+          else payload.apiKey = row.apiKeys[Number(target.choice.slice(4))] || ''
+          try {
+            const result = await api('POST', '/api/custom-providers/fetch-models', payload) as { models?: string[] }
+            discovered[cacheKey] = [...new Set(result.models || [])]
+            groupKeys[target.id] = cacheKey
+          } catch (error) {
+            errors.push(`${target.name || `${t('分组')} ${rows.indexOf(row) + 1}`}：${describeError(error)}`)
+          }
         }
       }
       if (generation.current !== version || baseUrl().trim() !== endpoint || protocol() !== selectedProtocol) return
@@ -220,11 +220,18 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
   const panelRow = panel && activeId === draftId ? rows.find(row => row.id === panel.rowId) : undefined
   const panelName = panelRow?.name || `${t('分组')} ${rows.findIndex(row => row.id === panelRow?.id) + 1}`
   const modelGroups: ModelGroup[] = panel && activeId === draftId && panel.kind !== 'keys'
-    ? rows.filter(row => panel.kind === 'all-models' ? Boolean(panel.groupKeys?.[row.id]) : row.id === panel.rowId)
-      .map(row => ({ row, label: row.name || `${t('分组')} ${rows.indexOf(row) + 1}`,
-        candidates: candidates[panel.kind === 'all-models' ? panel.groupKeys?.[row.id] || '' : panel.cacheKey] || [] }))
-    : []
-  const modelCount = new Set(rows.flatMap(row => row.models)).size
+    ? rows.flatMap(row => keyModelTargets(row).filter(target => panel.kind === 'all-models'
+      ? Boolean(panel.groupKeys?.[target.id]) : row.id === panel.rowId && target.choice === keyChoice(row))
+      .map(target => {
+        const cacheKey = panel.kind === 'all-models' ? panel.groupKeys?.[target.id] || '' : panel.cacheKey
+        const fetched = candidates[cacheKey]
+        const models = fetched === undefined || !target.inherited ? target.models
+          : target.models.filter(model => fetched.some(id => id.toLowerCase() === model.toLowerCase()))
+        return { row: { ...row, id: target.id, models }, groupId: row.id, choice: target.choice,
+          label: target.name || `${t('分组')} ${rows.indexOf(row) + 1} · ${target.choice.startsWith('saved:') ? t('已保存 Key') : t('新 Key')}`,
+          candidates: fetched || [] }
+      })) : []
+  const modelCount = new Set(rows.flatMap(row => keyModelTargets(row).flatMap(target => target.models))).size
   return <div className='channel-account-editor'>
     <div className='channel-editor-title'><strong>{t('账号')}</strong>
       <Button variant='outline' size='sm' disabled={rows.length >= 64} onClick={() => { generation.current++; setRows(previous => [...previous, emptyGroup()]) }}>{t('添加分组')}</Button></div>
@@ -278,26 +285,34 @@ export function ChannelKeyGroups({ draftId, fieldPrefix = draftId, providerId = 
             keyChoiceDrafts.set(draftId, next)
             setSelectedKey(next)
           }}>
-          {row.accountIds.map((id, i) => <option key={id} value={`saved:${id}`}>{t('已保存 Key')} {i + 1}</option>)}
-          {row.apiKeys.map((_, i) => <option key={i} value={`new:${i}`}>{t('新 Key')} {i + 1}</option>)}
+          {row.accountIds.map((id, i) => <option key={id} value={`saved:${id}`}>{row.keys?.find(key => key.accountId === id)?.name || `${t('已保存 Key')} ${i + 1}`}</option>)}
+          {row.apiKeys.map((_, i) => <option key={i} value={`new:${i}`}>{row.keyEntries?.filter(key => key.apiKey.trim())[i]?.name || `${t('新 Key')} ${i + 1}`}</option>)}
           {!row.accountIds.length && !row.apiKeys.length && <option value='new:0'>{t('请先填写 API Key')}</option>}
         </select>
         <Button size='sm' variant='outline' disabled={Boolean(busy) || (!row.accountIds.length && !row.apiKeys.length)} onClick={event => void fetchModels(row, event.currentTarget)}>{busy === row.id ? t('获取中…') : t('获取模型')}</Button>
         <Button variant='ghost' size='sm' onClick={event => showPanel(row, 'models', candidateKey(row), event.currentTarget)}>{t('选择模型')}</Button>
-        <span className='text-xs text-subtle'>{t('已选择 {n} 个模型', { n: row.models.length })}</span>
-        {row.models.length > 0 && <div className='channel-model-preview'>{row.models.map(model =>
+        <span className='text-xs text-subtle'>{t('已选择 {n} 个模型', { n: keyModelTargets(row).find(target => target.choice === keyChoice(row))?.models.length || 0 })}</span>
+        {<div className='channel-model-preview'>{(keyModelTargets(row).find(target => target.choice === keyChoice(row))?.models || []).map(model =>
           <code key={model} className='max-w-full break-all rounded bg-secondary px-1.5 py-1 text-xs'>{model}</code>)}</div>}
       </div>)}
     </section>
     {host && panel && activeId === draftId && (panelRow || modelGroups.length > 0) && createPortal(panel.kind !== 'keys'
       ? <GroupModelSelection key={`${panel.rowId}-${panel.revision}`} groups={modelGroups}
-        title={panel.kind === 'all-models' ? t('全部分组模型') : panelName} onClose={closePanel} onApply={models => {
-          if (modelGroups.some(({ row }) => (panel.kind === 'all-models' ? panel.groupKeys?.[row.id] : panel.cacheKey) !== candidateKey(row))) {
+        title={panel.kind === 'all-models' ? t('全部分组模型') : modelGroups[0]?.label || panelName} onClose={closePanel} onApply={models => {
+          if (modelGroups.some(({ row, groupId, choice }) => {
+            const source = rows.find(row => row.id === groupId)
+            return !source || (panel.kind === 'all-models' ? panel.groupKeys?.[row.id] : panel.cacheKey) !== candidateKey(source, choice)
+          })) {
             setError(t('Base URL、协议或 Key 已变化，请重新获取模型。'))
             closePanel()
             return
           }
-          for (const [id, selected] of Object.entries(models)) update(id, { models: selected })
+          generation.current++
+          setRows(previous => {
+            const next = previous.map(row => applyKeyModelSelections(row, models))
+            drafts.set(draftId, next)
+            return next
+          })
           closePanel()
         }} />
       : panelRow && <section className='channel-panel-content' aria-label={t('分组 Key')} data-channel-panel='keys'>
