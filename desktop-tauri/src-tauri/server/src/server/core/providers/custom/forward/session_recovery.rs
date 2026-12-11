@@ -177,9 +177,10 @@ impl Attempt {
         declared.rules.push(PluginErrorRule {
             rule: ErrorRule {
                 id: "xingchi-session-handoff:session-turn-limit".into(), name: "星驰单会话轮次上限".into(),
-                kind: ErrorKind::BadRequest, statuses: vec![400], code: TURN_LIMIT.into(), provider: self.provider.clone(),
+                kind: ErrorKind::BadRequest, extra_kinds: Vec::new(), statuses: vec![400], code: TURN_LIMIT.into(), provider: self.provider.clone(),
                 model: String::new(), enabled: true, action: ErrorAction::RetryThenSwitch, cooldown: CooldownMode::None,
                 fallback_seconds: 1, exponential: false, fallback_cap_seconds: 1, scope: CooldownScope::Model,
+                resends: None, interval_seconds: None,
             },
             plugin_rule_id: "session-turn-limit".into(), reason: "星驰续接插件仅在完整历史、输出前及统一预算内轮换已确认的会话头".into(),
         });

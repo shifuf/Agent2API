@@ -394,9 +394,9 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-// Upstream 46 predates this fork's pricing/permissions bridge. A separate step
-// accepts genuine upstream databases without mistaking their version for ours.
-pub const SCHEMA_VERSION: i64 = 47;
+// Fork v47 contains the pricing/permissions bridge. Upstream v47/v48 contain
+// task CAPTCHA and report indexes. v49 completes both migration histories.
+pub const SCHEMA_VERSION: i64 = 49;
 
 #[path = "schema_local_direct_v36.rs"]
 mod local_direct_v36;
@@ -1099,6 +1099,8 @@ fn apply_upstream_version(conn: &Connection, version: i64) -> rusqlite::Result<(
         44 => return v44_upgrade_request_speed_status(conn),
         45 => return v45_upgrade_local_direct_device_cols(conn),
         46 => return v46_upgrade_request_ids(conn),
+        47 => return v47_upgrade_task_plugins_captcha(conn),
+        48 => include_str!("schema_summary_speed_index.sql"),
         _ => return Ok(()),
     };
     conn.execute_batch(&sql.replace("IF NOT EXISTS ", ""))
@@ -1239,6 +1241,19 @@ fn apply_version(
             }
             Ok(())
         },
+        48 => v47_upgrade_task_plugins_captcha(conn),
+        49 => {
+            if !has_column(conn, "requests", "pricing_evidence")? {
+                unify_lineages(conn, true)?;
+            }
+            for (table, column) in [("request_daily", "cost_cny"), ("request_daily", "priced_requests"), ("request_daily", "auxiliary_requests"), ("task_plugins", "network_grants_json")] {
+                if !has_column(conn, table, column)? {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            v47_upgrade_task_plugins_captcha(conn)?;
+            conn.execute_batch(include_str!("schema_summary_speed_index.sql"))
+        },
         _ => Ok(()),
     }
 }
@@ -1269,6 +1284,31 @@ fn v46_upgrade_request_ids(conn: &Connection) -> rusqlite::Result<()> {
     if has_upstream == 0 {
         conn.execute_batch(
             "ALTER TABLE requests ADD COLUMN upstream_request_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 47：为 `task_plugins` 补充人机验证权限声明与用户开关列。
+fn v47_upgrade_task_plugins_captcha(conn: &Connection) -> rusqlite::Result<()> {
+    let has_declares: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'declares_captcha'",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_allowed: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_plugins') WHERE name = 'captcha_allowed'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_declares == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN declares_captcha INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if has_allowed == 0 {
+        conn.execute_batch(
+            "ALTER TABLE task_plugins ADD COLUMN captcha_allowed INTEGER NOT NULL DEFAULT 1;",
         )?;
     }
     Ok(())

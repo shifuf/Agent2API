@@ -48,7 +48,7 @@ pub const DEFAULT_LISTENER_PORT_END: u16 = 19200;
 /// 连通性测试的默认目标（与 `core::egress::DEFAULT_TEST_URL` 同值；
 /// 两处共用一份默认会引入循环依赖（egress 认识本模块，本模块不认识
 /// egress），所以这里复制字面量、注释互指 —— 改一处要同步另一处）
-pub const DEFAULT_TEST_URL: &str = "https://www.google.com/";
+pub const DEFAULT_TEST_URL: &str = "https://www.google.com/generate_204";
 
 /// 网址长度上限（要进内核配置与请求行的，超长多半是粘错了）
 const MAX_URL_LENGTH: usize = 2048;

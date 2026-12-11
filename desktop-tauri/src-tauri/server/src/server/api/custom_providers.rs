@@ -531,7 +531,7 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
         };
         match custom_providers::fetch_models_with_headers_budget(
             &prepared.protocol, &prepared.base_url, &prepared.api_key,
-            prepared.proxy.as_ref(), &prepared.user_agent, Some(&prepared.headers),
+            prepared.proxy.as_ref(), &prepared.user_agent, Some(&prepared.headers), prepared.system_proxy_when_unset,
         ).await {
             Ok(models) => {
                 if let Some((provider_id, label)) = &prepared.log_provider {
@@ -558,6 +558,7 @@ struct PreparedModelFetch {
     base_url: String,
     api_key: String,
     proxy: Option<crate::server::core::proxies::ResolvedProxy>,
+    system_proxy_when_unset: bool,
     user_agent: String,
     log_provider: Option<(String, String)>,
 }
@@ -596,6 +597,7 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
             headers: provider.as_ref().and_then(|value| value.get("headers")).and_then(Value::as_object).cloned().unwrap_or_default(),
             protocol: protocol.to_string(), base_url: resolved_url.to_string(), api_key: api_key.to_string(),
             proxy: credential.as_ref().and_then(|value| value.proxy.clone()), user_agent: user_agent.to_string(),
+            system_proxy_when_unset: credential.as_ref().is_none_or(|value| !value.proxy_direct),
             log_provider: None,
         });
     }
@@ -621,6 +623,7 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
         protocol: provider.get("protocol").and_then(Value::as_str).unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS).to_string(),
         base_url: credential.base_url_override.as_deref().unwrap_or(base_url).to_string(),
         user_agent: crate::server::core::user_agent::override_value(&provider_id, &credential.user_agent).to_string(),
+        system_proxy_when_unset: !credential.proxy_direct,
         api_key: credential.api_key, proxy: credential.proxy,
         log_provider: Some((provider_id.clone(), custom_providers::label_of(&provider_id).unwrap_or(provider_id))),
     })

@@ -1440,7 +1440,7 @@ pub async fn fetch_upstream_models(
     }
     fetch_models_with_headers_budget(&protocol, credential.base_url_override.as_deref().unwrap_or(&base_url),
         &credential.api_key, credential.proxy.as_ref(),
-        crate::server::core::user_agent::override_value(provider_id, &credential.user_agent), provider.get("headers").and_then(Value::as_object)).await.map_err(|error| error.message)
+        crate::server::core::user_agent::override_value(provider_id, &credential.user_agent), provider.get("headers").and_then(Value::as_object), !credential.proxy_direct).await.map_err(|error| error.message)
 }
 
 /// Probe a draft channel/key without persisting credentials or model candidates.
@@ -1471,7 +1471,7 @@ pub(crate) async fn fetch_models_with_options_budget(
     proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
     user_agent: &str,
 ) -> Result<Vec<String>, crate::server::errors::GatewayError> {
-    fetch_models_with_headers_budget(protocol, base_url, api_key, proxy, user_agent, None).await
+    fetch_models_with_headers_budget(protocol, base_url, api_key, proxy, user_agent, None, true).await
 }
 
 pub(crate) async fn fetch_models_with_headers_budget(
@@ -1481,9 +1481,10 @@ pub(crate) async fn fetch_models_with_headers_budget(
     proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
     user_agent: &str,
     extra_headers: Option<&serde_json::Map<String, Value>>,
+    system_proxy_when_unset: bool,
 ) -> Result<Vec<String>, crate::server::errors::GatewayError> {
     match tokio::time::timeout(Duration::from_millis(FETCH_MODELS_TIMEOUT_MS),
-        fetch_models_response(protocol, base_url, api_key, proxy, user_agent, extra_headers)).await {
+        fetch_models_response(protocol, base_url, api_key, proxy, user_agent, extra_headers, system_proxy_when_unset)).await {
         Ok(result) => result.map_err(|message| crate::server::errors::GatewayError::with_status(502, message)),
         Err(_) => Err(model_fetch_timeout()),
     }
@@ -1496,6 +1497,7 @@ async fn fetch_models_response(
     proxy: Option<&crate::server::core::proxies::ResolvedProxy>,
     user_agent: &str,
     extra_headers: Option<&serde_json::Map<String, Value>>,
+    system_proxy_when_unset: bool,
 ) -> Result<Vec<String>, String> {
     if !valid_protocol(protocol) { return Err("不支持的协议".into()); }
     let base_url = normalize_base_url(base_url)?;
@@ -1507,7 +1509,7 @@ async fn fetch_models_response(
     // Constructing an uncached proxy client can perform synchronous work. Keep
     // it off the runtime worker so the encompassing deadline remains pollable.
     let proxy = proxy.cloned();
-    let client = tokio::task::spawn_blocking(move || egress::client_for(proxy.as_ref()))
+    let client = tokio::task::spawn_blocking(move || egress::client_for_policy(proxy.as_ref(), system_proxy_when_unset))
         .await.map_err(|error| format!("模型列表请求准备失败: {error}"))?;
     let mut builder = client.get(&url);
     // 凭证为空（无需鉴权的账号）时**一个鉴权头都不发**：空 Bearer 对严格的上游

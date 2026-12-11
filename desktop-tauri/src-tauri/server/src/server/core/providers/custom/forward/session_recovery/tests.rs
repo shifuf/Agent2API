@@ -357,7 +357,7 @@ async fn native_request(mock: &MockUpstream, body: &Value, recovery: Option<&Att
     use crate::server::core::{protocol::native::WireProtocol, upstream::connections::{ConnectionGuard, Connections}};
     let quirks = super::super::ProviderQuirks::from_provider(&json!({}));
     super::super::native::forward(WireProtocol::Responses, "mock-native", "mock-account", "synthetic-upstream-key",
-        "", &mock.base, &quirks, body, Some("public-model"), &HeaderMap::new(), None, true, telemetry,
+        "", &mock.base, &quirks, body, Some("public-model"), &HeaderMap::new(), None, false, true, telemetry,
         &mut None, &mut ConnectionGuard::new(Connections::new()), recovery).await
 }
 
@@ -478,7 +478,7 @@ async fn translated_request(mock: &MockUpstream, body: &Value, recovery: Option<
     use crate::server::core::upstream::connections::{ConnectionGuard, Connections};
     let quirks = super::super::ProviderQuirks::from_provider(&json!({}));
     super::super::forward_translated(super::super::OutboundKind::Responses, "mock-translated", "mock-account",
-        "synthetic-upstream-key", "", &mock.base, &quirks, body, Some("public-model"), false, None, true,
+        "synthetic-upstream-key", "", &mock.base, &quirks, body, Some("public-model"), false, None, false, true,
         telemetry, &mut None, &mut ConnectionGuard::new(Connections::new()), recovery).await
 }
 

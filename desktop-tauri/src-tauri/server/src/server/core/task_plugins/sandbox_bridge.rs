@@ -26,9 +26,13 @@ const MAX_REDIRECTS: usize = 5;
 pub struct SandboxHost {
     pub plugin_id: String,
     pub plugin_name: String,
+    pub job_id: String,
+    pub job_name: String,
     pub domains: Vec<String>,
     pub declares_notify: bool,
     pub notify_allowed: bool,
+    pub declares_captcha: bool,
+    pub captcha_allowed: bool,
     pub proxy_id: String,
     pub timeout_ms: u64,
     pub preview_mode: bool,
@@ -187,6 +191,32 @@ impl SandboxHost {
         }))
     }
 
+    pub async fn captcha_solve(&self, payload: Value) -> Result<Value, String> {
+        if !self.declares_captcha {
+            return Err("当前插件未声明人机验证权限（permissions.captcha），无法弹出人机验证".into());
+        }
+        if !self.captcha_allowed {
+            return Err("人机验证权限已被用户关闭，请在任务插件设置中开启".into());
+        }
+        self.append_log("info", "等待桌面端 / 网页端完成人机验证…");
+        let result = super::captcha::solve(
+            &self.plugin_id,
+            &self.plugin_name,
+            &self.job_id,
+            &self.job_name,
+            payload,
+            self.timeout_ms,
+            &self.abort,
+            &self.abort_notify,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.append_log("info", "人机验证已通过"),
+            Err(err) => self.append_log("warn", &format!("人机验证未完成：{err}")),
+        }
+        result
+    }
+
     pub async fn http_request(&self, payload: Value) -> Result<Value, String> {
         let raw_url = payload["url"]
             .as_str()
@@ -235,7 +265,10 @@ impl SandboxHost {
             if self.is_aborted() {
                 return Err("任务已停止".to_string());
             }
-            if self.proxy_id.is_empty() {
+            let needs_direct_dns_check = self.proxy_id == "direct"
+                || (self.proxy_id.is_empty()
+                    && !crate::server::core::proxies::system::intercepts(url.as_str()));
+            if needs_direct_dns_check {
                 verify_public_dns(&url).await?;
             }
             let method = reqwest::Method::from_bytes(method_str.as_bytes())
@@ -316,9 +349,9 @@ impl SandboxHost {
     }
 
     fn build_http_client(&self) -> Result<reqwest::Client, String> {
-        let proxy = if self.proxy_id.is_empty() { None }
+        let proxy = if self.proxy_id.is_empty() || self.proxy_id == "direct" { None }
             else { Some(proxy_pool::resolve_reference(&self.proxy_id)?) };
-        egress::resolved_client(proxy.as_ref(), false, "", &[])
+        egress::resolved_client(proxy.as_ref(), self.proxy_id.is_empty(), "", &[])
     }
 }
 
