@@ -3,19 +3,20 @@ import {
   Alert, Badge, Button, Collapsible, CollapsibleContent, CollapsibleTrigger,
   Field, FieldDescription, FieldLabel, Input,
   InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput, Label,
-  RadioGroup, RadioGroupItem, Select, SelectContent, SelectItem, SelectTrigger,
-  SelectValue, Switch,
+  RadioGroup, RadioGroupItem, Switch,
 } from '@ui'
 import { t } from '../i18n'
 import { shared } from './accounts-shared'
 import { previewCustomEndpointUrl } from './models-custom-source'
 import { CustomProviderPayloadFields } from './custom-provider-advanced-fields'
 import type { CustomHeaderRow, ExtraBodyMode } from '../../../ui-shared/custom-provider-payload'
+import { ChannelProtocolFields } from './channel-protocol-fields'
 
 export type ProviderSettings = {
   id: string
   name?: string
   protocol?: string
+  autoDetectProtocol?: boolean
   baseUrl?: string
   clientEmulation?: string
   headers?: Record<string, string>
@@ -133,13 +134,14 @@ export function CustomCredentialFields({ hasApiKey, noAuth, value, onValue, onTo
 /** 与后端 custom_providers::MAX_NAME_CHARS 一致。 */
 const MAX_PROVIDER_NAME_CHARS = 64
 
-export function ProviderSection({ provider, name, protocol, baseUrl, accountBaseUrl, count, emulation,
+export function ProviderSection({ provider, name, protocol, autoDetectProtocol, baseUrl, accountBaseUrl, count, emulation,
   headers, extraBodyText, extraBodyMode,
-  onName, onProtocol, onBaseUrl, onEmulation, onHeaders, onExtraBodyText, onExtraBodyMode,
+  onName, onProtocol, onAutoDetectProtocol, onBaseUrl, onEmulation, onHeaders, onExtraBodyText, onExtraBodyMode,
   onRemove, onModels, onClearAccountBaseUrl, disabled }: {
   provider: ProviderSettings
   name: string
   protocol: string
+  autoDetectProtocol: boolean
   baseUrl: string
   /** 当前账号自己存的地址覆盖项（空串 = 跟随提供商）；转发时它优先于上面的 Base URL */
   accountBaseUrl: string
@@ -150,6 +152,7 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
   extraBodyMode: ExtraBodyMode
   onName: (next: string) => void
   onProtocol: (next: string) => void
+  onAutoDetectProtocol: (next: boolean) => void
   onBaseUrl: (next: string) => void
   onEmulation: (next: string) => void
   onHeaders: (next: CustomHeaderRow[]) => void
@@ -164,18 +167,6 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
     || headers.some(row => row.key.trim() || row.value.trim())
     || Boolean(extraBodyText.trim())
   const [advanced, setAdvanced] = React.useState(hasAdvancedConfig)
-  const protocols = shared().wbProviders?.PROTOCOL_OPTIONS || [
-    { value: 'chat_completions', label: 'OpenAI - Chat Completions' },
-    { value: 'responses', label: 'OpenAI - Responses' },
-    { value: 'anthropic', label: 'Anthropic - Messages' },
-    { value: 'gemini', label: 'Google - Gemini' },
-    { value: 'images', label: 'OpenAI - Images (/images/generations)' },
-    { value: 'embeddings', label: 'OpenAI - Embeddings' },
-    { value: 'rerank', label: 'Rerank (/rerank)' },
-    { value: 'decisions', label: 'OpenAI - Decisions (/decisions)' },
-    { value: 'systemone', label: 'System One (/systemone)' },
-  ]
-  const current = protocols.find(option => option.value === protocol)?.label || protocol
   const suffix = protocol === 'anthropic'
     ? '/v1/messages'
     : protocol === 'gemini'
@@ -213,12 +204,10 @@ export function ProviderSection({ provider, name, protocol, baseUrl, accountBase
           <Input id='account-provider-name' maxLength={MAX_PROVIDER_NAME_CHARS} disabled={disabled}
             value={name} onChange={event => onName(event.currentTarget.value)} />
         </Field>
-        <Field className='acct-dlg-field'>
-          <FieldLabel htmlFor='account-provider-protocol'>{t('协议')}</FieldLabel>
-          <Select value={protocol} disabled={disabled} onValueChange={value => onProtocol(String(value))}>
-            <SelectTrigger id='account-provider-protocol'><SelectValue>{current}</SelectValue></SelectTrigger>
-            <SelectContent>{protocols.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
-          </Select>
+        <Field className='acct-dlg-field acct-dlg-field-full'>
+          <FieldLabel>{t('协议')}</FieldLabel>
+          <ChannelProtocolFields protocol={protocol} onProtocol={onProtocol} autoDetectProtocol={autoDetectProtocol}
+            onAutoDetectProtocol={onAutoDetectProtocol} disabled={disabled} />
         </Field>
         <Field className='acct-dlg-field acct-dlg-field-full'>
           <div className='acct-dlg-field-head'>

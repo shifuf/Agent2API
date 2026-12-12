@@ -109,6 +109,7 @@ export type CustomProviderRecord = {
   id: string
   name?: string
   protocol?: string
+  autoDetectProtocol?: boolean
   baseUrl?: string
   presetKey?: string
   userAgentOverridable?: boolean

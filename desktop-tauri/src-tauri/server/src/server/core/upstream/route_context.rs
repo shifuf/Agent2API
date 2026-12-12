@@ -79,22 +79,32 @@ impl RequestRouting {
     fn capture_with(model: &str, accounts: &[Value],
         profiles: &config::RoutingProfiles, base: config::RoutingSettings,
         configuration_profiles: std::sync::Arc<config::RoutingProfiles>) -> Self {
-        let ordered = if let Some(profile) = profiles.model_profile(model) {
-            crate::server::core::routing_scope::project_accounts(&accounts, profile)
+        let account_refs: Vec<&Value> = accounts.iter().collect();
+        let now = crate::server::logging::now_ms();
+        let sorting = account_order::sorting_for_routing(&account_refs, now);
+        let positions: HashMap<String, usize> = if let Some(profile) = profiles.model_profile(model) {
+            crate::server::core::routing_scope::project_account_ids(&account_refs, &sorting, profile)
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| (id, index))
+                .collect()
         } else {
-            let sorting = account_order::sorting(&accounts, crate::server::logging::now_ms());
-            account_order::ordered_accounts(&accounts, &sorting).into_iter().filter(|account| profiles.global.as_ref().map_or(true, |profile|
-                profile.includes_provider(routing::provider_of(account)) && !routing::account_id(account).is_some_and(|id| profile.excluded_accounts.iter().any(|excluded| excluded == id))))
+            account_order::ordered_account_refs(&account_refs, &sorting)
+                .into_iter()
+                .filter(|account| profiles.global.as_ref().map_or(true, |profile|
+                    profile.includes_provider(routing::provider_of(account))
+                        && !routing::account_id(account).is_some_and(|id| profile.excluded_accounts.iter().any(|excluded| excluded == id))))
+                .enumerate()
+                .filter_map(|(index, account)| routing::account_id(account).map(|id| (id.to_string(), index)))
                 .collect()
         };
-        Self { settings: profiles.settings_for(model, base), profile: profiles.effective(model).cloned(),
-            scope: profiles.scope(model).to_string(), captured_at: crate::server::logging::now_ms(), group: None,
+        Self { settings: profiles.settings_without_group(model, base), profile: profiles.effective(model).cloned(),
+            scope: profiles.scope(model).to_string(), captured_at: now, group: None,
             account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None, image_model: None,
             group_projection: Default::default(), vision_target: None, source_test: None, profiles: profiles.clone(), excluded: Vec::new(), rule_trace: Vec::new(), turn_id: String::new(),
             account_snapshot: accounts.to_vec(), classifier_stack: Vec::new(), retry_candidate: None, retry_exact: false,
             switches_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), failed_candidates: Default::default(),
-            attempt_health: Default::default(), rotation_cursors: Default::default(), configuration_profiles, configuration_settings: base, positions: ordered.iter().enumerate().filter_map(|(index, account)|
-                routing::account_id(account).map(|id| (id.to_string(), index))).collect() }
+            attempt_health: Default::default(), rotation_cursors: Default::default(), configuration_profiles, configuration_settings: base, positions }
     }
 
     pub fn capture_request(model: &str, store: &crate::server::core::account_store::store::AccountStore,

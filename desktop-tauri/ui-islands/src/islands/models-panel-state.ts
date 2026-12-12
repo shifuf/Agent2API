@@ -31,7 +31,7 @@ import { t } from '../i18n'
 /* ─── 类型 ───────────────────────────────────── */
 
 export type Align = 'left' | 'center' | 'right'
-type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align }
+type ColumnDecl = { key: string; label?: string; desc?: string; visible?: boolean; locked?: boolean; align?: Align; legacyAlign?: Align }
 export type ColumnView = ColumnDecl & { align?: Align }
 type ColSettingsHandle = { apply<C extends { key: string }>(columns: C[]): (C & { align: Align })[] }
 type ColSettingsSpec = {
@@ -82,7 +82,7 @@ export type SharedWindow = {
     getModelManage(): Promise<ManageView | null | undefined>
     setModelState(payload: { provider: string; id: string; enabled: boolean }): Promise<ManageView | null | undefined>
     addModelMapping(
-      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean,
+      alias: string, target: string, provider: string, reasoning?: string, enabled?: boolean, create?: boolean, ownedBy?: string,
     ): Promise<ManageView | null | undefined>
     removeModelMapping(alias: string, target: string, provider: string): Promise<ManageView | null | undefined>
     addCustomModel(provider: string, id: string): Promise<ManageView | null | undefined>
@@ -801,7 +801,7 @@ export function addMappingError(provider: string, alias: string, target: string)
 
 /** 开关 / 新增 / 改一条绑定（alias == target 时即该模型的默认绑定） */
 export async function writeBinding(
-  provider: string, alias: string, target: string, change: { reasoning?: string; enabled?: boolean; create?: boolean },
+  provider: string, alias: string, target: string, change: { reasoning?: string; ownedBy?: string; enabled?: boolean; create?: boolean },
 ): Promise<unknown> {
   if (change.create) {
     const error = addMappingError(provider, alias, target)
@@ -810,7 +810,7 @@ export async function writeBinding(
   if (customSource.isCustom(provider)) return customSource.setBinding(provider, alias, target, { ...change, create: change.create ?? false })
   const api = shared().workbuddyDesktop
   if (!api) throw new Error(t('后端桥不可用'))
-  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false))
+  return enqueueWrite(() => api.addModelMapping(alias, target, provider, change.reasoning, change.enabled, change.create ?? false, change.ownedBy))
 }
 
 export async function writeRemoveMapping(provider: string, alias: string, target: string): Promise<unknown> {
@@ -1155,6 +1155,18 @@ declare global {
  */
 export function levelOf(alias: unknown, target: unknown, provider: unknown): string {
   return reasoningOf(alias, target, provider)
+}
+
+export function ownedByOf(alias: unknown, target: unknown, provider: unknown): string {
+  const a = String(alias ?? '')
+  const tId = String(target ?? '').toLowerCase()
+  const p = String(provider ?? '').toLowerCase()
+  const hit = mappings().find(item =>
+    String(item.alias ?? '') === a
+    && String(item.target ?? '').toLowerCase() === tId
+    && String(item.provider ?? '').toLowerCase() === p,
+  ) as { ownedBy?: unknown } | undefined
+  return typeof hit?.ownedBy === 'string' ? hit.ownedBy.trim() : ''
 }
 
 /**

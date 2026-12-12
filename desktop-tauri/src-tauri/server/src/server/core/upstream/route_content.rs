@@ -47,7 +47,7 @@ pub(super) fn transient(error: &GatewayError) -> bool {
     // Fatal is the plugin protocol's catch-all for ordinary upstream failures;
     // explicit Stop decisions are carried separately by retry_forbidden.
     !error.retry_forbidden && error.routing_error.as_ref().is_none_or(|decision| decision.switches())
-        && matches!(error.status_code, 408 | 429 | 500 | 502 | 503 | 504 | 524)
+        && matches!(error.status_code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=527)
         && !matches!(error.conversation_class, Some(UpstreamErrorClass::TokenExpired {..} | UpstreamErrorClass::ContentBlocked {..}))
         && !matches!(error.code.as_deref(), Some("route_empty" | "model_not_found" | "account_scope_mismatch" | "route_strict_failed" | "route_strict_unavailable" | "route_patience_exhausted" | "route_cooling_down"))
 }
@@ -55,7 +55,7 @@ pub(super) fn transient(error: &GatewayError) -> bool {
 
 pub(super) fn channel_fault(error: &GatewayError) -> bool {
     use crate::server::core::providers::adapter::UpstreamErrorClass;
-    matches!(error.status_code, 408 | 500 | 502 | 503 | 504 | 524)
+    matches!(error.status_code, 408 | 500 | 502 | 503 | 504 | 520..=527)
         && !matches!(error.conversation_class, Some(UpstreamErrorClass::TokenExpired {..} | UpstreamErrorClass::ContentBlocked {..} | UpstreamErrorClass::QuotaLimited {..}))
         && error.code.as_deref().map_or(true, |code| !code.starts_with("route_")
             || matches!(code, "route_first_content_timeout" | "route_empty_response"))
@@ -538,6 +538,33 @@ mod tests {
             error.retry_forbidden = true;
             assert!(!transient(&error), "explicit stop must retain replay protection");
         }
+    }
+
+    #[test]
+    fn edge_proxy_failures_use_transient_policy_and_count_channel_failures() {
+        use crate::server::config::error_policy::{DeclaredErrorPolicy, ErrorKind, ErrorPolicySnapshot};
+        use crate::server::core::providers::adapter::UpstreamErrorClass;
+
+        for status in 520..=527 {
+            let class = UpstreamErrorClass::Fatal {
+                status, message: "edge proxy failure".into(), upstream_code: None,
+            };
+            let decision = super::super::error_policy::decide_with_declared(
+                &ErrorPolicySnapshot::default(), &DeclaredErrorPolicy::default(),
+                "custom-edge-fixture", "wire-fixture", &class, status,
+                &serde_json::json!({}), false, false,
+            );
+            assert_eq!(decision.kind, ErrorKind::Transient);
+            let mut error = GatewayError::with_status(i32::from(status), "edge proxy failure");
+            error.conversation_class = Some(class);
+            super::super::error_policy::attach(&mut error, &decision);
+            assert!(channel_fault(&error), "HTTP {status} must count a dispatched channel failure");
+            assert!(transient(&error), "HTTP {status} must reach another eligible candidate");
+            error.retry_forbidden = true;
+            assert!(!transient(&error), "an explicit replay stop remains authoritative");
+        }
+        assert!(!channel_fault(&GatewayError::with_status(429, "limited")));
+        assert!(!channel_fault(&GatewayError::with_status(400, "invalid request")));
     }
 
     #[test]

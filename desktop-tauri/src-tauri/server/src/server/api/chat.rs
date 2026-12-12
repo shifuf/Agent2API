@@ -74,13 +74,14 @@ pub async fn chat_completions(
     key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
     let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
     let streaming = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let model = parsed.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
     super::stream_wait::response(
-        Box::pin(chat_completions_inner(state, headers, key_scope, key_identity, key_source, body)),
+        Box::pin(chat_completions_inner(state, headers, key_scope, key_identity, key_source, client_ip, body)),
         streaming,
         crate::server::core::protocol::native::WireProtocol::Chat,
         model,
@@ -98,6 +99,7 @@ async fn chat_completions_inner(
     key_scope: Option<Extension<crate::server::core::key_scope::KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
+    client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
     let scope = key_scope.map(|Extension(scope)| scope);
@@ -105,7 +107,7 @@ async fn chat_completions_inner(
     let started_at = logging::now_ms();
     // 请求来源客户端（UA 识别，见 `core::client`）：在 headers 被 move 进转发层
     // 之前先判好，早失败路径与收尾记账共用同一个值
-    let request_source = pipeline::request_source(&headers, key_identity);
+    let request_source = pipeline::request_source(&headers, key_identity, client_ip);
     // ① body 必须是 JSON 对象（数组/标量/null 都算非法）
     let parsed = serde_json::from_slice::<Value>(&body).ok();
     let Some(mut payload) = parsed.filter(Value::is_object) else {

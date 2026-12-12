@@ -45,6 +45,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Map, Value};
 
+mod retries;
+pub(crate) use retries::RetryUsage;
 mod attempt;
 mod host_defaults;
 mod model_key_source;
@@ -630,6 +632,8 @@ pub struct RequestTelemetry {
     active_attempt: Mutex<Option<ActiveAttempt>>,
     upstream_stream_end: std::sync::atomic::AtomicU8,
     session_recovery_used: Arc<std::sync::atomic::AtomicBool>,
+    request_retries: Arc<Mutex<RetryUsage>>,
+    protocol_failures: Arc<Mutex<retries::ProtocolFailures>>,
     inner: Mutex<TelemetrySnapshot>,
     /// 请求安全状态独立于统计快照；attempt、首响及用量清理均不能替换或解除它。
     replay_guard: Arc<super::replay_guard::ReplayGuard>,
@@ -741,6 +745,8 @@ impl RequestTelemetry {
             active_attempt: Mutex::new(None),
             upstream_stream_end: std::sync::atomic::AtomicU8::new(0),
             session_recovery_used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            request_retries: Arc::new(Mutex::new(RetryUsage::default())),
+            protocol_failures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             inner: Mutex::new(snapshot),
             replay_guard,
             privacy_vault: Arc::new(std::sync::OnceLock::new()),
@@ -791,6 +797,8 @@ impl RequestTelemetry {
     ) -> Arc<Self> {
         let mut telemetry = Self::with_replay_guard(Arc::new(self.replay_guard.parallel_branch()));
         telemetry.session_recovery_used=Arc::clone(&self.session_recovery_used);
+        telemetry.request_retries=Arc::clone(&self.request_retries);
+        telemetry.protocol_failures=Arc::clone(&self.protocol_failures);
         telemetry.privacy_vault=Arc::clone(&self.privacy_vault);
         telemetry.privacy_active=self.privacy_active;
         if let Some(source)=self.model_key_source.get() {let _=telemetry.model_key_source.set(source.clone());}

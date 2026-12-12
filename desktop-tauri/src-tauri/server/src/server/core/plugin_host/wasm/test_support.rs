@@ -196,7 +196,8 @@ impl OfficialCatPaw {
         let account = account["id"].as_str().expect("saved account ID").to_string();
         let entry = api_keys::list().into_iter().find(|entry| entry.name == "official-catpaw-acceptance")
             .unwrap_or_else(|| api_keys::add("official-catpaw-acceptance", None,
-                vec!["catpaw".into()], Vec::new(), Vec::new(), Vec::new(), None, None).expect("save real encrypted model Key"));
+                vec!["catpaw".into()], Vec::new(), Vec::new(), Vec::new(),
+                api_keys::KeyListModes::default(), None, None, None).expect("save real encrypted model Key"));
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {}", entry.key).parse().expect("fixture model Key header"));
         headers.insert("x-session-id", "fixture-catpaw-session".parse().expect("fixture session header"));

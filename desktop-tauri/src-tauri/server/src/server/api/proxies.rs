@@ -194,6 +194,12 @@ fn pool_references(accounts: &[Value]) -> std::collections::HashMap<String, Vec<
         } else {
             Vec::new()
         };
+        let provider = account.get("provider").and_then(Value::as_str).unwrap_or("");
+        let provider_label = if provider.is_empty() {
+            String::new()
+        } else {
+            crate::server::core::providers::label_of(provider)
+        };
         let entry = json!({
             "id": account.get("id").cloned().unwrap_or(Value::Null),
             // 统一展示名优先（与列表接口同一取舍，见上面的说明）
@@ -205,7 +211,7 @@ fn pool_references(accounts: &[Value]) -> std::collections::HashMap<String, Vec<
                 .unwrap_or(Value::Null),
             "enabled": account.get("enabled").cloned().unwrap_or(Value::Bool(true)),
             "provider": account.get("provider").cloned().unwrap_or(Value::Null),
-            "providerLabel": account.get("providerLabel").cloned().unwrap_or(Value::Null),
+            "providerLabel": if provider_label.is_empty() { Value::Null } else { Value::String(provider_label) },
         });
         for proxy_id in ids {
             references.entry(proxy_id).or_default().push(entry.clone());

@@ -2,7 +2,7 @@ import * as React from 'react'
 import { Button, Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@ui'
 import { t } from '../i18n'
 import type { AccountRecord } from './accounts-shared'
-import { createRouteMembers, newRouteId, routeGroupFieldsError, routeModelKey, RoutingGroupForm, RoutingKindSelect, type RoutingGroupFields } from './routing-group-form'
+import { createRouteMembers, newRouteId, normalizeRouteModel, normalizedMatchers, routeGroupFieldsError, routeModelKey, RoutingGroupForm, RoutingKindSelect, type RoutingGroupFields } from './routing-group-form'
 import { RoutingModelPicker } from './routing-model-picker'
 import { RouteIcon } from './routing-ui'
 import type { RouteGroup, RouteKind, RouteModelChoice } from './routing-types'
@@ -22,7 +22,10 @@ export function RoutingCreateDialog({ choices, accounts, reserved, disabled, onC
     if (disabled) return
     const message = routeGroupFieldsError(fields, reserved)
     if (message) { setError(message); return }
-    if (!onCreateGroup({ id: newRouteId(), kind, name: fields.name.trim(), model: fields.model.trim(), description: fields.description.trim(),
+    const ownedBy = (fields.ownedBy || '').trim()
+    const matchers = normalizedMatchers(fields)
+    if (!onCreateGroup({ id: newRouteId(), kind, name: fields.name.trim(), model: normalizeRouteModel(fields.model), description: fields.description.trim(),
+      ...(ownedBy ? { ownedBy } : {}), ...(matchers.length ? { matchers } : {}),
       strategy: 'order', sticky: 'auto', enabled: false, patience: 0, members: createRouteMembers(picked, accounts) })) {
       setError(t('路由数据正在更新，请稍后重试')); return
     }

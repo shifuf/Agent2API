@@ -333,6 +333,29 @@ try {
     assert.equal(await chat(value, 'edge-524-new-session'), 'b', '524 must freeze every Key of A')
   })
 
+  await scenario('edge proxy failures freeze the first two channels and reach the third', async () => {
+    for (const status of [522, 525]) {
+      const value = await warm(`edge-proxy-${status}`)
+      modes.set('a', { status })
+      modes.set('b', { status })
+      const first = calls.length
+      assert.equal(await chat(value), 'c', 'a healthy third channel must answer after both preceding channels fail')
+      assert.deepEqual(sequence(first), ['a', 'a', 'b', 'c'])
+      const afterFirst = await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)
+      assert.equal(afterFirst.entries.find(entry => entry.memberId === 'a')?.failures, 2,
+        `two actual HTTP ${status} failures must freeze every Key of channel A`)
+      const second = calls.length
+      assert.equal(await chat(value, `${value.id}-new-session`), 'c')
+      assert.deepEqual(sequence(second), ['b', 'c'], 'frozen A is skipped while B completes its second failed dispatch')
+      const afterSecond = await ok(`/api/routing/health?model=${encodeURIComponent(value.model)}`)
+      assert.equal(afterSecond.entries.find(entry => entry.memberId === 'b')?.failures, 2)
+      const third = calls.length
+      assert.equal(await chat(value, `${value.id}-third-session`), 'c')
+      assert.deepEqual(sequence(third), ['c'], 'both frozen channels stay excluded from later sessions')
+      modes.clear()
+    }
+  })
+
   await scenario('all account candidates are considered when one channel has eight quota failures', async () => {
     const created = await ok('/api/custom-providers', { name: 'Eight quota accounts', protocol: 'chat_completions',
       baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, keyGroups: [{ id: 'main', name: 'Main',

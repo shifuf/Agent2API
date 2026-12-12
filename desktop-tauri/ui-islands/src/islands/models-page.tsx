@@ -699,7 +699,7 @@ function ModelsPage() {
                       </svg>
                     </span>
                   </TableHead>
-                  <TableHead className='r' data-col='act'>{t('操作')}</TableHead>
+                  <TableHead data-col='act'>{t('操作')}</TableHead>
                 </TableRow></TableHeader>
                 <TableBody id='models'>{tableRows}</TableBody>
               </Table>

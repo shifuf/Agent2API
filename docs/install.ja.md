@@ -175,6 +175,7 @@ http://<サーバーIP>:3065/
 | `AGENT2API_PROXY_API_KEY` | ゲートウェイキーを 1 本事前設定し、「パネルで最初の 1 本を作る」手順を省略 |
 | `AGENT2API_PROXY_HOME` | データディレクトリ |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 管理プレーンがそのポートで待ち受け、メインポートは `/v1/*` のみを提供 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（純粋な内部ネットワーク限定） |
 | `AGENT2API_LOG_FILE` | ログファイルのパス。既定は `{データディレクトリ}/logs/server.log` |
@@ -229,11 +230,15 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 管理者アカウントとパスワードを事前設定（パスワードは平文で指定、起動時に自動でハッシュ化）。未設定ならパネルで登録 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 設定するとパネル（UI + `/api/*`）がそのポートだけで待ち受け、公開側はメインポートのみをマッピングして管理面を内部に留められます（パネルポートはループバックに束縛。`127.0.0.1:3066:3066` のように記述） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（キー未設定でも `/v1` を許可。純粋な内部ネットワーク限定） |
 | `AGENT2API_CAPTCHA_ENABLED` | ログインページの人間確認ウィジェット: 既定 `1`（有効）、`0` で無効 |
+| `TZ` | コンテナのプロセス時刻帯（既定 `Asia/Shanghai`）。レポート／リクエストログの日次区切り、アカウントのウォームアップ、クレジット日報、Key 利用量・レート制限の期間、ログ保持の日次処理がすべてこれに従います。中国以外では `UTC` などを明示してください。変更するとこれらの日次境界がずれます（アップグレード時の挙動変更） |
 | `AGENT2API_SELF_UPDATE` | コンテナ内更新：この fork の既定は `0`。Compose で自分のイメージを取得して更新します。`1` で明示的に有効化する前に、自分の Release ソースを設定してください |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成画像のダウンロード用メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096）。不正 / 範囲外は既定値にフォールバック |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | セッション画像の圧縮結果メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096、扱いは同じ） |
+
+イメージとリポジトリの Compose ファイルは `TZ=Asia/Shanghai` を既定にします。Compose の `.env` ファイルまたは `docker run -e TZ=UTC` で変更できます。Linux でホストのタイムゾーンに従うには、`/etc/localtime:/etc/localtime:ro` を読み取り専用でマウントし、`TZ=:/etc/localtime` を設定します。明示的に指定した名前付き `TZ` はこのマウントより優先されます。更新時に既存のタイムゾーンを維持すると、レポートとログの日次境界を維持できます。
 
 ソフトウェアとプラグインの更新確認・パッケージ取得は、[Agent2API 公式サイト](https://agent2api.dev/downloads) のみを使用します。独自の更新元や GitHub 高速化サービスは使用できず、GitHub トークンも不要です。公式サイトへの接続用プロキシは「更新設定」で選択できます。
 

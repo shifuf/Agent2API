@@ -175,6 +175,7 @@ Both the administrator and the gateway key can be preset with environment variab
 | `AGENT2API_PROXY_API_KEY` | Preset one gateway key, skipping "create the first one in the panel" |
 | `AGENT2API_PROXY_HOME` | Data directory |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Maximum inference request body size in bytes (positive integer, unlimited by default). Larger requests return HTTP 413. |
 | `AGENT2API_PANEL_PORT` | Split the panel onto its own port: the management plane listens there and the main port only serves `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | Set to `1` to turn fail-closed off (private networks only) |
 | `AGENT2API_LOG_FILE` | Log file path, default `{data directory}/logs/server.log` |
@@ -229,11 +230,15 @@ Environment variables (all optional):
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Preset the admin account & password (password in plain text, hashed automatically at startup). Leave unset to register in the panel |
 | `AGENT2API_PANEL_PORT` | Serve the panel (UI + `/api/*`) on its own port; map only the main port publicly to keep the management plane internal (bind the panel port as `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | Maximum inference request body size in bytes (positive integer, unlimited by default). Larger requests return HTTP 413. |
 | `AGENT2API_ALLOW_NO_KEY` | Set to `1` to serve `/v1` without any key — private networks only |
 | `AGENT2API_CAPTCHA_ENABLED` | Login-page human verification widget: `1` enabled (default), `0` disabled |
+| `TZ` | Container process time zone (default `Asia/Shanghai`). Daily report / request-log day boundaries, account warm-up, credit daily report, key usage & limiter windows and log retention all follow it. Outside China set it explicitly (e.g. `UTC`); changing it shifts all those day boundaries |
 | `AGENT2API_SELF_UPDATE` | In-container update entry: this fork defaults to `0`; update by pulling your own image with Compose. Configure your own Release source before explicitly enabling it with `1` |
 | `AGENT2API_IMAGE_CACHE_MB` | Upper bound of the in-memory download cache for generated images (MiB, default `128`, range 8–4096). Invalid or out-of-range values fall back to the default |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Upper bound of the in-memory cache for compressed session images (MiB, default `128`, range 8–4096, same rules) |
+
+The image and repository Compose file default to `TZ=Asia/Shanghai`. Override it through the Compose `.env` file or `docker run -e TZ=UTC`. On Linux, you can follow the host time zone by mounting `/etc/localtime:/etc/localtime:ro` and setting `TZ=:/etc/localtime`. An explicit named `TZ` takes precedence over that mount. Keep the existing time zone when upgrading to preserve report and log day boundaries.
 
 Software and plugin updates check versions and download packages only through the [Agent2API website](https://agent2api.dev/downloads). Custom update sources and GitHub accelerators are no longer supported, and no GitHub token is required. Select an outbound proxy for website access in Update settings.
 

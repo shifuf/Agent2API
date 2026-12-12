@@ -5,18 +5,21 @@ import { createKeyRow, pasteKeyRows, keyGroupPayload, keyModelTargets, applyKeyM
 import { shared, describeError } from './add-account-bridge'
 import { ChannelDialogContent, useChannelPanel } from './channel-dialog'
 import { t } from '../i18n'
+import { ChannelProtocolFields } from './channel-protocol-fields'
 
 export type KeyGroupDraft = {
   id: string; name: string; enabled: boolean; apiKeys: string[]; accountIds: string[]; models: string[]
   keyEntries?: ChannelKeyRow[]
   keys?: SavedKey[]
 }
-type ChannelRecord = { id: string; name?: string; baseUrl?: string; protocol?: string; keyGroups?: KeyGroupDraft[] }
+type ChannelRecord = { id: string; name?: string; baseUrl?: string; protocol?: string; autoDetectProtocol?: boolean; keyGroups?: KeyGroupDraft[] }
 export type ChannelRequest = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<unknown>
 
 const drafts = new Map<string, KeyGroupDraft[]>()
 const candidateDrafts = new Map<string, Record<string, string[]>>()
 const keyChoiceDrafts = new Map<string, Record<string, string>>()
+type ChannelConfigDraft = { protocol: string; autoDetectProtocol: boolean }
+const channelConfigDrafts = new Map<string, ChannelConfigDraft>()
 const emptyGroup = (): KeyGroupDraft => ({ id: globalThis.crypto?.randomUUID?.() || `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`, name: '', enabled: true, apiKeys: [], keyEntries: [createKeyRow()], accountIds: [], models: [] })
 const lines = (value: string): string[] => [...new Set(value.split(/[\n,]+/).map(value => value.trim()).filter(Boolean))]
 
@@ -348,6 +351,14 @@ export function ChannelKeyGroupsDialog({ providerId, onClose, request, onSaved }
   const [error, setError] = React.useState('')
   const [busy, setBusy] = React.useState(false)
   const draftId = `edit-channel-${providerId}`
+  const [config, setConfig] = React.useState<ChannelConfigDraft>(() => channelConfigDrafts.get(draftId) || {
+    protocol: 'chat_completions', autoDetectProtocol: false,
+  })
+  const updateConfig = (patch: Partial<ChannelConfigDraft>) => setConfig(previous => {
+    const next = { ...previous, ...patch }
+    channelConfigDrafts.set(draftId, next)
+    return next
+  })
   React.useEffect(() => {
     let alive = true
     const api = request || shared().wbProviders?.customRequest
@@ -357,6 +368,9 @@ export function ChannelKeyGroupsDialog({ providerId, onClose, request, onSaved }
       const found = (result as {providers?: ChannelRecord[]}).providers?.find(item => item.id === providerId)
       if (!found) throw new Error(t('渠道不存在'))
       setProvider(found)
+      setConfig(channelConfigDrafts.get(draftId) || {
+        protocol: found.protocol || 'chat_completions', autoDetectProtocol: found.autoDetectProtocol === true,
+      })
     }).catch(error => { if (alive) setError(describeError(error)) })
     return () => { alive = false }
   }, [draftId, providerId, request])
@@ -365,13 +379,17 @@ export function ChannelKeyGroupsDialog({ providerId, onClose, request, onSaved }
     try {
       const api = request || shared().wbProviders?.customRequest
       if (!api) throw new Error(t('接口尚未就绪'))
-      await api('POST', '/api/custom-providers/update', {id:providerId,keyGroups:channelGroupsPayload(readChannelGroups(draftId))})
+      await api('POST', '/api/custom-providers/update', {
+        id: providerId, protocol: config.protocol, autoDetectProtocol: config.autoDetectProtocol,
+        keyGroups: channelGroupsPayload(readChannelGroups(draftId)),
+      })
       if (onSaved) await onSaved()
       else {
         await shared().wbProviders?.refreshCustom?.()
         await shared().wbApp?.refresh?.()
       }
       clearChannelGroups(draftId)
+      channelConfigDrafts.delete(draftId)
       onClose()
     } catch(error) { setError(describeError(error)) }
     finally { setBusy(false) }
@@ -387,12 +405,15 @@ export function ChannelKeyGroupsDialog({ providerId, onClose, request, onSaved }
           <div className='add-form'>
             <div className='add-field'><Label htmlFor='edit-channel-name'>{t('名称')}</Label><Input id='edit-channel-name' readOnly value={provider.name || ''} /></div>
             <div className='add-field'><Label htmlFor='edit-channel-base-url'>Base URL</Label><Input id='edit-channel-base-url' readOnly value={provider.baseUrl || ''} /></div>
-            <div className='add-field'><Label htmlFor='edit-channel-protocol'>{t('协议')}</Label><Input id='edit-channel-protocol' readOnly value={provider.protocol || 'chat_completions'} /></div>
+            <div className='add-field'><Label>{t('协议')}</Label><ChannelProtocolFields
+              protocol={config.protocol} autoDetectProtocol={config.autoDetectProtocol} disabled={busy}
+              onProtocol={protocol => updateConfig({ protocol })}
+              onAutoDetectProtocol={autoDetectProtocol => updateConfig({ autoDetectProtocol })} /></div>
           </div>
         </section>
         <section data-channel-section='keys' className='scroll-mt-4'>
           <ChannelKeyGroups draftId={draftId} providerId={providerId} request={request}
-            baseUrl={() => provider.baseUrl || ''} protocol={() => provider.protocol || 'chat_completions'} initial={provider.keyGroups?.map(row => ({...row,apiKeys:[]}))} />
+            baseUrl={() => provider.baseUrl || ''} protocol={() => config.protocol} initial={provider.keyGroups?.map(row => ({...row,apiKeys:[]}))} />
         </section>
       </>}
     </ChannelDialogContent>

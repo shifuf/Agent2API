@@ -87,7 +87,7 @@ pub(super) fn kind(
     if matches!(status, 400 | 413 | 422) || matches!(code, "context_length_exceeded" | "payload_too_large" | "invalid_request_error"
         | "invalid_request" | "invalid_prompt" | "context_window_exceeded" | "model_context_window_exceeded") { return ErrorKind::BadRequest; }
     if status == 429 || matches!(class, UpstreamErrorClass::QuotaLimited { .. }) { return ErrorKind::RateLimit; }
-    if matches!(status, 408 | 500 | 502 | 503 | 504 | 524) { return ErrorKind::Transient; }
+    if matches!(status, 408 | 500 | 502 | 503 | 504 | 520..=527) { return ErrorKind::Transient; }
     if status == 401 { return ErrorKind::Auth; }
     ErrorKind::Unknown
 }

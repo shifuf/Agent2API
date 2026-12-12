@@ -129,7 +129,7 @@ pub fn choices(store: &AccountStore) -> Vec<Value> {
                 "credits": item.get("credits").and_then(Value::as_str),
                 "canonicalModel": identity.canonical_model, "developer": identity.developer,
                 "developerName": identity.developer_name, "family": identity.family,
-                "accountCount": account_count }));
+                "enabled": true, "accountCount": account_count }));
         }
     }
     result
@@ -411,8 +411,9 @@ fn project_catalog_with_vision(group: &RoutingGroup, groups: &BTreeMap<String, R
         result.blocked.push(json!({"id":group.id,"state":"unavailable","reason":"网关 Key 不允许此路由组模型"}));
         return result;
     }
+    let account_refs: Vec<&Value> = accounts.iter().collect();
+    let sorting = super::account_order::sorting_for_routing(&account_refs, crate::server::logging::now_ms());
     let by_id: HashMap<_, _> = accounts.iter().filter_map(|account| routing::account_id(account).map(|id| (id, account))).collect();
-    let sorting = super::account_order::sorting(accounts, crate::server::logging::now_ms());
     let ordered_accounts = super::account_order::ordered_accounts(accounts, &sorting);
     for resolved in resolve_members(group, groups, manifests, &mut result.blocked) {
         let member = &resolved.member;
@@ -516,7 +517,8 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
     let mut ordered: Vec<_> = profiles.groups.values().collect();
     ordered.sort_by_key(|group| profiles.group_order.iter().position(|id| id == &group.id).unwrap_or(usize::MAX));
     let mut hide = HashSet::new();
-    for group in ordered {
+    let mut entries = HashMap::new();
+    for group in &ordered {
         if !group.enabled || group.hidden || !key_scope::allows_routing_group(scope, &group.id, &group.model) { continue; }
         let projection = project_with_groups(group, &profiles.groups, &accounts, &RequestNeeds::default(), scope);
         let mut seen = HashSet::new();
@@ -535,7 +537,8 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
             }
         }
         if data.iter().any(|item| model_id(item).eq_ignore_ascii_case(&group.model)) { continue; }
-        let mut item = json!({ "id": group.model, "name": group.name, "object": "model", "owned_by": "routing-group", "kind": group.kind, "routing_group": true });
+        let owned_by = crate::server::core::models::resolve_owned_by(&group.model, group.owned_by.as_deref(), "routing-group");
+        let mut item = json!({ "id": group.model, "name": group.name, "object": "model", "owned_by": owned_by, "kind": group.kind, "routing_group": true });
         if group.kind.is_image() {
             for (operation, field) in [(providers::images::ImageOperation::Generate, "supports_image_generation"),
                 (providers::images::ImageOperation::Edit, "supports_image_editing")] {
@@ -576,9 +579,21 @@ pub fn append_public(store: &AccountStore, scope: Option<&KeyScope>, data: &mut 
         item["input_modalities"] = json!(modalities);
         item["created"] = 0.into();
         item["is_default"] = false.into();
-        data.push(item);
+        entries.insert(group.id.clone(), item);
     }
     data.retain(|item| !hide.contains(&model_id(item).to_ascii_lowercase()));
+    for group in ordered {
+        let Some(entry) = entries.get(&group.id) else { continue; };
+        for name in std::iter::once(group.model.as_str()).chain(group.exact_aliases()) {
+            if hide.contains(&name.to_ascii_lowercase())
+                || !key_scope::allows_routing_group(scope, &group.id, name)
+                || profiles.group_for_exact_model(name).is_none_or(|selected| selected.id != group.id)
+                || data.iter().any(|item| model_id(item).eq_ignore_ascii_case(name)) { continue; }
+            let mut item = entry.clone();
+            item["id"] = name.into();
+            data.push(item);
+        }
+    }
 }
 
 #[cfg(test)]

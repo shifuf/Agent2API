@@ -1,6 +1,7 @@
 .routing-page-bar { display: flex; align-items: center; gap: 12px; flex: none; flex-wrap: wrap; }
 .routing-page-policy { color: var(--text-3); font-size: 12px; }
 .routing-page-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.routing-upstream-panel { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
 .routing-replay-layout { display: grid; grid-template-columns: 308px minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; overflow: hidden;
   border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
 .routing-request-rail { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--hairline); background: var(--surface); }

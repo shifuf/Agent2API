@@ -5,18 +5,20 @@ import { displayNameOf, providerOf } from './accounts-domain'
 import type { AccountRecord, AccountSorting } from './accounts-shared'
 import { RouteIcon } from './routing-ui'
 import type { RouteGroup, RouteKind, RouteMember, RouteModelChoice } from './routing-types'
-import { accountCanRouteModel, createRouteMembers, newRouteId, routeGroupFieldsError, routeModelKey, RoutingGroupForm, ROUTING_MEMBER_LIMIT, type RoutingGroupFields } from './routing-group-form'
+import { accountCanRouteModel, createRouteMembers, newRouteId, normalizeRouteModel, normalizedMatchers, routeGroupFieldsError, routeModelKey, RoutingGroupForm, ROUTING_MEMBER_LIMIT, type RoutingGroupFields } from './routing-group-form'
 import { RoutingModelPicker } from './routing-model-picker'
 
 export function RoutingGroupDialog({ group, reserved, onSave, onClose }: {
   group: RouteGroup; reserved: RouteGroup[]; onSave(group: RouteGroup): void; onClose(): void
 }) {
-  const [fields, setFields] = React.useState<RoutingGroupFields>({ name: group.name, model: group.model, description: group.description })
+  const [fields, setFields] = React.useState<RoutingGroupFields>({ name: group.name, model: group.model, description: group.description, ownedBy: group.ownedBy || '', matchers: group.matchers || [] })
   const [error, setError] = React.useState('')
   const save = () => {
     const message = routeGroupFieldsError(fields, reserved, group.id)
     if (message) { setError(message); return }
-    onSave({ ...group, name: fields.name.trim(), model: fields.model.trim(), description: fields.description.trim() })
+    const ownedBy = (fields.ownedBy || '').trim()
+    const matchers = normalizedMatchers(fields)
+    onSave({ ...group, name: fields.name.trim(), model: normalizeRouteModel(fields.model), description: fields.description.trim(), ownedBy: ownedBy || undefined, matchers: matchers.length ? matchers : undefined })
     onClose()
   }
   return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className='w-[min(600px,calc(100vw-40px))]'>

@@ -394,9 +394,9 @@ pub fn is_reserved(key: &str) -> bool {
 /// `requests` 增加 `downstream_request_id` 与 `upstream_request_id` 两列：前者来自
 /// 客户端请求头（x-request-id / cf-ray），后者来自上游响应头；都保留来源头名，
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
-// Fork v47 contains the pricing/permissions bridge. Upstream v47/v48 contain
-// task CAPTCHA and report indexes. v49 completes both migration histories.
-pub const SCHEMA_VERSION: i64 = 49;
+// Fork v47/v49 retain their pricing/permissions bridge. Upstream v49-v51 add
+// independent clear flags, client IP, and report indexes. v52 joins both histories.
+pub const SCHEMA_VERSION: i64 = 52;
 
 #[path = "schema_local_direct_v36.rs"]
 mod local_direct_v36;
@@ -1101,6 +1101,9 @@ fn apply_upstream_version(conn: &Connection, version: i64) -> rusqlite::Result<(
         46 => return v46_upgrade_request_ids(conn),
         47 => return v47_upgrade_task_plugins_captcha(conn),
         48 => include_str!("schema_summary_speed_index.sql"),
+        49 => return v49_upgrade_request_clear_flags(conn),
+        50 => return v50_upgrade_request_client_ip(conn),
+        51 => return v51_upgrade_report_perf(conn),
         _ => return Ok(()),
     };
     conn.execute_batch(&sql.replace("IF NOT EXISTS ", ""))
@@ -1254,8 +1257,83 @@ fn apply_version(
             v47_upgrade_task_plugins_captcha(conn)?;
             conn.execute_batch(include_str!("schema_summary_speed_index.sql"))
         },
+        50 => {
+            v49_upgrade_request_clear_flags(conn)?;
+            v50_upgrade_request_client_ip(conn)
+        },
+        51 => v51_upgrade_report_perf(conn),
+        52 => {
+            if !has_column(conn, "requests", "pricing_evidence")? {
+                unify_lineages(conn, true)?;
+            }
+            for (table, column) in [("request_daily", "cost_cny"), ("request_daily", "priced_requests"),
+                ("request_daily", "auxiliary_requests"), ("task_plugins", "network_grants_json")] {
+                if !has_column(conn, table, column)? {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            }
+            v47_upgrade_task_plugins_captcha(conn)?;
+            v49_upgrade_request_clear_flags(conn)?;
+            v50_upgrade_request_client_ip(conn)?;
+            v51_upgrade_report_perf(conn)
+        },
         _ => Ok(()),
     }
+}
+
+/// 版本 51：为 `request_daily` 补齐 `client_ip_stats` 列并升级 `idx_requests_summary` 覆盖索引。
+fn v51_upgrade_report_perf(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('request_daily') WHERE name = 'client_ip_stats'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE request_daily ADD COLUMN client_ip_stats TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    conn.execute_batch(include_str!("schema_v51_report_perf.sql"))
+}
+
+/// 版本 50：为 `requests` 补齐 `client_ip` 列，记录直连客户端 IP（用于日志与报表排查）。
+fn v50_upgrade_request_client_ip(conn: &Connection) -> rusqlite::Result<()> {
+    let has_col: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'client_ip'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_col == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN client_ip TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    Ok(())
+}
+
+/// 版本 49：为 `requests` 增加 `log_cleared` 与 `stats_cleared` 列，支持请求日志与报表独立清理。
+fn v49_upgrade_request_clear_flags(conn: &Connection) -> rusqlite::Result<()> {
+    let has_log_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'log_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_log_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN log_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let has_stats_cleared: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('requests') WHERE name = 'stats_cleared'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_stats_cleared == 0 {
+        conn.execute_batch(
+            "ALTER TABLE requests ADD COLUMN stats_cleared INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 /// 版本 46：为 `requests` 补齐上下游 request id 两列（请求日志的请求 ID 列与详情）。
@@ -1569,6 +1647,54 @@ mod version_24_upgrades {
                 ("maintenance_runs", "id"), ("model_usage_recency", "model"),
             ] {
                 assert!(has_column(&conn, table, column).unwrap(), "{version}/{upstream}: {table}.{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn fork_47_and_49_and_upstream_49_to_51_join_without_losing_data() {
+        for (version, upstream) in [(47, false), (49, false), (49, true), (50, true), (51, true)] {
+            let conn = if upstream {
+                let conn = before(24);
+                for step in 25..=version {
+                    apply_upstream_version(&conn, step).unwrap();
+                }
+                conn
+            } else {
+                let conn = before(29);
+                unify_lineages(&conn, false).unwrap();
+                for step in 38..=version {
+                    apply_version(&conn, step, &mut 0).unwrap();
+                }
+                conn
+            };
+            conn.pragma_update(None, "user_version", version).unwrap();
+            conn.execute("INSERT INTO accounts(id,provider,priority,data) VALUES('account','relay',0,'enc1:unchanged')", []).unwrap();
+            conn.execute("INSERT INTO requests(id,ts,model,credit,cost_usd) VALUES('history',123,'Source/Case',4.25,2)", []).unwrap();
+            conn.execute("INSERT INTO task_plugins(id,name,created_at,updated_at) VALUES('task','Task',1,1)", []).unwrap();
+            if !upstream {
+                conn.execute("UPDATE requests SET pricing_evidence='{\"quote\":{\"fx\":{\"rate\":7.25}}}'", []).unwrap();
+                conn.execute("UPDATE task_plugins SET network_grants_json='{\"relay\":true}'", []).unwrap();
+                conn.execute("INSERT INTO request_daily(date,cost_cny,priced_requests,auxiliary_requests) VALUES('2026-12-12',14.5,1,1)", []).unwrap();
+            }
+            migrate(&conn).unwrap();
+            let snapshot = objects(&conn);
+            migrate(&conn).unwrap();
+            assert_eq!(objects(&conn), snapshot);
+            assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+            assert_eq!(conn.query_row("SELECT data FROM accounts WHERE id='account'", [], |row| row.get::<_, String>(0)).unwrap(), "enc1:unchanged");
+            assert_eq!(conn.query_row("SELECT model,credit,cost_usd FROM requests WHERE id='history'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?))).unwrap(), ("Source/Case".to_string(), 4.25, 2.0));
+            for (table, column) in [("requests", "pricing_evidence"), ("requests", "log_cleared"),
+                ("requests", "stats_cleared"), ("requests", "client_ip"), ("request_daily", "client_ip_stats"),
+                ("request_daily", "cost_cny"), ("request_daily", "priced_requests"),
+                ("request_daily", "auxiliary_requests"), ("task_plugins", "network_grants_json"),
+                ("task_plugins", "captcha_allowed")] {
+                assert!(has_column(&conn, table, column).unwrap(), "{version}/{upstream}: {table}.{column}");
+            }
+            if !upstream {
+                assert_eq!(conn.query_row("SELECT network_grants_json FROM task_plugins WHERE id='task'", [], |row| row.get::<_, String>(0)).unwrap(), "{\"relay\":true}");
+                assert_eq!(conn.query_row("SELECT cost_cny,priced_requests,auxiliary_requests FROM request_daily", [], |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))).unwrap(), (14.5, 1, 1));
+                assert!(conn.query_row("SELECT pricing_evidence FROM requests WHERE id='history'", [], |row| row.get::<_, String>(0)).unwrap().contains("7.25"));
             }
         }
     }

@@ -144,6 +144,7 @@ pub(crate) struct RetryBudget {
     /// 全局基线还剩几次（兼容既有断言；规则覆盖请用 `remaining_for`）
     pub(crate) remaining: usize,
     used_count: usize,
+    shared_usage: Option<std::sync::Arc<std::sync::Mutex<super::usage::RetryUsage>>>,
     wait_budget_ms: u64,
     wait_used_ms: u64,
     wait_remaining_ms: u64,
@@ -162,6 +163,7 @@ impl RetryBudget {
             total,
             remaining: total,
             used_count: 0,
+            shared_usage: None,
             wait_budget_ms,
             wait_used_ms: 0,
             wait_remaining_ms: wait_budget_ms,
@@ -179,6 +181,7 @@ impl RetryBudget {
             total,
             remaining: total,
             used_count: 0,
+            shared_usage: None,
             wait_budget_ms,
             wait_used_ms: 0,
             wait_remaining_ms: wait_budget_ms,
@@ -194,6 +197,7 @@ impl RetryBudget {
             total: 0,
             remaining: 0,
             used_count: 0,
+            shared_usage: None,
             wait_budget_ms: 0,
             wait_used_ms: 0,
             wait_remaining_ms: 0,
@@ -202,6 +206,43 @@ impl RetryBudget {
             policy,
             model: String::new(),
         }
+    }
+
+    pub(crate) fn bind_usage(&mut self, usage: std::sync::Arc<std::sync::Mutex<super::usage::RetryUsage>>) {
+        self.shared_usage = Some(usage);
+        let current = self.usage();
+        self.sync_usage(&current);
+    }
+
+    fn usage(&self) -> super::usage::RetryUsage {
+        self.shared_usage.as_ref().map(|shared| shared.lock().map(|usage| usage.clone())
+            .unwrap_or(super::usage::RetryUsage { used_count: usize::MAX, wait_used_ms: u64::MAX }))
+            .unwrap_or(super::usage::RetryUsage { used_count: self.used_count, wait_used_ms: self.wait_used_ms })
+    }
+
+    fn sync_usage(&mut self, usage: &super::usage::RetryUsage) {
+        self.used_count = usage.used_count;
+        self.wait_used_ms = usage.wait_used_ms;
+        self.remaining = self.total.saturating_sub(usage.used_count);
+        self.wait_remaining_ms = self.wait_budget_ms.saturating_sub(usage.wait_used_ms);
+    }
+
+    fn take_usage(&mut self, limit: usize, wait_limit: u64, delay_ms: u64) -> bool {
+        let shared = self.shared_usage.clone();
+        let mut guard = match shared.as_ref().map(|shared| shared.lock()).transpose() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        let mut usage = guard.as_ref().map(|usage| (**usage).clone()).unwrap_or_else(|| self.usage());
+        if usage.used_count >= limit || usage.wait_used_ms.saturating_add(delay_ms) > wait_limit {
+            self.sync_usage(&usage);
+            return false;
+        }
+        usage.used_count += 1;
+        usage.wait_used_ms = usage.wait_used_ms.saturating_add(delay_ms);
+        if let Some(shared) = guard.as_mut() { **shared = usage.clone(); }
+        self.sync_usage(&usage);
+        true
     }
 
     pub(super) fn limit_for(&self, decision: &super::error_policy::ErrorDecision) -> usize {
@@ -216,7 +257,7 @@ impl RetryBudget {
     }
 
     pub(super) fn remaining_for(&self, decision: &super::error_policy::ErrorDecision) -> usize {
-        self.limit_for(decision).saturating_sub(self.used_count)
+        self.limit_for(decision).saturating_sub(self.usage().used_count)
     }
 
     fn effective_wait_budget_for(&self, decision: &super::error_policy::ErrorDecision) -> u64 {
@@ -231,19 +272,13 @@ impl RetryBudget {
     }
 
     pub(super) fn can_wait_for(&self, decision: &super::error_policy::ErrorDecision, delay_ms: u64) -> bool {
-        self.ordinary_resends && self.used_count < self.limit_for(decision)
-            && self.wait_used_ms.saturating_add(delay_ms) <= self.effective_wait_budget_for(decision)
+        let usage = self.usage();
+        self.ordinary_resends && usage.used_count < self.limit_for(decision)
+            && usage.wait_used_ms.saturating_add(delay_ms) <= self.effective_wait_budget_for(decision)
     }
 
     pub(super) fn take_retry_for(&mut self, decision: &super::error_policy::ErrorDecision, delay_ms: u64) -> bool {
-        if !self.can_wait_for(decision, delay_ms) {
-            return false;
-        }
-        self.used_count += 1;
-        self.wait_used_ms = self.wait_used_ms.saturating_add(delay_ms);
-        self.remaining = self.total.saturating_sub(self.used_count);
-        self.wait_remaining_ms = self.wait_budget_ms.saturating_sub(self.wait_used_ms);
-        true
+        self.ordinary_resends && self.take_usage(self.limit_for(decision), self.effective_wait_budget_for(decision), delay_ms)
     }
 
     pub(crate) fn without_ordinary_resends(policy: std::sync::Arc<config::error_policy::ErrorPolicySnapshot>) -> Self {
@@ -253,28 +288,27 @@ impl RetryBudget {
     }
 
     pub(crate) fn take_recovery(&mut self, delay_ms: u64) -> bool {
-        if !self.can_recover(delay_ms) { return false; }
-        self.used_count += 1;
-        self.wait_used_ms = self.wait_used_ms.saturating_add(delay_ms);
-        self.remaining = self.total.saturating_sub(self.used_count);
-        self.wait_remaining_ms = self.wait_budget_ms.saturating_sub(self.wait_used_ms);
-        true
+        self.take_usage(self.total, self.wait_budget_ms, delay_ms)
+    }
+
+    pub(crate) fn take_protocol_retry(&mut self, provider: &str, error: &GatewayError) -> Option<u64> {
+        if error.retry_forbidden { return None; }
+        let decision = super::error_policy::for_error_with(
+            &self.policy, provider, &self.model, error, false,
+        );
+        if decision.hard_stop || !decision.switches() { return None; }
+        let delay = decision.retry_delay(0);
+        self.take_usage(self.limit_for(&decision), self.effective_wait_budget_for(&decision), delay).then_some(delay)
     }
 
     #[allow(dead_code)]
     pub(crate) fn take_retry(&mut self, delay_ms: u64) -> bool {
-        if !self.ordinary_resends { return false; }
-        if self.remaining == 0 || delay_ms > self.wait_remaining_ms { return false; }
-        self.used_count += 1;
-        self.wait_used_ms = self.wait_used_ms.saturating_add(delay_ms);
-        self.remaining = self.total.saturating_sub(self.used_count);
-        self.wait_remaining_ms = self.wait_budget_ms.saturating_sub(self.wait_used_ms);
-        true
+        self.ordinary_resends && self.take_usage(self.total, self.wait_budget_ms, delay_ms)
     }
 
     /// 已经用掉几次（适配器要这个来写文案）
     pub(super) fn used(&self) -> usize {
-        self.used_count
+        self.usage().used_count
     }
 
     pub(crate) fn can_wait(&self, delay_ms: u64) -> bool {
@@ -282,7 +316,8 @@ impl RetryBudget {
     }
 
     pub(crate) fn can_recover(&self, delay_ms: u64) -> bool {
-        self.remaining > 0 && delay_ms <= self.wait_remaining_ms
+        let usage = self.usage();
+        usage.used_count < self.total && usage.wait_used_ms.saturating_add(delay_ms) <= self.wait_budget_ms
     }
 }
 
@@ -752,6 +787,7 @@ pub(super) async fn forward_with_providers(
     // Only the no-switch boundary uses this request-wide exact-account resend
     // budget. The normal candidate queue keeps its own shared switch budget.
     let mut same_account_budget = RetryBudget::from_snapshot(ctx.error_policy.clone());
+    same_account_budget.bind_usage(ctx.telemetry.retry_usage());
     let max_rounds = if sticky_faults {
         // Quota failures exclude accounts without freezing their channel. Count
         // candidates so a large account pool cannot exhaust the outer budget
@@ -814,6 +850,8 @@ pub(super) async fn forward_with_providers(
                     Some(candidate_started.elapsed().as_secs_f64() * 1000.0), held_slot, client_stream, Some(completion)).await;
             }
             Err(mut error) => {
+                ctx.telemetry.record_protocol_error(snapshot.provider.as_deref().unwrap_or(""),
+                    &snapshot.account_id, &snapshot.upstream_model, &snapshot.upstream_protocol, &error, false);
                 connections.rebind(None);
                 if ctx.telemetry.cancel_token().is_some_and(|token| token.is_cancelled()) { return Err(error); }
                 // Preserve the original failure and its channel-health accounting.
@@ -839,6 +877,8 @@ pub(super) async fn forward_with_providers(
                                 error.routing_retry_same_account = true;
                             }
                             if error.routing_retry_same_account {
+                                if ctx.telemetry.previous_protocol_error(snapshot.provider.as_deref().unwrap_or(""),
+                                    &snapshot.account_id, &snapshot.upstream_model).is_some() { return Err(error); }
                                 if failure.frozen_until.is_some() || !error.routing_error.as_ref().is_some_and(|decision| decision.retries()) {
                                     return Err(error);
                                 }
@@ -1093,6 +1133,7 @@ async fn attempt_queue(
     // 结果是「能换几个账号」根本没人管 —— 某家囤了 9 个账号时一次请求会一路
     // 试到第 10 个，而用户填的那个数字要等跨家才生效。
     let mut budget = RetryBudget::from_snapshot(ctx.error_policy.clone());
+    budget.bind_usage(ctx.telemetry.retry_usage());
     if ctx.routing.sticky_faults() { budget.ordinary_resends = false; }
     // All allowed candidate switches share this queue's budget. If no eligible
     // next remains, channel faults return to the outer two-failure/wait loop.
@@ -1494,6 +1535,7 @@ async fn attempt_queue(
         // **不算一次新尝试**（口径见 TelemetrySnapshot::attempts 的说明），
         // 若在循环里起头就会多出几条「同名同账号」的重复项。
         ctx.telemetry.note_attempt_started(provider_id, &attempt_account);
+        ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
         // 代理回退提示：选路时记下的「代理不可用、本次直连」跟着这一轮走
         // （改造前它是一行运行日志，见 `with_proxy_notice`）
         if let Some(notice) = target.proxy_notice.as_deref() {
@@ -1558,9 +1600,23 @@ async fn attempt_queue(
                             return Err(error);
                         }
                     };
-                    let requested = model_of(ctx.body);
-                    let wire = crate::server::core::providers::catalog::wire_target_for_provider(&requested, provider_id, target.account.as_ref());
-                    if ctx.direct_model.is_none() && target.account.as_ref().and_then(crate::server::core::routing_groups::candidate_model).is_none() {
+                    if ctx.direct_model.is_none() {
+                        let requested = model_of(ctx.body);
+                        let candidate = target
+                            .account
+                            .as_ref()
+                            .and_then(crate::server::core::routing_groups::candidate_model);
+                        let wire = match candidate {
+                            Some(model) => crate::server::core::providers::catalog::direct_wire_target_for_provider(
+                                model,
+                                provider_id,
+                            ),
+                            None => crate::server::core::providers::catalog::wire_target_for_provider(
+                                &requested,
+                                provider_id,
+                                target.account.as_ref(),
+                            ),
+                        };
                         prepared.wire_model = wire.model;
                         prepared.body.to_mut()["model"] = json!(prepared.wire_model);
                         prepared.wire_reasoning = super::payload::apply_reasoning(
@@ -2522,6 +2578,7 @@ pub(super) async fn attempt_custom(
     budget: &mut RetryBudget,
     defer_success_cleanup: bool,
 ) -> Result<ForwardOutcome, GatewayError> {
+    budget.bind_usage(ctx.telemetry.retry_usage());
     if ctx.telemetry.replay_guard().blocked() { return Err(super::replay_guard::blocked_error()); }
     let provider_id = target.provider.clone();
     // 旁路记账：本 provider + 本账号是这一轮的实际承载者（attempts +1）。
@@ -2536,6 +2593,7 @@ pub(super) async fn attempt_custom(
         .note_attempt(target.account_id.as_deref(), &attempt_account, &provider_id);
     ctx.telemetry
         .note_attempt_started(&provider_id, &attempt_account);
+    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
     if let Some(notice) = target.proxy_notice.as_deref() {
         ctx.telemetry.note_attempt_notice(notice);
     }
@@ -2608,6 +2666,10 @@ pub(super) async fn attempt_custom(
         let direct_model = ctx.direct_model.as_ref().map(|_| model_of(ctx.body));
         let route_model = direct_model.as_deref()
             .or_else(|| ctx.routing.group.as_ref().map(|group| group.model.as_str()));
+        let specialized_route_model = direct_model.as_deref()
+            .or_else(|| ctx.routing.group.as_ref().map(|_| send.wire_model.as_str()));
+        let specialized_body = if ctx.routing.group.is_some() { ctx.body } else { send.body.as_ref() };
+        let inherit_default_reasoning = ctx.direct_model.is_none() && ctx.routing.group.is_some();
         let attempt = if let Some(operation) = ctx.images {
             Box::pin(custom_forward::forward_images(
                 &service.store,
@@ -2626,8 +2688,8 @@ pub(super) async fn attempt_custom(
                 &service.store,
                 &provider_id,
                 target.account_id.as_deref().unwrap_or(""),
-                &send.body,
-                route_model,
+                specialized_body,
+                specialized_route_model,
                 proxy.clone(),
                 system_proxy_when_unset,
                 ctx.telemetry,
@@ -2638,8 +2700,8 @@ pub(super) async fn attempt_custom(
                 &service.store,
                 &provider_id,
                 target.account_id.as_deref().unwrap_or(""),
-                &send.body,
-                route_model,
+                specialized_body,
+                specialized_route_model,
                 proxy.clone(),
                 system_proxy_when_unset,
                 ctx.telemetry,
@@ -2650,9 +2712,9 @@ pub(super) async fn attempt_custom(
                 &service.store,
                 &provider_id,
                 target.account_id.as_deref().unwrap_or(""),
-                &send.body,
+                specialized_body,
                 decision_protocol,
-                route_model,
+                specialized_route_model,
                 proxy.clone(),
                 system_proxy_when_unset,
                 ctx.telemetry,
@@ -2668,6 +2730,7 @@ pub(super) async fn attempt_custom(
                 ctx.client_headers,
                 route_model,
                 ctx.routing.source_test.is_some(),
+                inherit_default_reasoning,
                 proxy.clone(),
                 system_proxy_when_unset,
                 ctx.stream,
@@ -2722,7 +2785,10 @@ pub(super) async fn attempt_custom(
                 }
                 // 换出口重发（同一账号、同一条尝试明细：明细里追加一条内部重试，
                 // 与「动作 0 换提示词重试」同一记账形态，见 `note_attempt_retry`）。
-                if rotate_left > 0 && error.is_quota_limit() && decision.retries() && budget.can_wait_for(&decision, decision.retry_delay(0)) {
+                if rotate_left > 0 && error.is_quota_limit() && decision.retries()
+                    && ctx.telemetry.previous_protocol_error(&provider_id,
+                        target.account_id.as_deref().unwrap_or(""), &ctx.telemetry.snapshot().upstream_model).is_none()
+                    && budget.can_wait_for(&decision, decision.retry_delay(0)) {
                     if let Some(account_id) = target.account_id.as_deref() {
                         let store = service.store.clone();
                         let account_id = account_id.to_string();
@@ -2764,7 +2830,8 @@ pub(super) async fn attempt_custom(
                         }
                     }
                 }
-                if decision.retries() {
+                if decision.retries() && ctx.telemetry.previous_protocol_error(&provider_id,
+                    target.account_id.as_deref().unwrap_or(""), &ctx.telemetry.snapshot().upstream_model).is_none() {
                     let delay = decision.retry_delay(0);
                     if budget.take_retry_for(&decision, delay) {
                         ctx.telemetry.note_attempt_retry("按统一错误规则在原账号重发", Some(i64::from(error.status_code)), delay);
@@ -2902,6 +2969,7 @@ pub(super) async fn attempt_stateful(
     // 所以一轮就是一条明细，链路至多一项（`provider_loop` 的 `'accounts` 循环
     // 仍可能在外层顺延到下一个账号，那会走本函数第二次调用）。
     ctx.telemetry.note_attempt_started(provider_id, &attempt_account);
+    ctx.telemetry.note_attempt_proxy(target.proxy.as_ref());
     ctx.telemetry.note_upstream_model(wire_model);
     ctx.telemetry.note_upstream_reasoning(send.wire_reasoning.clone());
     if let Some(notice) = target.proxy_notice.as_deref() {

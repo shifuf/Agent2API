@@ -24,10 +24,11 @@ export type RoutingRule = { use: string; more?: string[]; useEffort?: string; to
 export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[];
   group?: string; accountScope?: RouteProviderScope; accountOrderMode?: RouteAccountOrderMode; weight?: number; effort?: string; levels?: string[]; fast?: boolean }
 export type RouteKind = 'chat' | 'image' | 'embedding' | 'rerank' | 'decision'
-export type RouteGroup = { id: string; name: string; model: string; kind?: RouteKind; priority?: string; description: string; strategy: string; sticky: string; members: RouteMember[];
+export type RouteModelMatcher = { mode: 'exact' | 'prefix' | 'suffix' | 'contains'; pattern: string }
+export type RouteGroup = { id: string; name: string; model: string; kind?: RouteKind; priority?: string; description: string; ownedBy?: string; matchers?: RouteModelMatcher[]; strategy: string; sticky: string; members: RouteMember[];
   enabled?: boolean; auto?: boolean; hidden?: boolean; match?: string[]; pick?: string; sink?: boolean | null; firstToken?: number; patience?: number;
   rules?: RoutingRule[]; classifier?: string; classifierTimeout?: number; effort?: string; context?: number; levels?: string[]; family?: string; unlists?: boolean }
-export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; kind?: RouteKind; accountCount: number;
+export type RouteModelChoice = { provider: string; providerLabel: string; model: string; name: string; kind?: RouteKind; accountCount: number; enabled?: boolean;
   credits?: string | null;
   developer?: string; developerName?: string; family?: string; canonicalModel?: string; displayName?: string;
   capabilities: { supportsToolCall?: boolean | null; supportsImages?: boolean | null; supportsVideo?: boolean | null; supportsReasoning?: boolean | null; maxInputTokens?: number | null; maxOutputTokens?: number | null } }
@@ -104,6 +105,7 @@ export type RouteSettings = {
   routingBreakerThreshold: number
   routingBreakerTimeoutSeconds: number
   routingBreakerSuccessThreshold: number
+  providerPrefixedModels?: boolean
 }
 export type RoutingWorkspace = {
   model: string | null

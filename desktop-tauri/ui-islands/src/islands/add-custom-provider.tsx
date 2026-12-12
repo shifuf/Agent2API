@@ -32,12 +32,6 @@ import {
   FieldLabel,
   Input,
   Label,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  SegmentedControl,
 } from '@ui'
 
 import {
@@ -65,6 +59,7 @@ import { DuplicateProviderDialog } from './add-provider-duplicate-dialog'
 import { presetOfProvider, sameProviderEndpoint } from './add-provider-metadata'
 import { t } from '../i18n'
 import { ChannelKeyGroups, ChannelKeyGroupsDialog, clearChannelGroups, readChannelGroups, channelGroupsPayload, type KeyGroupDraft } from './channel-key-groups'
+import { ChannelProtocolFields } from './channel-protocol-fields'
 
 /** 展示名长度上限（与后端 custom_providers::MAX_NAME_CHARS 一致，前端先挡一次） */
 const MAX_NAME_CHARS = 64
@@ -93,6 +88,7 @@ const FALLBACK_PROTOCOLS = [
 ]
 
 const PROTOCOL_ID = 'custom-protocol-select'
+const AUTO_DETECT_PROTOCOL_ID = 'custom-auto-detect-protocol'
 const NAME_ID = 'custom-name-input'
 const BASEURL_ID = 'custom-baseurl-input'
 const APIKEY_ID = 'custom-apikey-input'
@@ -108,7 +104,7 @@ export const REMOVE_BUTTON_ID = 'custom-existing-remove'
 /** 提交互斥锁：弹窗内的提交不占用账号列表的 busy 锁（与内置家的 addBusy 同一取向） */
 let submitBusy = false
 let activeCreatePreset: string | undefined
-const createFieldDrafts = new Map<string, { name: string; baseUrl: string; protocol: string; noAuth: boolean }>()
+const createFieldDrafts = new Map<string, { name: string; baseUrl: string; protocol: string; autoDetectProtocol: boolean; noAuth: boolean }>()
 const createDraftId = (presetKey: string) => `create-channel:${presetKey || 'custom'}`
 
 /** 新建自定义提供商的请求头/请求体草稿（供 CustomProviderBlock 与底部 CustomFootActions 同步读取） */
@@ -330,6 +326,7 @@ export function CustomProviderBlock({
 }): React.ReactElement {
   const options = protocolOptions()
   const [protocol, setProtocol] = React.useState(() => readField(PROTOCOL_ID) || options[0].value)
+  const [autoDetectProtocol, setAutoDetectProtocol] = React.useState(() => readField(AUTO_DETECT_PROTOCOL_ID) === 'true')
   /** 预置家给的 Base URL 备注（用户一改协议就失效，回到按协议算的那句） */
   const [baseHintOverride, setBaseHintOverride] = React.useState('')
   /** 预置家给的 Base URL 占位提示（自建面板没有固定地址：`https://你的站点/…`） */
@@ -357,7 +354,7 @@ export function CustomProviderBlock({
     const restoreDraft = activeCreatePreset === presetKey
     if (!restoreDraft && activeCreatePreset !== undefined) {
       createFieldDrafts.set(activeCreatePreset, { name: readField(NAME_ID), baseUrl: readField(BASEURL_ID),
-        protocol: readField(PROTOCOL_ID) || options[0].value, noAuth: readNoAuthDraft(NOAUTH_ID) })
+        protocol: readField(PROTOCOL_ID) || options[0].value, autoDetectProtocol: readField(AUTO_DETECT_PROTOCOL_ID) === 'true', noAuth: readNoAuthDraft(NOAUTH_ID) })
     }
     if (!restoreDraft && activeCreatePreset !== undefined) createPayloadDrafts.set(activeCreatePreset, createPayloadDraft)
     activeCreatePreset = presetKey
@@ -367,6 +364,8 @@ export function CustomProviderBlock({
       setDraftValue(BASEURL_ID, previous?.baseUrl ?? preset?.baseUrl ?? '')
       setProtocol(previous?.protocol || preset?.protocol || options[0].value)
       setDraftValue(PROTOCOL_ID, previous?.protocol || preset?.protocol || options[0].value)
+      setAutoDetectProtocol(previous?.autoDetectProtocol ?? false)
+      setDraftValue(AUTO_DETECT_PROTOCOL_ID, String(previous?.autoDetectProtocol ?? false))
       setNoAuth(previous?.noAuth ?? presetNoAuth)
       writeNoAuthDraft(NOAUTH_ID, previous?.noAuth ?? presetNoAuth)
       const payload = createPayloadDrafts.get(presetKey) || { headers: headersRecordToRows(preset?.quirks?.headers), extraBodyText: '', extraBodyMode: 'default' as ExtraBodyMode }
@@ -441,21 +440,21 @@ export function CustomProviderBlock({
               : t('1~64 个字符，账号列表里按它分组显示')}</span>
           </div>
           <div className='add-field'>
-            <Label htmlFor={PROTOCOL_ID}>{t('协议')}</Label>
+            <Label>{t('协议')}</Label>
             {/* 协议换了下方的 Base URL 提示跟着换，因此这里受控 */}
-            <SegmentedControl
-              aria-label={t('协议')}
-              value={protocol} className='channel-protocol-tabs'
-              onValueChange={next => {
-                const value = String(next)
+            <ChannelProtocolFields protocol={protocol} autoDetectProtocol={autoDetectProtocol}
+              onProtocol={value => {
                 setProtocol(value)
                 setDraftValue(PROTOCOL_ID, value)
                 setBaseHintOverride('')
               }}
-              options={options.map(item => ({ value: item.value, label: item.value === 'chat_completions' ? t('OpenAI 兼容')
-                : item.value === 'responses' ? 'OpenAI Responses' : item.value === 'anthropic' ? t('Anthropic 兼容') : item.label }))}
+              onAutoDetectProtocol={value => {
+                setAutoDetectProtocol(value)
+                setDraftValue(AUTO_DETECT_PROTOCOL_ID, String(value))
+              }}
             />
             <input id={PROTOCOL_ID} type='hidden' value={protocol} readOnly />
+            <input id={AUTO_DETECT_PROTOCOL_ID} type='hidden' value={String(autoDetectProtocol)} readOnly />
           </div>
           <div className='add-field'>
             <Label htmlFor={BASEURL_ID}>
@@ -669,7 +668,9 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       toast(t('该提供商已不存在或地址已变更，请重新选择'), 'err')
       return
     }
-    const payload: Record<string, unknown> = target ? { provider: target.id } : { name, protocol, baseUrl }
+    const payload: Record<string, unknown> = target ? { provider: target.id } : {
+      name, protocol, baseUrl, autoDetectProtocol: readField(AUTO_DETECT_PROTOCOL_ID) === 'true',
+    }
     // 预置家的上游特判随记录写入（转发层按这些字段修正请求，见 preset-providers.js 的 quirks）
     const preset = context.presetKey
       ? shared().wbPresetProviders?.presetOf?.(context.presetKey)
@@ -714,6 +715,7 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
       clearBalanceFields(scheme, BALANCE_CREATE_PREFIX)
       // 勾选框与草稿一起复位（下次进来是干净的默认态，不被上一家预勾影响）
       writeNoAuthDraft(NOAUTH_ID, false)
+      setDraftValue(AUTO_DETECT_PROTOCOL_ID, 'false')
       resetCreatePayloadDraft()
       createPayloadDrafts.delete(context.presetKey)
       const message = target

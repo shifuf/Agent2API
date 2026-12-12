@@ -158,8 +158,10 @@ COPY licenses/ /bundle/licenses/
 # bookworm-slim + ca-certificates（出站 HTTPS）+ curl（HEALTHCHECK）。
 # 网关链的是 rustls（纯 Rust），运行时没有任何额外的共享库要求。
 FROM debian:bookworm-slim AS runtime
+# tzdata：基础镜像当前自带，这里显式声明是防御 —— chrono 解析不到 TZ 时会静默回落 UTC，
+# 没有日志也没有报错，很难发现。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder --chmod=0755 /build/agent2api-server /usr/local/bin/agent2api-server
@@ -178,11 +180,18 @@ COPY licenses/ /app/licenses/
 # 变量（那里退出进程等于把服务停掉，见 core/update/selfupdate.rs 的模块头）。
 # 此 fork 默认关闭容器内自更新，避免运行中的容器被上游 Release 覆盖。
 # 需要时可通过 compose 环境变量显式打开，并将更新源指向自己维护的 Release。
+# TZ 是进程级时区（chrono::Local）：报表 / 请求日志的按天切分、账号预热、积分日报、
+# Key 用量与限速的日/周/月窗口、日志保留按天裁剪都跟随它。默认北京时间是给
+# 中国区部署用的；容器默认 UTC 会让 CST 00:00–08:00 的记录落到前一天，
+# 面板「今天」为空、「昨天」里全是刚发生的请求（见 request_stats/clock.rs 模块头）。
+# 非中国区部署请显式 -e TZ=UTC 等覆盖；注意已有的 UTC 部署升级后会整体平移 8 小时，
+# 属行为变更，不是纯修复。
 ENV AGENT2API_HOST=0.0.0.0 \
     AGENT2API_PROXY_HOME=/data \
     AGENT2API_UI_DIR=/app/ui \
     AGENT2API_CAPTCHA_ENABLED=1 \
-    AGENT2API_SELF_UPDATE=0
+    AGENT2API_SELF_UPDATE=0 \
+    TZ=Asia/Shanghai
 VOLUME ["/data"]
 EXPOSE 3065
 WORKDIR /app

@@ -183,6 +183,7 @@ http://<服务器IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 预置一把网关 Key，跳过「面板里建第一把」 |
 | `AGENT2API_PROXY_HOME` | 数据目录 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：管理面单独监听该端口，主端口只留 `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（仅纯内网） |
 | `AGENT2API_LOG_FILE` | 日志文件路径，默认 `{数据目录}/logs/server.log` |
@@ -241,11 +242,15 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 预置管理员账号密码（密码明文填，启动时自动转哈希）；不填走面板注册 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：设后面板（界面 + `/api/*`）单独监听该端口，公网只映射主端口即可把管理面留在内网（面板端口绑回环，写 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推理请求体上限（正整数字节数，默认不限）。超限返回 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | 置 `1` 关闭 fail-closed（未配 Key 也放行 `/v1`，仅限纯内网） |
 | `AGENT2API_CAPTCHA_ENABLED` | 登录页人机验证：默认 `1` 开启，`0` 关闭 |
+| `TZ` | 容器进程时区（默认 `Asia/Shanghai`）：报表/请求日志按天切分、账号预热、积分日报、Key 用量与限速窗口、日志保留都跟随它。非中国区请显式设为 `UTC` 等；改动会平移这些按天边界（升级时属行为变更） |
 | `AGENT2API_SELF_UPDATE` | 容器内的更新入口：本 fork 默认 `0` 关闭，使用 Compose 拉取自己的镜像升级；显式设为 `1` 前应将更新源配置为自己的 Release |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成图片的内存下载缓存上限（MiB，默认 `128`，范围 8~4096）。写坏 / 越界回落默认值 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
+
+镜像和仓库 Compose 文件默认使用 `TZ=Asia/Shanghai`，可通过 Compose 的 `.env` 文件或 `docker run -e TZ=UTC` 覆盖。Linux 上若需跟随宿主时区，可只读挂载 `/etc/localtime:/etc/localtime:ro`，并设置 `TZ=:/etc/localtime`。显式命名的 `TZ` 优先于该挂载。升级时保持已有时区，可保持报表与日志的按天边界。
 
 软件与插件更新只通过 [Agent2API 官网](https://agent2api.dev/downloads) 检查版本和下载安装包，不再支持自定义更新源或 GitHub 加速源，也不需要 GitHub 令牌。连接官网的出网代理仍可在「更新设置」中选择。
 

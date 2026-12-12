@@ -1335,7 +1335,6 @@ mod tests {
             last.saturating_sub(first)
         );
     }
-
     #[tokio::test]
     async fn forward_stream_flushes_buffered_reasoning_after_max_wait() {
         use futures::StreamExt;

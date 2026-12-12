@@ -367,6 +367,7 @@ fn item_of(object: &Map<String, Value>) -> Value {
         "id": id,
         "name": name,
         "protocol": protocol,
+        "autoDetectProtocol": object.get("autoDetectProtocol").and_then(Value::as_bool).unwrap_or(false),
         "baseUrl": base_url,
         "enabled": object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "createdAt": object.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
@@ -990,25 +991,21 @@ pub fn effective_protocol_of_provider(provider: &Value, requested_model: Option<
     let target = bindings::resolve(provider, requested)
         .map(|(wire, _)| wire)
         .unwrap_or_else(|| requested.to_string());
-    if let Some(models) = provider.get("models").and_then(Value::as_array) {
-        if let Some(entry) = models
-            .iter()
-            .find(|item| model_id(item).eq_ignore_ascii_case(&target))
-        {
-            if let Some(explicit) = entry
-                .get("protocol")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| valid_protocol(text))
-            {
-                return explicit.to_string();
-            }
-        }
+    if let Some(explicit) = explicit_model_protocol(provider, requested) {
+        return explicit.to_string();
     }
     if let Some(inferred) = infer_preset_model_protocol(provider, &target) {
         return inferred.to_string();
     }
     default_protocol.to_string()
+}
+
+/// Explicit model configuration keeps authority over automatic protocol selection.
+pub(crate) fn explicit_model_protocol<'a>(provider: &'a Value, requested: &str) -> Option<&'a str> {
+    let target = bindings::resolve(provider, requested).map(|(wire, _)| wire).unwrap_or_else(|| requested.to_string());
+    provider.get("models")?.as_array()?.iter()
+        .find(|item| model_id(item).eq_ignore_ascii_case(&target))?
+        .get("protocol")?.as_str().map(str::trim).filter(|text| valid_protocol(text))
 }
 
 /// 按提供商 ID 与请求模型解析实际生效协议；提供商不存在返回 None。
@@ -1054,6 +1051,7 @@ pub fn create(payload: &Value) -> Result<Value, String> {
         "id": id,
         "name": name,
         "protocol": protocol,
+        "autoDetectProtocol": validate_auto_detect_protocol(object.get("autoDetectProtocol"))?,
         "baseUrl": base_url,
         "enabled": true,
         "createdAt": logging::now_ms(),
@@ -1174,6 +1172,9 @@ pub fn update(id: &str, payload: &Value) -> Result<Value, String> {
             "clientEmulation".to_string(),
             Value::String(validate_client_emulation(Some(value))?),
         );
+    }
+    if let Some(value) = object.get("autoDetectProtocol") {
+        merged.insert("autoDetectProtocol".to_string(), Value::Bool(validate_auto_detect_protocol(Some(value))?));
     }
     if let Some(value) = object.get("stripAssistantReasoning") {
         merged.insert("stripAssistantReasoning".to_string(), Value::Bool(validate_strip_assistant_reasoning(Some(value))?));
@@ -1370,14 +1371,26 @@ pub fn carriers_of_model(name: &str) -> Vec<String> {
 /// `model_rules::reasoning_is_off`）。名字与等级**同源同次解析** —— 拆成两次
 /// 调用就会出现「A 条映射改了名、B 条映射的等级被注入」的串味。
 pub fn wire_model_for(provider_id: &str, requested_name: &str) -> (String, Option<String>) {
-    source_wire_model_for(provider_id, requested_name.trim())
+    let stripped = crate::server::core::providers::catalog::split_provider_prefixed_model(requested_name)
+        .filter(|(target_provider, _)| target_provider.eq_ignore_ascii_case(provider_id))
+        .map(|(_, inner)| inner);
+    source_wire_model_for(provider_id, stripped.as_deref().unwrap_or(requested_name))
 }
 
-/// Source-model tests keep their original upstream bindings, independent of public names.
+/// Source-model tests retain the exact upstream name and its original binding.
 pub fn source_wire_model_for(provider_id: &str, requested: &str) -> (String, Option<String>) {
     let requested = requested.trim();
     get(provider_id).and_then(|provider| bindings::resolve(&provider, requested))
         .unwrap_or_else(|| (requested.to_string(), None))
+}
+
+/// 路由分组已选定上游目标模型时的直接解析（不经别名重定向）：
+/// 保留模型清单中的精确大小写，并继承该默认模型在模型管理中绑定的思考等级。
+pub fn direct_wire_model_for(provider_id: &str, target_model: &str) -> (String, Option<String>) {
+    let target = target_model.trim();
+    get(provider_id)
+        .and_then(|provider| bindings::resolve_direct(&provider, target))
+        .unwrap_or_else(|| (target.to_string(), None))
 }
 
 /// **服务端代理拉取**上游的模型清单（`POST /api/custom-providers/fetch-models`）。
@@ -2129,6 +2142,10 @@ fn validate_tool_type(value: Option<&Value>) -> Result<String, String> {
         return Ok(TOOL_TYPE_CUSTOM.to_string());
     }
     Err("anthropicToolType 只支持 \"custom\"（留空表示不补 type）".to_string())
+}
+
+fn validate_auto_detect_protocol(value: Option<&Value>) -> Result<bool, String> {
+    value.map(|value| value.as_bool().ok_or_else(|| "autoDetectProtocol 必须是布尔值".to_string())).unwrap_or(Ok(false))
 }
 
 fn validate_strip_assistant_reasoning(value: Option<&Value>) -> Result<bool, String> {

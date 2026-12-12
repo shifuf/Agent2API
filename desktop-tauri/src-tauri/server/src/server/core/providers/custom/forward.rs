@@ -78,6 +78,7 @@ use std::sync::Arc;
 use axum::http::HeaderMap;
 use crate::server::core::protocol::native::WireProtocol;
 
+mod auto_protocol;
 mod decisions;
 mod embeddings;
 mod images;
@@ -132,6 +133,7 @@ pub(crate) async fn forward(
     client_headers: &HeaderMap,
     route_model: Option<&str>,
     source_test: bool,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
     system_proxy_when_unset: bool,
     stream: bool,
@@ -140,21 +142,66 @@ pub(crate) async fn forward(
     connections: &mut ConnectionGuard,
     budget: &mut crate::server::core::upstream::RetryBudget,
 ) -> Result<ForwardOutcome, GatewayError> {
+    let provider = custom_providers::get(provider_id).ok_or_else(|| GatewayError::with_status(503, "自定义提供商不存在"))?;
+    let requested = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let model = if source_test {
+        custom_providers::source_wire_model_for(provider_id, requested).0
+    } else if route_model.is_some() {
+        custom_providers::direct_wire_model_for(provider_id, requested).0
+    } else {
+        custom_providers::wire_model_for(provider_id, requested).0
+    };
+    let mut protocols = auto_protocol::Selection::new(provider, store, account_id, requested);
+    if protocols.automatic() {
+        if let Some(error) = telemetry.previous_protocol_error(provider_id, account_id, &model) { return Err(error); }
+    }
+    let canonical_body = native_protocol.filter(|_| protocols.automatic()).and_then(|protocol| {
+        crate::server::core::protocol::native::NativeRequest::prepare(protocol, body.clone()).ok()
+            .filter(|(native, _)| !native.requires_native()).map(|(_, mut chat)| {
+                chat["stream"] = Value::Bool(true);
+                chat
+            })
+    });
     let mut recovery = None;
     loop {
         if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
         if telemetry.replay_guard().blocked() || telemetry.response_started() {
             return Err(crate::server::core::upstream::replay_guard::blocked_error());
         }
-        let result = forward_once(store, provider_id, account_id, body, native_protocol, client_headers,
-            route_model, source_test, proxy.clone(), system_proxy_when_unset, stream, telemetry, slot, connections, &mut recovery).await;
+        if protocols.switched() && crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current()) {
+            return Err(GatewayError::with_status(401, "原始模型 API Key 已失效或不可用").with_code("invalid_api_key"));
+        }
+        protocols.rejected = false;
+        let request_body = if protocols.switched() { canonical_body.as_ref().unwrap_or(body) } else { body };
+        let request_native = if protocols.switched() { None } else { native_protocol };
+        let result = forward_once(store, provider_id, account_id, request_body, request_native, client_headers,
+            route_model, source_test, inherit_default_reasoning, proxy.clone(), system_proxy_when_unset, stream, telemetry, slot, connections, &mut recovery, &mut protocols).await;
         match result {
             Err(mut error) => {
                 if let Some(attempt) = &recovery { attempt.attach_policy(&mut error, budget); }
-                let next = recovery.as_ref().and_then(|attempt| attempt.next(body, &error, telemetry, budget));
-                let Some((attempt, delay)) = next else { return Err(error); };
-                telemetry.note_attempt_retry("上游会话轮次到顶，按提供商会话头契约切换新会话重发", Some(i64::from(error.status_code)), delay);
-                recovery = Some(attempt);
+                if protocols.automatic() {
+                    telemetry.record_protocol_error(provider_id, account_id, &model, protocols.protocol(), &error, protocols.rejected);
+                }
+                let protocol_switch = protocols.rejected && protocols.has_next() && !error.retry_forbidden
+                    && !matches!(error.conversation_class.as_ref(), Some(crate::server::core::providers::adapter::UpstreamErrorClass::ContentBlocked { .. }))
+                    && !telemetry.is_cancelled() && !telemetry.response_started() && !telemetry.replay_guard().blocked()
+                    && (native_protocol.is_none() || canonical_body.is_some())
+                    && !crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current());
+                let delay = if protocol_switch {
+                    let Some(delay) = telemetry.reserve_protocol_retry(provider_id, account_id, &model, protocols.next_protocol(), &error, budget) else { return Err(error); };
+                    let previous = protocols.protocol().to_string();
+                    protocols.advance();
+                    recovery = None;
+                    telemetry.note_attempt_retry(&format!("上游明确拒绝当前协议 {previous}，切换为 {}", protocols.protocol()),
+                        Some(i64::from(error.status_code)), delay);
+                    delay
+                } else {
+                    let next = recovery.as_ref().and_then(|attempt| attempt.next(body, &error, telemetry, budget));
+                    let Some((attempt, delay)) = next else { return Err(error); };
+                    telemetry.note_attempt_retry("上游会话轮次到顶，按提供商会话头契约切换新会话重发", Some(i64::from(error.status_code)), delay);
+                    recovery = Some(attempt);
+                    delay
+                };
                 let wait = tokio::time::sleep(std::time::Duration::from_millis(delay));
                 if let Some(cancel) = telemetry.cancel_token() {
                     tokio::select! {
@@ -178,6 +225,7 @@ async fn forward_once(
     client_headers: &HeaderMap,
     route_model: Option<&str>,
     source_test: bool,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
     system_proxy_when_unset: bool,
     stream: bool,
@@ -185,6 +233,7 @@ async fn forward_once(
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
     recovery: &mut Option<session_recovery::Attempt>,
+    protocols: &mut auto_protocol::Selection,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 配置与凭证（顺序：先家后账号，错误文案各自指向要修的地方）──────
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
@@ -195,10 +244,13 @@ async fn forward_once(
     if provider.get("enabled") == Some(&Value::Bool(false)) {
         return Err(GatewayError::with_status(503, "渠道已停用，未发送上游请求"));
     }
-    let protocol = provider
-        .get("protocol")
-        .and_then(Value::as_str)
-        .unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS);
+    protocols.verify(&provider, store, account_id)?;
+    let protocol_owned = if protocols.automatic() {
+        protocols.protocol().to_string()
+    } else {
+        custom_providers::effective_protocol_of_provider(&provider, body.get("model").and_then(Value::as_str).or(route_model))
+    };
+    let protocol = protocol_owned.as_str();
     // ── 协议分派（见模块头）────────────────────────────────────
     // 配置校验只放行三种协议，未知值仍 400 兜底 —— 明确的一句比「上游报了
     // 一个看不懂的错」有用得多。
@@ -259,11 +311,18 @@ async fn forward_once(
         &account, requested_model, source_model.as_deref().or_else(|| route_model.map(|_| requested_model))) {
         return Err(GatewayError::with_status(403, "此 Key 分组未启用或未选择当前上游模型"));
     }
-    let credential = crate::server::core::blocking::run(move || {
-        credential_store.custom_credential_by_id(&credential_id)
+    let automatic = protocols.automatic();
+    let pinned_proxy = proxy.clone();
+    let (credential, fingerprint) = crate::server::core::blocking::run(move || {
+        if automatic {
+            auto_protocol::credential(&credential_store, &credential_id, pinned_proxy)
+        } else {
+            credential_store.custom_credential_by_id(&credential_id).map(|credential| (credential, Vec::new()))
+        }
     }).await?.ok_or_else(|| {
         GatewayError::with_status(503, format!("自定义账号不存在或已被删除: {account_id}"))
     })?;
+    protocols.verify_credential(fingerprint)?;
     // baseUrl：账号覆盖项优先（缺省回落到提供商的配置）。两层都拦过空值，
     // 这里防御一次 —— 没有基址的转发只会变成一条难定位的连接错误
     let base_url = credential
@@ -319,7 +378,7 @@ async fn forward_once(
         }
         return Box::pin(native::forward(
             native_protocol, provider_id, account_id, &credential.api_key, user_agent,
-            &base_url, &quirks, body, route_model, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections, recovery,
+            &base_url, &quirks, body, route_model, source_test, inherit_default_reasoning, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections, recovery, protocols,
         ))
         .await;
     }
@@ -335,6 +394,7 @@ async fn forward_once(
             body,
             route_model,
             source_test,
+            inherit_default_reasoning,
             proxy,
             system_proxy_when_unset,
             stream,
@@ -342,6 +402,7 @@ async fn forward_once(
             slot,
             connections,
             recovery,
+            protocols,
         ))
         .await;
     }
@@ -385,7 +446,7 @@ async fn forward_once(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, source_test);
+    let (mut outbound, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, source_test, inherit_default_reasoning);
     // 客户端形态伪装（OpenCode 免费档）：补桩工具。未开启时不碰请求体。
     // 放在 `rewrite_body` 之后、序列化之前 —— 会话种子取自**改写后**的体，
     // 与最终发出去的字节同源（模型名换了不影响 messages，两种取法等价，
@@ -446,6 +507,7 @@ async fn forward_once(
         // Retry-After 要在读 body **之前**取（read_upstream_error 会吃掉响应）
         let headers = response.headers().clone();
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
+        protocols.observe_rejection(status, &detail);
         return Err(classify_custom_detail(status, &detail, &headers));
     }
 
@@ -717,6 +779,7 @@ async fn forward_translated(
     body: &Value,
     route_model: Option<&str>,
     source_test: bool,
+    inherit_default_reasoning: bool,
     proxy: Option<ResolvedProxy>,
     system_proxy_when_unset: bool,
     stream: bool,
@@ -724,6 +787,7 @@ async fn forward_translated(
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
     recovery: Option<&session_recovery::Attempt>,
+    protocols: &mut auto_protocol::Selection,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 请求体：先在 chat 体上做自定义语义的改写，再整体翻译 ──────
     // （模型名映射与思考等级绑定是「客户端语义」的修正，与协议无关；
@@ -735,7 +799,7 @@ async fn forward_translated(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, source_test);
+    let (mut outbound_chat, rewrite) = rewrite_for_route(body, provider_id, &requested, route_model, source_test, inherit_default_reasoning);
     // 客户端形态伪装：与 chat 分支同一时机（改写后、翻译前）—— 桩工具要由
     // 转换器一起翻成上游协议的形态（anthropic 的 tools 数组）；Go 面不改请求体
     quirks.apply_emulation_to_body(&mut outbound_chat, base_url);
@@ -900,6 +964,7 @@ async fn forward_translated(
         // Retry-After 要在读 body **之前**取（read_upstream_error 会吃掉响应）
         let headers = response.headers().clone();
         let detail = read_upstream_error(response, telemetry.capture().as_deref()).await;
+        protocols.observe_rejection(status, &detail);
         return Err(classify_custom_detail(status, &detail, &headers));
     }
 
@@ -988,25 +1053,51 @@ fn strip_assistant_reasoning<'a>(body: &'a Value, provider: &Value, protocol: &s
 ///
 /// `rewrite` 是 SSE/聚合的 model 回写参数：请求带了 model 才给 ——
 /// 客户端没点名模型时（上游用自家默认）没有「回写成什么」的答案。
-fn rewrite_for_route(body: &Value, provider_id: &str, requested: &str, route_model: Option<&str>, source_test: bool) -> (Value, Option<ModelRewrite>) {
+fn rewrite_for_route(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    route_model: Option<&str>,
+    source_test: bool,
+    inherit_default_reasoning: bool,
+) -> (Value, Option<ModelRewrite>) {
     if let Some(client_model) = route_model {
-        // 组内模型已由请求快照选定，不再经同名映射改写。
-        return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        // 组内模型已由请求快照选定，不再经同名映射改写；
+        // 但走路由分组时仍应继承该默认模型在模型管理中绑定的思考等级（视觉兼容直派则保留其显式指定档位）。
+        if !inherit_default_reasoning || requested.is_empty() {
+            return (body.clone(), Some(ModelRewrite { requested: client_model.to_string() }));
+        }
+        let (wire_model, reasoning) = custom_providers::direct_wire_model_for(provider_id, requested);
+        return apply_rewrite(body, provider_id, requested, wire_model, reasoning, client_model);
     }
     rewrite_body(body, provider_id, requested, source_test)
 }
 
 fn rewrite_body(body: &Value, provider_id: &str, requested: &str, source_test: bool) -> (Value, Option<ModelRewrite>) {
-    let mut outbound = body.clone();
     if requested.is_empty() {
-        return (outbound, None);
+        return (body.clone(), None);
     }
     let (wire_model, reasoning) = if source_test {
         custom_providers::source_wire_model_for(provider_id, requested)
     } else {
         custom_providers::wire_model_for(provider_id, requested)
     };
-    let current = outbound.get("model").and_then(Value::as_str).unwrap_or("");
+    apply_rewrite(body, provider_id, requested, wire_model, reasoning, requested)
+}
+
+fn apply_rewrite(
+    body: &Value,
+    provider_id: &str,
+    requested: &str,
+    wire_model: String,
+    reasoning: Option<String>,
+    client_model: &str,
+) -> (Value, Option<ModelRewrite>) {
+    let mut outbound = body.clone();
+    let current = outbound
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if !wire_model.is_empty() && current != wire_model {
         logging::verbose(
             "[CustomProvider]",
@@ -1048,7 +1139,7 @@ fn rewrite_body(body: &Value, provider_id: &str, requested: &str, source_test: b
     (
         outbound,
         Some(ModelRewrite {
-            requested: requested.to_string(),
+            requested: client_model.to_string(),
         }),
     )
 }

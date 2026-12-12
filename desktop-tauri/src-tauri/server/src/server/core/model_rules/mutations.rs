@@ -74,6 +74,7 @@ pub fn add_mapping(
     target: &str,
     provider: Option<&str>,
     reasoning: Option<Option<&str>>,
+    owned_by: Option<Option<&str>>,
     enabled: Option<bool>,
     create: Option<bool>,
 ) -> Result<ModelRules> {
@@ -189,7 +190,7 @@ pub fn add_mapping(
                 normalize_name(rules, &catalog, owner, alias);
             }
         }
-        put_binding(rules, provider, alias, target, reasoning, enabled);
+        put_binding(rules, provider, alias, target, reasoning, owned_by, enabled);
         for owner in owners {
             if creating || enabled == Some(true) {
                 if effective {
@@ -392,12 +393,12 @@ mod tests {
                 let prefixed = "wb/claude-sonnet-4.5";
 
                 add_custom(provider, model).expect("登记测试模型失败");
-                add_mapping(prefixed, model, Some(provider), Some(Some("high")), None, None)
+                add_mapping(prefixed, model, Some(provider), Some(Some("high")), None, None, None)
                     .expect("新增带前缀映射失败");
 
                 // 禁用默认无前缀映射（alias == target）：默认绑定关闭，前缀映射保持启用
                 let rules =
-                    add_mapping(model, model, Some(provider), None, Some(false), Some(false))
+                    add_mapping(model, model, Some(provider), None, None, Some(false), Some(false))
                         .expect("禁用默认映射失败");
                 assert!(!rules.default_enabled(provider, model));
                 assert!(rules
@@ -406,7 +407,7 @@ mod tests {
 
                 // 禁用再启用自定义映射：保持已绑定的思考等级不变
                 let rules =
-                    add_mapping(prefixed, model, Some(provider), None, Some(false), Some(false))
+                    add_mapping(prefixed, model, Some(provider), None, None, Some(false), Some(false))
                         .expect("禁用自定义映射失败");
                 let disabled_alias = rules
                     .binding(provider, prefixed, model)
@@ -415,7 +416,7 @@ mod tests {
                 assert_eq!(disabled_alias.reasoning.as_deref(), Some("high"));
 
                 let rules =
-                    add_mapping(prefixed, model, Some(provider), None, Some(true), Some(false))
+                    add_mapping(prefixed, model, Some(provider), None, None, Some(true), Some(false))
                         .expect("重新启用自定义映射失败");
                 let enabled_alias = rules
                     .binding(provider, prefixed, model)
@@ -425,7 +426,7 @@ mod tests {
 
                 // 重新启用默认无前缀映射
                 let rules =
-                    add_mapping(model, model, Some(provider), None, Some(true), Some(false))
+                    add_mapping(model, model, Some(provider), None, None, Some(true), Some(false))
                         .expect("重新启用默认映射失败");
                 assert!(rules.default_enabled(provider, model));
 
@@ -434,6 +435,7 @@ mod tests {
                     "wb/missing",
                     model,
                     Some(provider),
+                    None,
                     None,
                     Some(false),
                     Some(false),
@@ -445,6 +447,7 @@ mod tests {
                     "no-such-model",
                     "no-such-model",
                     Some(provider),
+                    None,
                     None,
                     Some(false),
                     Some(false),
@@ -477,7 +480,7 @@ mod tests {
 
                 // 精确同大小写的默认绑定不能重复新建
                 let exact_dup =
-                    add_mapping(native, native, Some(provider), None, None, Some(true))
+                    add_mapping(native, native, Some(provider), None, None, None, Some(true))
                         .expect_err("精确同大小写默认绑定应拒绝新建");
                 assert_eq!(exact_dup.status_code, 409);
 
@@ -487,6 +490,7 @@ mod tests {
                     native,
                     Some(provider),
                     Some(Some("high")),
+                    None,
                     None,
                     Some(true),
                 )
@@ -500,13 +504,13 @@ mod tests {
 
                 // 同拼写重复新建仍被拦截
                 let second_lower =
-                    add_mapping(lower, native, Some(provider), None, None, Some(true))
+                    add_mapping(lower, native, Some(provider), None, None, None, Some(true))
                         .expect_err("完全相同的别名应拒绝重复新建");
                 assert_eq!(second_lower.status_code, 409);
 
                 // 跨目标冲突仍被拦截（kimi-k3 已启用指向 Kimi-K3，不能再新建 KIMI-K3 → Other-Model）
                 let cross_conflict =
-                    add_mapping("KIMI-K3", other, Some(provider), None, None, Some(true))
+                    add_mapping("KIMI-K3", other, Some(provider), None, None, None, Some(true))
                         .expect_err("跨目标同名绑定应冲突");
                 assert_eq!(cross_conflict.status_code, 409);
 
@@ -516,6 +520,7 @@ mod tests {
                     native,
                     Some(provider),
                     Some(Some("low")),
+                    None,
                     None,
                     Some(false),
                 )
@@ -535,7 +540,7 @@ mod tests {
 
                 // 切回默认绑定时自动关闭大小写别名，反之亦然
                 let rules =
-                    add_mapping(native, native, Some(provider), None, Some(true), Some(false))
+                    add_mapping(native, native, Some(provider), None, None, Some(true), Some(false))
                         .expect("重新启用默认绑定失败");
                 assert!(rules.default_enabled(provider, native));
                 assert!(rules
@@ -543,7 +548,7 @@ mod tests {
                     .is_some_and(|m| !m.enabled));
 
                 let rules =
-                    add_mapping(lower, native, Some(provider), None, Some(true), Some(false))
+                    add_mapping(lower, native, Some(provider), None, None, Some(true), Some(false))
                         .expect("重新启用大小写别名失败");
                 assert!(!rules.default_enabled(provider, native));
                 assert!(rules

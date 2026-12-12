@@ -356,10 +356,10 @@ pub fn models_by_provider(store: &AccountStore) -> Value {
                 && !super::providers::images::candidate_supports_operation(candidate, super::providers::images::ImageOperation::Edit) {
                 continue;
             }
-            result
-                .entry(super::routing::provider_of(candidate).to_string())
-                .or_default()
-                .push(group.model.clone());
+            let models = result.entry(super::routing::provider_of(candidate).to_string()).or_default();
+            models.extend(std::iter::once(group.model.as_str()).chain(group.exact_aliases())
+                .filter(|model| profiles.group_for_exact_model(model).is_some_and(|selected| selected.id == group.id))
+                .map(str::to_string));
         }
     }
     for models in result.values_mut() {

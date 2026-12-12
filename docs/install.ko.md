@@ -175,6 +175,7 @@ http://<서버IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 게이트웨이 키를 하나 미리 설정해 "패널에서 첫 키 만들기"를 건너뜀 |
 | `AGENT2API_PROXY_HOME` | 데이터 디렉터리 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 관리 플레인이 그 포트에서 수신하고 주 포트는 `/v1/*` 만 제공 |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(순수 내부망 한정) |
 | `AGENT2API_LOG_FILE` | 로그 파일 경로, 기본 `{데이터 디렉터리}/logs/server.log` |
@@ -229,11 +230,15 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 관리자 계정과 비밀번호 사전 설정(비밀번호는 평문으로 입력, 시작 시 자동 해시). 미설정 시 패널에서 등록 |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 설정하면 패널(UI + `/api/*`)이 해당 포트만 수신하고, 공개 측에는 메인 포트만 매핑해 관리 표면을 내부에 둘 수 있습니다(패널 포트는 루프백에 바인딩. `127.0.0.1:3066:3066`처럼 기재) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(키 미설정이어도 `/v1` 허용, 순수 내부망 한정) |
 | `AGENT2API_CAPTCHA_ENABLED` | 로그인 페이지 사람 확인 위젯: 기본 `1`(켜짐), `0`은 끔 |
+| `TZ` | 컨테이너 프로세스 시간대(기본 `Asia/Shanghai`). 보고서/요청 로그의 일자 구분, 계정 예열, 크레딧 일일 보고, Key 사용량·속도 제한 기간, 로그 보존 일자 처리가 모두 이를 따릅니다. 중국 외 지역은 `UTC` 등을 명시하세요. 변경 시 이들 일자 경계가 이동합니다(업그레이드 시 동작 변경) |
 | `AGENT2API_SELF_UPDATE` | 컨테이너 내부 업데이트: 이 fork의 기본값은 `0`이며 Compose로 자신의 이미지를 가져와 업데이트합니다. `1`로 활성화하기 전에 자신의 Release 소스를 설정하세요 |
 | `AGENT2API_IMAGE_CACHE_MB` | 생성 이미지의 다운로드 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096). 잘못된 값 / 범위 밖은 기본값으로 폴백 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 세션 이미지 압축 결과의 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096, 기준 동일) |
+
+이미지와 저장소의 Compose 파일은 기본으로 `TZ=Asia/Shanghai`를 사용합니다. Compose의 `.env` 파일 또는 `docker run -e TZ=UTC`로 변경할 수 있습니다. Linux에서 호스트 시간대를 따르려면 `/etc/localtime:/etc/localtime:ro`를 읽기 전용으로 마운트하고 `TZ=:/etc/localtime`을 설정하세요. 이름으로 명시한 `TZ`가 이 마운트보다 우선합니다. 업그레이드할 때 기존 시간대를 유지하면 보고서와 로그의 일자 경계를 유지할 수 있습니다.
 
 소프트웨어와 플러그인의 버전 확인 및 설치 파일 다운로드는 [Agent2API 공식 웹사이트](https://agent2api.dev/downloads)만 사용합니다. 사용자 지정 업데이트 소스와 GitHub 가속 소스는 더 이상 지원하지 않으며 GitHub 토큰도 필요하지 않습니다. 공식 웹사이트 연결에 사용할 프록시는 업데이트 설정에서 선택할 수 있습니다.
 

@@ -38,6 +38,7 @@ import {
   AccountSettingsIcon, BalanceTokenField, CustomCredentialFields, ProviderSection, SettingGroup,
   type ProviderSettings,
 } from './accounts-settings-fields'
+import { AccountsCredentialReveal } from './accounts-credential-reveal'
 import {
   extraBodyEqual, formatExtraBodyDraft, headersEqual, headersRecordToRows, normalizeExtraBodyMode,
   parseExtraBodyDraft, parseHeaderRows, type CustomHeaderRow, type ExtraBodyMode,
@@ -80,6 +81,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const [provider, setProvider] = React.useState<ProviderSettings | null>(null)
   const [providerName, setProviderName] = React.useState('')
   const [providerProtocol, setProviderProtocol] = React.useState('chat_completions')
+  const [providerAutoDetectProtocol, setProviderAutoDetectProtocol] = React.useState(false)
   const [providerBaseUrl, setProviderBaseUrl] = React.useState('')
   /** 客户端形态伪装草稿（'' = 不伪装；'opencode' = 按官方 CLI 形状补齐请求） */
   const [providerEmulation, setProviderEmulation] = React.useState('')
@@ -148,6 +150,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
       setProvider(found)
       setProviderName(found.name || '')
       setProviderProtocol(found.protocol || 'chat_completions')
+      setProviderAutoDetectProtocol(found.autoDetectProtocol === true)
       setProviderBaseUrl(found.baseUrl || '')
       setProviderEmulation(typeof found.clientEmulation === 'string' ? found.clientEmulation : '')
       setProviderHeaders(headersRecordToRows(found.headers))
@@ -222,6 +225,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     network: !same(proxyDraft, before.proxyDraft),
     provider: Boolean(provider && (
       providerName.trim() !== (provider.name || '') || providerProtocol !== (provider.protocol || 'chat_completions')
+      || providerAutoDetectProtocol !== (provider.autoDetectProtocol === true)
       || providerBaseUrl.trim() !== (provider.baseUrl || '') || providerEmulation !== (provider.clientEmulation || '')
       || providerHeadersDirty || providerExtraBodyDirty || providerExtraBodyModeDirty
     )),
@@ -396,7 +400,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
 
   /** 读「提供商」那一段的改动：没这一段（内置家）或字段都没动 → null（不提交） */
   function readProviderPatch(): { error: string } | {
-    id: string; name: string; protocol: string; baseUrl: string; clientEmulation: string
+    id: string; name: string; protocol: string; autoDetectProtocol: boolean; baseUrl: string; clientEmulation: string
     headers: Record<string, string>; extraBody: Record<string, unknown>; extraBodyMode: ExtraBodyMode
   } | null {
     if (!provider) return null
@@ -417,6 +421,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     const beforeMode = normalizeExtraBodyMode(provider.extraBodyMode)
     if (
       provider.name === nextName && provider.protocol === providerProtocol
+      && (provider.autoDetectProtocol === true) === providerAutoDetectProtocol
       && provider.baseUrl === nextBase && beforeEmulation === providerEmulation
       && headersEqual(provider.headers, parsedHeaders.headers)
       && extraBodyEqual(provider.extraBody, parsedExtraBody.extraBody)
@@ -424,6 +429,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     ) return null
     return {
       id: provider.id, name: nextName, protocol: providerProtocol,
+      autoDetectProtocol: providerAutoDetectProtocol,
       baseUrl: nextBase, clientEmulation: providerEmulation,
       headers: parsedHeaders.headers,
       extraBody: parsedExtraBody.extraBody,
@@ -749,6 +755,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                     {supportsAccountVerification ? <SettingGroup title={t('人机验证令牌池')}>
                       <ZcodeCaptchaStatus accountId={target.id} disabled={interactionBusy} />
                     </SettingGroup> : null}
+                    <AccountsCredentialReveal accountId={target.id} disabled={interactionBusy} />
                     {provider ? <div className='acct-dlg-related'>
                       <AccountSettingsIcon name='agent' size={18} />
                       <div><h3>{t('要修改连接地址或协议？')}</h3><p>{t('{count} 个账号共用提供商的连接配置。', { count: providerCount })}</p></div>
@@ -786,6 +793,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                   </> : null}
                   {pane === 'provider' && provider ? <ProviderSection provider={provider} count={providerCount}
                     name={providerName} protocol={providerProtocol} baseUrl={providerBaseUrl}
+                    autoDetectProtocol={providerAutoDetectProtocol} onAutoDetectProtocol={setProviderAutoDetectProtocol}
                     accountBaseUrl={target.baseUrl || ''} emulation={providerEmulation}
                     headers={providerHeaders} extraBodyText={providerExtraBodyText} extraBodyMode={providerExtraBodyMode}
                     onName={setProviderName} onProtocol={setProviderProtocol} onBaseUrl={setProviderBaseUrl}

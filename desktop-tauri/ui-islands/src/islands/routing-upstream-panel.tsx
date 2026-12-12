@@ -14,7 +14,7 @@ export function RoutingUpstreamPanel() {
   const compactEditor = useSpecialEditor(compact, tab === 'compact')
   const titleEditor = useSpecialEditor(title, tab === 'title')
   const visionEditor = useSpecialEditor(vision, tab === 'vision')
-  return <section>
+  return <section className='routing-upstream-panel'>
     <div className='flex flex-wrap gap-2'>{[['errors', '错误处理'], ['compact', '压缩上下文'], ['title', '标题生成'], ['vision', '图片兼容']].map(([id, label]) => <Button key={id} variant={tab === id ? 'secondary' : 'ghost'} onClick={() => setTab(id)}>{t(label)}</Button>)}</div>
     {tab === 'errors' ? <RoutingErrorsPanel api={errors} t={t} /> : null}
     {tab === 'compact' ? <CompactSpecialPanel editor={compactEditor} /> : null}

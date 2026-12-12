@@ -10,7 +10,7 @@
 .channel-dialog > [data-slot='dialog-header'],
 .channel-dialog > [data-slot='dialog-footer'] { flex-shrink: 0; }
 .channel-dialog .channel-dialog-workspace { display: flex; flex: 1; min-height: 0; overflow: hidden; }
-.channel-dialog .channel-dialog-form { flex: 1; min-width: 0; min-height: 0; padding: 16px 20px; gap: 16px; }
+.channel-dialog .channel-dialog-workspace > .channel-dialog-form { flex: 1; min-width: 0; min-height: 0; padding: 16px 20px; gap: 16px; overflow-y: auto; }
 .channel-dialog-sidebar { width: 200px; min-width: 0; flex-shrink: 0; padding: 16px 12px; border-right: 1px solid var(--hairline); overflow: hidden; }
 .channel-provider-selector { display: flex; flex-direction: column; gap: 12px; height: 100%; min-height: 0; }
 .channel-provider-options { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 6px; overflow: auto; }
