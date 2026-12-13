@@ -192,6 +192,54 @@ fn load_channel_accounts(conn: &rusqlite::Connection, provider: &str) -> rusqlit
 }
 
 impl AccountStore {
+    /// A saved channel's model discovery updates only the credential that made
+    /// the request. The channel catalog still requires explicit import.
+    pub(crate) fn sync_custom_account_models(
+        &self,
+        provider: &str,
+        expected: &super::CustomCredential,
+        fetched: &[String],
+    ) -> Result<usize, AccountStoreError> {
+        let guard = self.guard();
+        let mut record = self.with_conn(&guard, |conn| sql::load_by_id(conn, &expected.account_id))?
+            .ok_or_else(|| AccountStoreError::not_found("获取模型的账号已不存在，请重新获取"))?;
+        let fields = record.fields();
+        let base_url = fields.get("baseUrl").and_then(Value::as_str).filter(|value| !value.is_empty());
+        if record.provider() != provider
+            || fields.get("apiKey").and_then(Value::as_str).unwrap_or("") != expected.api_key
+            || record.no_auth() != expected.no_auth
+            || base_url != expected.base_url_override.as_deref()
+            || fields.get("keyGroup") != expected.key_group.as_ref()
+        {
+            return Err(AccountStoreError::new("账号凭证或模型分组已修改，请重新获取模型", 409));
+        }
+        let Some(group) = fields.get("keyGroup") else { return Ok(0) };
+        let mut group = group.as_object().cloned()
+            .ok_or_else(|| AccountStoreError::bad_request("账号模型分组格式无效，请先修复分组"))?;
+        let mut models = group.get("keyModels").or_else(|| group.get("models"))
+            .and_then(Value::as_array).cloned()
+            .ok_or_else(|| AccountStoreError::bad_request("账号模型列表格式无效，请先修复分组"))?;
+        let mut known: HashSet<String> = models.iter().filter_map(Value::as_str)
+            .map(|model| model.trim().to_ascii_lowercase()).collect();
+        let mut added = 0;
+        for model in fetched {
+            let model = model.trim();
+            if model.is_empty() || model.chars().count() > 128 || model.chars().any(char::is_control) {
+                continue;
+            }
+            if known.insert(model.to_ascii_lowercase()) {
+                models.push(json!(model));
+                added += 1;
+            }
+        }
+        if added == 0 { return Ok(0) }
+        group.insert("keyModels".into(), Value::Array(models));
+        record.set("keyGroup", Value::Object(group));
+        record.set_updated_at(logging::now_ms());
+        self.with_conn(&guard, |conn| sql::update_in_place(conn, &record))?;
+        Ok(added)
+    }
+
     /// Replace the complete channel credential groups atomically. Existing rows
     /// retain their IDs, proxy, cooldowns and individual enabled state.
     pub fn save_custom_key_groups(&self, provider: &str, groups: &[KeyGroup], defaults: &Value) -> Result<Vec<Value>, AccountStoreError> {

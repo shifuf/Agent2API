@@ -86,6 +86,7 @@ pub(super) fn credential(store: &AccountStore, account_id: &str,
         account_id: record.id().to_string(), account_name: record.name(), api_key, no_auth: record.no_auth(),
         base_url_override, proxy: pinned_proxy, proxy_unavailable: false,
         proxy_direct: crate::server::core::proxies::is_direct_config(Some(&raw_proxy)), proxy_error: None, user_agent,
+        key_group: fields.get("keyGroup").cloned(),
     };
     Some((credential, fingerprint))
 }

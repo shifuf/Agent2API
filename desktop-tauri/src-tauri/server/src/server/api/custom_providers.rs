@@ -20,10 +20,9 @@
 //! 回滚提供商（见 `create_custom_provider` 的说明），不留半成品。
 //!
 //! ── 模型清单的两步式（fetch → confirm → save）─────────────────
-//! 「获取模型」拉回上游清单**不落盘**（core 的 `fetch_upstream_models` 是纯
-//! 读上游），前端把它并进编辑副本让用户勾选；用户点保存才走 /models 整表
-//! 替换。两步之间没有服务端状态 —— 弹窗关掉即丢弃，重开重新拉，不存在
-//! 「拉了没保存」的悬空数据。
+//! 模型管理获取清单时，同时把已验证的模型并入实际取数账号的模型范围。
+//! 渠道模型清单仍由前端勾选后通过 /models 整表保存，获取不会发布对外模型。
+//! 带草稿地址、accountId 或 apiKey 的分组编辑探测只返回候选，选择通过保存生效。
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -517,13 +516,15 @@ pub async fn set_custom_models(State(_state): State<ServerState>, body: Bytes) -
 /// 服务端代理拉取上游模型清单（`custom_providers::fetch_upstream_models`）。
 ///
 /// body：`{providerId}`，或 `{providerId?, protocol?, baseUrl?, accountId?|apiKey?}`。
-/// 后一种可用草稿 Key 探测，也可指定本渠道已经保存的账号。响应 `{models: ["id", ...]}` —— **不落盘**，
-/// 由前端并进编辑副本让用户确认后再调 /models 保存（两步式的理由见模块头）。
+/// 后一种可用草稿 Key 探测，也可指定本渠道已经保存的账号。
+/// 模型管理的 `{providerId}` 获取同步取数账号的模型范围，并返回 accountId 与新增数量。
+/// 草稿探测只返回候选。渠道模型清单由前端确认后再调 /models 保存。
 /// 会**真打上游**（一次 GET），所以挂 protected；失败正文截断并遮蔽当前 Key。
 pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) -> Response {
     // Leave margin before clients/intermediaries that abandon management calls
     // at 15 seconds. Credential lookup and proxy preparation share this budget.
     let work = async move {
+        let store = state.store().clone();
         let prepared = match tokio::task::spawn_blocking(move || prepare_model_fetch(state, body)).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(response)) => return response,
@@ -533,14 +534,38 @@ pub async fn fetch_custom_models(State(state): State<ServerState>, body: Bytes) 
             &prepared.protocol, &prepared.base_url, &prepared.api_key,
             prepared.proxy.as_ref(), &prepared.user_agent, Some(&prepared.headers), prepared.system_proxy_when_unset,
         ).await {
-            Ok(models) => {
+            Ok(mut models) => {
+                let mut account_id = None;
+                let mut account_models_updated = 0;
+                if let (Some((provider_id, _)), Some(credential)) = (&prepared.log_provider, prepared.model_sync) {
+                    let current = custom_providers::get(provider_id);
+                    let current_url = credential.base_url_override.as_deref().or_else(|| {
+                        current.as_ref().and_then(|provider| provider.get("baseUrl")).and_then(Value::as_str)
+                    });
+                    let current_protocol = current.as_ref().and_then(|provider| provider.get("protocol"))
+                        .and_then(Value::as_str).unwrap_or(custom_providers::PROTOCOL_CHAT_COMPLETIONS);
+                    if current.is_none() || current_url != Some(prepared.base_url.as_str()) || current_protocol != prepared.protocol {
+                        return errors::management_error(409, "渠道地址或协议已修改，请重新获取模型");
+                    }
+                    account_id = Some(credential.account_id.clone());
+                    let provider_id = provider_id.clone();
+                    let synchronized = tokio::task::spawn_blocking(move || {
+                        store.sync_custom_account_models(&provider_id, &credential, &models)
+                            .map(|added| (models, added))
+                    }).await;
+                    match synchronized {
+                        Ok(Ok((fetched, added))) => { models = fetched; account_models_updated = added; }
+                        Ok(Err(error)) => return crate::server::api::accounts::store_error(error),
+                        Err(error) => return errors::management_error(500, format!("账号模型同步失败: {error}")),
+                    }
+                }
                 if let Some((provider_id, label)) = &prepared.log_provider {
                     let message = format!(
-                        "✅ 拉取模型清单「{label}」（{provider_id}）成功，共 {} 个模型（未保存，待确认）", models.len(),
+                        "✅ 拉取模型清单「{label}」（{provider_id}）成功，共 {} 个模型；取数账号新增 {account_models_updated} 个模型，渠道清单待确认", models.len(),
                     );
                     let _ = tokio::task::spawn_blocking(move || logging::log("[CustomProvider]", &message)).await;
                 }
-                ok_json(json!({"models": models}))
+                ok_json(json!({"models": models, "accountId": account_id, "accountModelsUpdated": account_models_updated}))
             }
             Err(error) if error.code.as_deref() == Some("model_fetch_timeout") => error.into_response(),
             Err(error) => errors::management_error(error.status_code, error.message),
@@ -561,6 +586,7 @@ struct PreparedModelFetch {
     system_proxy_when_unset: bool,
     user_agent: String,
     log_provider: Option<(String, String)>,
+    model_sync: Option<crate::server::core::account_store::custom_accounts::CustomCredential>,
 }
 
 fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelFetch, Response> {
@@ -599,6 +625,7 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
             proxy: credential.as_ref().and_then(|value| value.proxy.clone()), user_agent: user_agent.to_string(),
             system_proxy_when_unset: credential.as_ref().is_none_or(|value| !value.proxy_direct),
             log_provider: None,
+            model_sync: None,
         });
     }
     let provider_id = object
@@ -624,8 +651,9 @@ fn prepare_model_fetch(state: ServerState, body: Bytes) -> Result<PreparedModelF
         base_url: credential.base_url_override.as_deref().unwrap_or(base_url).to_string(),
         user_agent: crate::server::core::user_agent::override_value(&provider_id, &credential.user_agent).to_string(),
         system_proxy_when_unset: !credential.proxy_direct,
-        api_key: credential.api_key, proxy: credential.proxy,
+        api_key: credential.api_key.clone(), proxy: credential.proxy.clone(),
         log_provider: Some((provider_id.clone(), custom_providers::label_of(&provider_id).unwrap_or(provider_id))),
+        model_sync: Some(credential),
     })
 }
 

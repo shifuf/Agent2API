@@ -970,6 +970,7 @@ fn describe_balance_query_changes(
 ///
 /// 与公开形态相比，这里保留出网鉴权所需的 API Key、已解析出口及代理异常原因。
 /// 代理异常不能被查询与目录刷新误当成未配置代理。
+#[derive(Clone)]
 pub struct CustomCredential {
     /// 账号 id
     pub account_id: String,
@@ -989,6 +990,7 @@ pub struct CustomCredential {
     pub proxy_direct: bool,
     pub proxy_error: Option<String>,
     pub user_agent: String,
+    pub(crate) key_group: Option<Value>,
 }
 
 /// 一条记录 → 凭证快照（两个入口共用一份取数口径，不会各漂一份）
@@ -1024,5 +1026,6 @@ fn credential_of_record(record: &StoredAccount) -> CustomCredential {
         proxy_direct,
         proxy_error,
         user_agent: fields.get("userAgent").and_then(Value::as_str).unwrap_or("").to_owned(),
+        key_group: fields.get("keyGroup").cloned(),
     }
 }
