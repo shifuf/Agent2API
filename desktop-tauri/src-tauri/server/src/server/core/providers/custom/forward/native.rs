@@ -37,7 +37,6 @@ pub(super) async fn forward(
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
-    recovery: Option<&super::session_recovery::Attempt>,
     protocols: &mut super::auto_protocol::Selection,
 ) -> Result<ForwardOutcome, GatewayError> {
     let requested = body.get("model").and_then(Value::as_str).unwrap_or("");
@@ -154,7 +153,8 @@ pub(super) async fn forward(
     quirks.apply_to(&mut headers);
     apply_user_agent_override(&mut headers,
         crate::server::core::user_agent::override_value(provider_id, user_agent));
-    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut outbound); }
+    crate::server::core::request_plugins::xingchi::apply(provider_id, account_id, &url,
+        protocol.as_str(), &mut outbound, telemetry).await?;
     let level = match protocol {
         WireProtocol::Anthropic => anthropic_thinking::effort(&outbound),
         WireProtocol::Responses => outbound

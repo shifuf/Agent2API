@@ -27,6 +27,7 @@ This server edition is a fork of [Agent2API](https://github.com/aimod-cc/Agent2A
 | **Failover and cooldowns** | Choose which errors trigger a retry or a switch. When consecutive failures reach the threshold, the gateway skips that channel until its cooldown expires. |
 | **Gateway keys** | Limit each application to specific channels, accounts, routing groups, models and usage quotas. Cloned keys inherit these limits. |
 | **Request tracing and costs** | Review attempts and switches on the request timeline. Check token usage, cache hit rates and billing multipliers against request reports. |
+| **Turn Guard** | Run the original xingchi-turn-guard algorithm before sending. Compact by turns or tokens, with checkpoint summaries and lightweight handoffs selected per account. |
 
 For example, publish three channels ordered A → B → C as `team-chat`. If A is cooling down, the gateway starts with B. If B fails before sending content, the gateway can try C when the error policy, remaining retries and key permissions allow it. The application keeps requesting `team-chat`.
 

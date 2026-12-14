@@ -3,6 +3,18 @@ export type RequestPluginConfig = {
   accountIds: string[]
   headerName: 'session_id' | 'session-id' | 'x-conversation-id'
   maxAttempts: 1
+  tokenAccountIds: string[]
+  mode: 'checkpoint' | 'handoff' | 'paused'
+  maxTurns: number
+  keepRecentTurns: number
+  handoffKeepTurns: number
+  turnGuardEnabled: boolean
+  openMindsEnabled: boolean
+  openMindsTokenBudget: number
+  openMindsFoldStep: number
+  rotateCacheKey: boolean
+  maxDigestChars: number
+  logCompactions: boolean
 }
 
 export type RequestPluginSummary = {
@@ -11,6 +23,8 @@ export type RequestPluginSummary = {
   description: string
   runtime: 'host'
   enabled: boolean
+  sourceUrl: string
+  sourceVersion: string
 }
 
 export type RequestPluginView = {

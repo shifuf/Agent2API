@@ -566,3 +566,9 @@ Release 裡的 `Agent2API-<版本>.ipa` **預設是未簽名包** —— 蘋果�
 3. 保留管理員工作階段，在「設定 → 帳戶 → 既有登入設定 → 登入驗證方式」選擇 Turnstile，輸入 site key、secret key 與靜態站台的 `https://主機名稱`（不含連接埠或路徑）。啟用此端的人機驗證後，用私密視窗測試密碼登入。
 
 伺服器必須同時驗證成功、精確的靜態站台主機名稱及 `action=agent2api_panel`。網路或驗證失敗不會略過驗證或切換到 ALTCHA。可從保留的工作階段改回 ALTCHA；Cloudflare 公開測試密鑰不傳回所需的 action，不能用來驗收正式登入。
+
+## 星馳會話續接與百輪守護
+
+在「插件 → 閘道擴充 → 星馳會話續接 · 百輪守護」選擇現有帳號並儲存。輪數壓縮支援 Responses、Chat Completions 與 Anthropic，預設超過 85 輪時生成摘要，錨點模式保留至少 30 輪，交接模式保留至少 12 輪。token 壓縮僅處理 Responses，預設門檻為 260000，每批摺疊 50000。
+
+本儲存庫 3.6.10 伺服器熱修復採用 [xingchi-turn-guard v1.2.0](https://github.com/q80480305/xingchi-turn-guard/tree/30bcbcadda9373ce6117608cc4834d90439ecaed) 的 MIT 原始演算法。舊設定的開關與帳號範圍自動沿用，新參數採用預設值。僅改寫出站副本，摘要受字元上限限制，歷史細節可能省略。日誌只記錄策略、輪數與錨點。

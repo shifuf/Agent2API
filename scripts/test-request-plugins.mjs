@@ -79,18 +79,18 @@ try {
   const configured = (await api('/api/custom-providers')).providers
   const account = id => configured.find(provider => provider.id === id).keyGroups[0].accountIds[0]
   view = await api(endpoint)
-  assert.deepEqual(new Set(view.accounts.map(item => item.id)), new Set(providers.slice(0, 2).map(account)))
+  assert.deepEqual(new Set(view.accounts.map(item => item.id)), new Set(providers.map(account)))
   assert.ok(!JSON.stringify(view).includes(secret))
-  checks.push('only actual Xingchi Responses accounts are listed without secrets')
+  checks.push('compatible saved accounts are listed without secrets')
   await api(`/api/accounts/${account(providers[1])}`, 'PATCH', { baseUrl: 'https://example.invalid/v1' })
   await api(`/api/accounts/${account(providers[2])}`, 'PATCH', { baseUrl: 'https://api.xingchiapi.com/v1' })
   view = await api(endpoint)
-  assert.deepEqual(new Set(view.accounts.map(item => item.id)), new Set([account(providers[0]), account(providers[2])]))
-  checks.push('account overrides in both directions and URL suffix match actual runtime eligibility')
-  const saved = { enabled: true, accountIds: [account(providers[0])], headerName: 'session_id', maxAttempts: 1 }
+  assert.deepEqual(new Set(view.accounts.map(item => item.id)), new Set(providers.map(account)))
+  checks.push('strategy selection remains explicit after account URL changes')
+  const saved = { ...view.config, enabled: true, accountIds: [account(providers[0])], headerName: 'session_id', maxAttempts: 1 }
   for (const invalid of [
-    { ...saved, accountIds: [account(providers[1])] }, { ...saved, accountIds: [] },
-    { ...saved, headerName: 'authorization' }, { ...saved, maxAttempts: 2 }, { ...saved, surprise: true },
+    { ...saved, accountIds: ['missing-account'] }, { ...saved, accountIds: [] },
+    { ...saved, headerName: 'authorization' }, { ...saved, maxAttempts: 2 }, { ...saved, surprise: true }, { ...saved, maxTurns: 99 }, { ...saved, tokenAccountIds: ['missing-account'] },
   ]) await api(endpoint, 'PUT', { config: invalid, revision: view.revision }, 400)
   assert.equal((await api(endpoint)).revision, view.revision)
   checks.push('invalid channel, empty selection, credential header, excess retries and unknown fields rejected atomically')
@@ -106,6 +106,95 @@ try {
   view = await api(endpoint)
   assert.equal((await api(endpoint, 'PUT', { config: { ...saved, enabled: false }, revision: view.revision })).config.enabled, false)
   checks.push('plugin can be disabled explicitly')
+  const calls = []
+  const frame = value => `data: ${JSON.stringify(value)}\n\n`
+  const mock = http.createServer(async (request, response) => {
+    if (request.method === 'GET') { response.setHeader('Content-Type', 'application/json'); response.end(JSON.stringify({ data: [{ id: 'wire' }] })); return }
+    const chunks = []; for await (const chunk of request) chunks.push(chunk)
+    const body = JSON.parse(Buffer.concat(chunks).toString())
+    calls.push({ path: request.url, body, headers: request.headers })
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if (request.url.endsWith('/responses')) {
+      response.write(frame({ type: 'response.output_text.delta', delta: 'guard-ok' }))
+      response.end(frame({ type: 'response.completed', response: { id: 'guard-response', model: body.model,
+        status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'guard-ok' }] }],
+        usage: { input_tokens: 1, output_tokens: 1 } } }))
+    } else if (request.url.endsWith('/messages')) {
+      response.write(frame({ type: 'message_start', message: { id: 'guard-message', role: 'assistant', model: body.model, usage: { input_tokens: 1 } } }))
+      response.write(frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'guard-ok' } }))
+      response.write(frame({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }))
+      response.end(frame({ type: 'message_stop' }))
+    } else {
+      response.write(frame({ id: 'guard-chat', object: 'chat.completion.chunk', model: body.model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'guard-ok' }, finish_reason: null }] }))
+      response.end(frame({ id: 'guard-chat', object: 'chat.completion.chunk', model: body.model,
+        choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + 'data: [DONE]\n\n')
+    }
+  }).listen(0, '127.0.0.1')
+  await once(mock, 'listening')
+  try {
+    for (const protocol of ['responses', 'chat_completions', 'anthropic']) {
+      const added = await api('/api/custom-providers', 'POST', { name: `Guard ${protocol}`, protocol,
+        baseUrl: `http://127.0.0.1:${mock.address().port}/v1`, models: [{ id: 'wire', enabled: true }],
+        keyGroups: [{ id: 'keys', enabled: true, models: ['wire'], apiKeys: ['local-fixture-key'] }] })
+      const source = added.provider.id
+      const accountId = added.accounts[0].id
+      const catalog = await api('/api/routing/groups')
+      const model = `guard-${protocol}`
+      await api('/api/routing/groups', 'PUT', { id: model, revision: catalog.newRevision,
+        group: { id: model, model, name: model, enabled: true, strategy: 'order', sticky: 'off',
+          members: [{ id: 'source', provider: source, model: 'wire', included: true, accountScope: 'all', accounts: [] }] } })
+      view = await api(endpoint)
+      const config = { ...view.config, enabled: true, accountIds: [accountId], tokenAccountIds: [] }
+      await api(endpoint, 'PUT', { config, revision: view.revision })
+      const history = [{ role: 'user', content: 'initial task' }]
+      for (let i = 0; i < 100; i++) {
+        history.push({ role: 'assistant', content: `answer ${i}` }, { role: 'user', content: `steer ${i}` })
+      }
+      const before = calls.length
+      await api('/v1/chat/completions', 'POST', { model, stream: false, messages: history,
+        prompt_cache_key: 'fixture-session' }, 200, { Authorization: `Bearer ${key}` })
+      assert.equal(calls.length, before + 1, 'Guard compacts before the first actual upstream send')
+      const sent = calls.at(-1).body
+      const serialized = JSON.stringify(sent)
+      assert.ok(serialized.includes('turn-guard-checkpoint'))
+      assert.ok(serialized.includes('initial task') && serialized.includes('steer 99'))
+      assert.equal(calls.at(-1).headers.authorization || calls.at(-1).headers['x-api-key'],
+        protocol === 'anthropic' ? 'local-fixture-key' : 'Bearer local-fixture-key')
+      assert.equal(sent.model, 'wire')
+      if (protocol === 'responses') assert.ok(sent.prompt_cache_key.endsWith('-ep1'))
+      assert.equal(history.length,201,'Client history remains intact')
+      checks.push(`actual routed ${protocol} sender compacts before sending and preserves credentials, initial task and tail`)
+      if (protocol === 'responses') {
+        const input = [{ role: 'system', content: 'system exact' }, { role: 'user', content: 'initial task' }]
+        for (let i = 0; i < 100; i++) {
+          input.push({ type: 'function_call', call_id: `call-${i}`, name: 'exec_command', arguments: '{"cmd":"echo fixture"}' },
+            { type: 'function_call_output', call_id: `call-${i}`, output: 'fixture' }, { role: 'user', content: `steer ${i}` })
+        }
+        const original = JSON.stringify(input)
+        const request = { model, stream: false, input, prompt_cache_key: 'native-session' }
+        await api('/v1/responses', 'POST', request, 200, { Authorization: `Bearer ${key}` })
+        assert.equal(calls.at(-1).body.prompt_cache_key, 'native-session-ep1')
+        assert.ok(JSON.stringify(calls.at(-1).body).includes('turn-guard-checkpoint'))
+        assert.equal(JSON.stringify(input), original)
+        const tail = calls.at(-1).body.input
+        const firstCall = tail.find(item => item.type === 'function_call')
+        assert.equal(firstCall.call_id, 'call-55')
+        assert.ok(tail.some(item => item.type === 'function_call_output' && item.call_id === 'call-55'))
+        view = await api(endpoint)
+        await api(endpoint, 'PUT', { config: { ...view.config, mode: 'handoff' }, revision: view.revision })
+        await api('/v1/responses', 'POST', { ...request, input: input.slice(0, 2 + 86 * 3) }, 200, { Authorization: `Bearer ${key}` })
+        assert.ok(JSON.stringify(calls.at(-1).body).includes('turn-guard-session-handoff'))
+        view = await api(endpoint)
+        await api(endpoint, 'PUT', { config: { ...view.config, enabled: false }, revision: view.revision })
+        await api('/v1/responses', 'POST', request, 200, { Authorization: `Bearer ${key}` })
+        assert.equal(calls.at(-1).body.prompt_cache_key, 'native-session')
+        assert.deepEqual(calls.at(-1).body.input, input)
+        checks.push('native Responses tools, handoff mode, original history and disabled pass-through verified')
+      }
+
+    }
+  } finally { mock.closeAllConnections(); await new Promise(resolve => mock.close(resolve)) }
   console.log(`PASS request plugin HTTP ${checks.length}/${checks.length}: ${checks.join('; ')}`)
 } catch (error) { console.error(error.stack); process.exitCode = 1 }
 finally {

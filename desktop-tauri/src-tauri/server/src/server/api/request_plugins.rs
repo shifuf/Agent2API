@@ -11,10 +11,7 @@ fn accounts(state: &ServerState) -> Vec<Value> {
     snapshot.public_accounts.iter().filter_map(|account| {
         let provider=crate::server::core::routing::provider_of(account);
         let config=custom_providers::get(provider)?;
-        let base=account.get("baseUrl").and_then(Value::as_str).map(str::trim).filter(|value|!value.is_empty())
-            .or_else(||config["baseUrl"].as_str())?;
-        let target=xingchi::responses_endpoint(base,config["urlSuffix"].as_str().unwrap_or(""));
-        if !xingchi::accepts_endpoint(&target) || config["protocol"].as_str()!=Some("responses") { return None; }
+        if !["responses", "chat_completions", "anthropic"].contains(&config["protocol"].as_str().unwrap_or("")) { return None; }
         Some(json!({"id":account["id"],"provider":provider,"enabled":account["enabled"],
             "name":account.get("displayName").or_else(||account.get("name")).unwrap_or(&Value::Null)}))
     }).collect()

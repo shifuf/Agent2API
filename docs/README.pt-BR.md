@@ -27,6 +27,7 @@ Esta edição para servidores deriva do [Agent2API](https://github.com/aimod-cc/
 | **Alternância e suspensão** | Escolha quais erros permitem repetir a solicitação ou trocar de canal. Ao atingir o limite de falhas consecutivas, o gateway ignora o canal até o fim da suspensão. |
 | **Chaves do gateway** | Restrinja canais, contas, grupos, modelos e cotas de uso por aplicativo. As chaves clonadas herdam esses limites. |
 | **Rastreamento e custos** | Acompanhe cada tentativa e troca na linha do tempo da solicitação. Confira o consumo de tokens, a taxa de acerto do cache e os multiplicadores de cobrança com os relatórios. |
+| **Turn Guard** | Usa o algoritmo original do xingchi-turn-guard antes do envio. Compacta por turnos ou tokens, com resumos de checkpoint e passagem leve por conta. |
 
 Por exemplo, publique três canais na ordem A → B → C com o ID `team-chat`. Se A estiver suspenso, o gateway começa por B. Se B falhar antes de enviar conteúdo, o gateway pode tentar C conforme a política de erros, as tentativas disponíveis e as permissões da chave. O aplicativo continua solicitando `team-chat`.
 

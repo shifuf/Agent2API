@@ -631,7 +631,6 @@ pub struct RequestTelemetry {
     host_request_defaults: std::sync::OnceLock<host_defaults::HostRequestDefaults>,
     active_attempt: Mutex<Option<ActiveAttempt>>,
     upstream_stream_end: std::sync::atomic::AtomicU8,
-    session_recovery_used: Arc<std::sync::atomic::AtomicBool>,
     request_retries: Arc<Mutex<RetryUsage>>,
     protocol_failures: Arc<Mutex<retries::ProtocolFailures>>,
     inner: Mutex<TelemetrySnapshot>,
@@ -744,7 +743,6 @@ impl RequestTelemetry {
             host_request_defaults: std::sync::OnceLock::new(),
             active_attempt: Mutex::new(None),
             upstream_stream_end: std::sync::atomic::AtomicU8::new(0),
-            session_recovery_used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             request_retries: Arc::new(Mutex::new(RetryUsage::default())),
             protocol_failures: Arc::new(Mutex::new(std::collections::HashMap::new())),
             inner: Mutex::new(snapshot),
@@ -780,7 +778,6 @@ impl RequestTelemetry {
     /// 仅供构造新子遥测，不能把一份已在使用的遥测改绑到另一请求。
     pub(crate) fn child_with_id(&self) -> Self {
         let mut telemetry = Self::with_replay_guard(Arc::clone(&self.replay_guard));
-        telemetry.session_recovery_used=Arc::clone(&self.session_recovery_used);
         telemetry.privacy_vault = Arc::clone(&self.privacy_vault);
         telemetry.privacy_active = self.privacy_active;
         telemetry.model_key = self.model_key.clone();
@@ -796,7 +793,6 @@ impl RequestTelemetry {
         cancel: Arc<super::cancellation::CancelToken>,
     ) -> Arc<Self> {
         let mut telemetry = Self::with_replay_guard(Arc::new(self.replay_guard.parallel_branch()));
-        telemetry.session_recovery_used=Arc::clone(&self.session_recovery_used);
         telemetry.request_retries=Arc::clone(&self.request_retries);
         telemetry.protocol_failures=Arc::clone(&self.protocol_failures);
         telemetry.privacy_vault=Arc::clone(&self.privacy_vault);
@@ -814,10 +810,6 @@ impl RequestTelemetry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    pub(crate) fn try_claim_session_recovery(&self) -> bool {
-        self.session_recovery_used.compare_exchange(false,true,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok()
     }
 
     /// 并发请求某一路胜出后：把胜出分支的当前快照与全量尝试链合并到主请求遥测，

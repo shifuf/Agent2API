@@ -77,7 +77,6 @@ mod parallel_exec;
 mod parallel_loop;
 mod provider_loop;
 pub(crate) use provider_loop::RetryBudget;
-pub(crate) fn new_recovery_session_id() -> String { request::new_conversation_id() }
 mod plugin_forward;
 pub(crate) mod replay_guard;
 pub(crate) mod retry_after;

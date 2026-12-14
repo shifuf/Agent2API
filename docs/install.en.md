@@ -552,3 +552,9 @@ The default ALTCHA verifier needs no external service. Turnstile requires a **se
 3. Keep an admin session open. Under Settings → Account → Existing login settings → Login verification method, select Turnstile and enter the site key, secret key and static site's `https://hostname` (no port or path). Enable the captcha switch for this deployment and test password login in a private window.
 
 The server requires successful verification, the exact static hostname and `action=agent2api_panel`. Network or validation failures never bypass verification or fall back to ALTCHA. Use the existing admin session to switch back. Cloudflare's public test secrets omit the required action; they cannot validate production login.
+
+## Xingchi session continuation and Turn Guard
+
+In Plugins → Gateway extensions → Xingchi session continuation · Turn Guard, select existing accounts and save. Turn compaction supports Responses, Chat Completions and Anthropic. Above 85 turns, checkpoint mode keeps at least 30 recent turns and handoff mode at least 12. Token compaction supports Responses only, with a default budget of 260000 and a fold step of 50000.
+
+The 3.6.10 server hotfix uses the original MIT-licensed [xingchi-turn-guard v1.2.0](https://github.com/q80480305/xingchi-turn-guard/tree/30bcbcadda9373ce6117608cc4834d90439ecaed) algorithm. Existing switches and account selections carry over, and new settings use defaults. Only the outgoing copy is changed. Summaries have a character limit and can omit historical details. Logs record the strategy, turn counts and checkpoint.

@@ -552,3 +552,9 @@ O ALTCHA padrão dispensa serviços externos. O Turnstile exige **um site HTTPS 
 3. Mantenha uma sessão administrativa aberta. Em Configurações → Conta → Configurações de login existentes → Método de verificação do login, selecione Turnstile, informe a site key, a secret key e `https://host` do site estático (sem porta ou caminho). Ative a verificação nesse ambiente e teste o login por senha em uma janela privativa.
 
 O servidor exige sucesso, correspondência exata do host estático e `action=agent2api_panel`. Falhas de rede ou validação não ignoram a verificação nem mudam para ALTCHA. Use a sessão aberta para voltar ao ALTCHA. As chaves públicas de teste da Cloudflare não retornam a ação exigida e não validam o login de produção.
+
+## Continuação de sessão Xingchi e Turn Guard
+
+Em Plugins → Extensões do gateway → Continuação de sessão Xingchi · Turn Guard, selecione contas existentes e salve. A compactação por turnos suporta Responses, Chat Completions e Anthropic. Acima de 85 turnos, o checkpoint mantém pelo menos 30 turnos recentes e a passagem pelo menos 12. Por tokens, somente Responses é suportado, com limite padrão de 260000 e lote de 50000.
+
+O ajuste do servidor 3.6.10 usa o algoritmo original de [xingchi-turn-guard v1.2.0](https://github.com/q80480305/xingchi-turn-guard/tree/30bcbcadda9373ce6117608cc4834d90439ecaed) sob MIT. As opções existentes e as contas selecionadas são preservadas, e novas opções usam valores padrão. Somente a cópia enviada é alterada. O resumo tem limite de caracteres e pode omitir detalhes históricos. Os logs registram estratégia, turnos e checkpoint.

@@ -86,7 +86,6 @@ mod native;
 mod errors;
 mod rerank;
 mod translate;
-pub(crate) mod session_recovery;
 pub(crate) use decisions::forward as forward_decisions;
 pub(crate) use embeddings::forward as forward_embeddings;
 pub(crate) use images::forward as forward_images;
@@ -162,7 +161,6 @@ pub(crate) async fn forward(
                 chat
             })
     });
-    let mut recovery = None;
     loop {
         if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
         if telemetry.replay_guard().blocked() || telemetry.response_started() {
@@ -175,10 +173,9 @@ pub(crate) async fn forward(
         let request_body = if protocols.switched() { canonical_body.as_ref().unwrap_or(body) } else { body };
         let request_native = if protocols.switched() { None } else { native_protocol };
         let result = forward_once(store, provider_id, account_id, request_body, request_native, client_headers,
-            route_model, source_test, inherit_default_reasoning, proxy.clone(), system_proxy_when_unset, stream, telemetry, slot, connections, &mut recovery, &mut protocols).await;
+            route_model, source_test, inherit_default_reasoning, proxy.clone(), system_proxy_when_unset, stream, telemetry, slot, connections, &mut protocols).await;
         match result {
-            Err(mut error) => {
-                if let Some(attempt) = &recovery { attempt.attach_policy(&mut error, budget); }
+            Err(error) => {
                 if protocols.automatic() {
                     telemetry.record_protocol_error(provider_id, account_id, &model, protocols.protocol(), &error, protocols.rejected);
                 }
@@ -191,16 +188,11 @@ pub(crate) async fn forward(
                     let Some(delay) = telemetry.reserve_protocol_retry(provider_id, account_id, &model, protocols.next_protocol(), &error, budget) else { return Err(error); };
                     let previous = protocols.protocol().to_string();
                     protocols.advance();
-                    recovery = None;
                     telemetry.note_attempt_retry(&format!("上游明确拒绝当前协议 {previous}，切换为 {}", protocols.protocol()),
                         Some(i64::from(error.status_code)), delay);
                     delay
                 } else {
-                    let next = recovery.as_ref().and_then(|attempt| attempt.next(body, &error, telemetry, budget));
-                    let Some((attempt, delay)) = next else { return Err(error); };
-                    telemetry.note_attempt_retry("上游会话轮次到顶，按提供商会话头契约切换新会话重发", Some(i64::from(error.status_code)), delay);
-                    recovery = Some(attempt);
-                    delay
+                    return Err(error);
                 };
                 let wait = tokio::time::sleep(std::time::Duration::from_millis(delay));
                 if let Some(cancel) = telemetry.cancel_token() {
@@ -232,7 +224,6 @@ async fn forward_once(
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
-    recovery: &mut Option<session_recovery::Attempt>,
     protocols: &mut auto_protocol::Selection,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 配置与凭证（顺序：先家后账号，错误文案各自指向要修的地方）──────
@@ -348,27 +339,6 @@ async fn forward_once(
     // 最终地址之后**再过一次读侧迁移（提供商层已在 `custom_providers::item_of`
     // 过了一遍，账号覆盖项只在这里能碰到）。
     let base_url = custom_providers::migrate_base_url(&base_url, quirks.emulate_opencode);
-    let recovery_endpoint = if native_protocol == Some(WireProtocol::Responses)
-        || native_protocol.is_none() && matches!(kind, Some(OutboundKind::Responses)) {
-        crate::server::core::request_plugins::xingchi::responses_endpoint(&base_url, &quirks.url_suffix)
-    } else { String::new() };
-    let plugin_settings = crate::server::core::request_plugins::xingchi::settings_for(account_id);
-    let allowed_settings = plugin_settings.as_ref().filter(|_| session_recovery::target_allowed(&recovery_endpoint));
-    if recovery.as_ref().is_some_and(|attempt| !allowed_settings.is_some_and(|settings| attempt.matches(settings))) {
-        return Err(GatewayError::with_status(409, "续接插件配置或上游地址已改变，未重发请求")
-            .with_code("session_recovery_configuration_changed"));
-    }
-    if recovery.is_none() {
-        // Advanced provider fields are part of the real outgoing history.
-        // A server-side conversation reference must disable session recovery too.
-        *recovery = allowed_settings.and_then(|settings| {
-            let mut recovery_body = body.clone();
-            quirks.apply_extra_body(&mut recovery_body);
-            session_recovery::Attempt::prepare(
-                settings, provider_id, account_id, client_headers, &recovery_body, &recovery_endpoint)
-        });
-    }
-    let recovery = recovery.as_ref();
     let compatible_body = strip_assistant_reasoning(body, &provider, protocol);
     let body = compatible_body.as_ref();
     let user_agent = crate::server::core::user_agent::override_value(provider_id, &credential.user_agent);
@@ -378,7 +348,7 @@ async fn forward_once(
         }
         return Box::pin(native::forward(
             native_protocol, provider_id, account_id, &credential.api_key, user_agent,
-            &base_url, &quirks, body, route_model, source_test, inherit_default_reasoning, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections, recovery, protocols,
+            &base_url, &quirks, body, route_model, source_test, inherit_default_reasoning, client_headers, proxy, system_proxy_when_unset, stream, telemetry, slot, connections, protocols,
         ))
         .await;
     }
@@ -401,7 +371,6 @@ async fn forward_once(
             telemetry,
             slot,
             connections,
-            recovery,
             protocols,
         ))
         .await;
@@ -457,6 +426,8 @@ async fn forward_once(
         model_rules::read_client_level(&outbound).filter(|level| !model_rules::reasoning_is_off(level)),
     );
     super::tool_schema::normalize_grok_tools(&mut outbound);
+    crate::server::core::request_plugins::xingchi::apply(provider_id, account_id, &url,
+        "chat", &mut outbound, telemetry).await?;
     let payload = serde_json::to_string(&outbound)
         .map_err(|error| GatewayError::with_status(500, format!("请求体序列化失败: {error}")))?;
     // ── 出站头（三段拼装，顺序不可换）────────────────────────────
@@ -478,8 +449,10 @@ async fn forward_once(
     quirks.apply_to(&mut headers);
     // 只有提供商允许的账号覆盖才在配套请求头之后生效。
     apply_user_agent_override(&mut headers, user_agent);
-    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut outbound); }
 
+    if let Some(capture) = telemetry.capture() {
+        capture.reset_request(&url, provider_id, &headers, &outbound);
+    }
     let outbound_model = outbound.get("model").and_then(Value::as_str).unwrap_or("");
     logging::verbose(
         "[CustomProvider]",
@@ -786,7 +759,6 @@ async fn forward_translated(
     telemetry: &Arc<RequestTelemetry>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
-    recovery: Option<&session_recovery::Attempt>,
     protocols: &mut auto_protocol::Selection,
 ) -> Result<ForwardOutcome, GatewayError> {
     // ── 请求体：先在 chat 体上做自定义语义的改写，再整体翻译 ──────
@@ -921,7 +893,8 @@ async fn forward_translated(
         }
     };
     quirks.apply_extra_body(&mut payload);
-    if let Some(recovery) = recovery { recovery.apply(&mut headers, &mut payload); }
+    crate::server::core::request_plugins::xingchi::apply(provider_id, account_id, &url,
+        kind.label(), &mut payload, telemetry).await?;
     super::tool_schema::normalize_grok_tools(&mut payload);
     let level = match kind {
         OutboundKind::Anthropic => crate::server::core::protocol::anthropic_thinking::effort(&payload),
@@ -971,8 +944,6 @@ async fn forward_translated(
     // 上游字节流先过协议翻译（→ 标准 chat SSE），再交给既有消费层：
     // 流式进 ForwardStream（reasoning 合并 / usage 提取 / model 回写），
     // 非流式进聚合器 —— 槽位与连接计数的移交时序与 chat 分支逐字同构
-    let preflighted = recovery.is_some() && matches!(kind, OutboundKind::Responses);
-    let response = if preflighted { session_recovery::preflight(response, telemetry).await? } else { response };
     let translated = ProtocolTranslateStream::new(
         kind,
         &wire_model,
@@ -980,7 +951,7 @@ async fn forward_translated(
         response,
         telemetry,
     );
-    let translated = Box::pin(if preflighted { translated.already_captured() } else { translated });
+    let translated = Box::pin(translated);
     if stream {
         Ok(ForwardOutcome::Stream {
             status,
