@@ -2,27 +2,35 @@
 
 # Agent2API
 
-**Gateway de roteamento de IA + gerenciamento de clientes Agent, unificando APIs de modelos e configurações locais**
+**Gerencie provedores de IA, contas e modelos em um único gateway**
 
 [English](../README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-Hant.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | **Português (BR)**
 
 [![license](https://img.shields.io/badge/license-AGPL--3.0-green)](../LICENSE)
 [![release](https://img.shields.io/github/v/release/shifuf/Agent2API?include_prereleases)](https://github.com/shifuf/Agent2API/releases/latest)
-[![docker pulls](https://img.shields.io/docker/pulls/aimodcc/agent2api)](https://hub.docker.com/r/aimodcc/agent2api)
-[![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
-[![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
+[![server](https://img.shields.io/badge/server-Linux%20%7C%20Docker-blue)](./install.pt-BR.md)
+[![stars](https://img.shields.io/github/stars/shifuf/Agent2API?style=flat&color=yellow)](https://github.com/shifuf/Agent2API/stargazers)
 
 [✨ Principais recursos](#-principais-recursos) • [💬 Comunidade e suporte](#-comunidade-e-suporte) • [🚀 Início rápido](#-início-rápido) • [📦 Instalação e implantação](./install.pt-BR.md) • [📸 Guia visual e capturas de tela](#-guia-visual-e-capturas-de-tela) • [🔧 Desenvolvimento e build](#-desenvolvimento-e-build) • [📜 Aviso de uso](#-aviso-de-uso)
 
 </div>
 
-Fork de [Agent2API](https://github.com/aimod-cc/Agent2API) para servidores sob AGPL-3.0-only. Inclui grupos de roteamento, seleção de modelos por chave e detecção automática de protocolo. Compile a imagem Docker a partir do código da tag desejada.
-
----
-
-O Agent2API é um **gateway de roteamento de IA com gerenciamento de clientes Agent**. Ele conecta provedores personalizados a uma API unificada e centraliza o roteamento de contas, mapeamento de modelos, chaves do gateway e relatórios. Também permite importar, alternar e visualizar previamente as configurações de conexão de clientes Agent locais.
+Esta edição para servidores deriva do [Agent2API](https://github.com/aimod-cc/Agent2API) e mantém a licença AGPL-3.0-only. A administração configura os provedores no painel web. Cada aplicativo usa a URL do gateway, uma chave e um ID público de modelo.
 
 ## ✨ Principais recursos
+
+| Recurso | O que você pode fazer no painel |
+| --- | --- |
+| **Grupos de roteamento** | Publique modelos de vários canais com um único ID. Defina uma ordem de preferência, distribua o tráfego por peso ou dê preferência à mesma conta durante a conversa. |
+| **Sincronização de modelos** | Ao consultar um canal salvo no gerenciamento de modelos, os novos modelos entram na lista da conta usada na consulta. Importe os modelos desejados para selecioná-los no roteamento. |
+| **Detecção de protocolo** | Ative por canal. Se o provedor rejeitar o endpoint, o gateway pode tentar um protocolo compatível dentro do limite de tentativas. A escolha explícita por modelo tem prioridade. |
+| **Alternância e suspensão** | Escolha quais erros permitem repetir a solicitação ou trocar de canal. Ao atingir o limite de falhas consecutivas, o gateway ignora o canal até o fim da suspensão. |
+| **Chaves do gateway** | Restrinja canais, contas, grupos, modelos e cotas de uso por aplicativo. As chaves clonadas herdam esses limites. |
+| **Rastreamento e custos** | Acompanhe cada tentativa e troca na linha do tempo da solicitação. Confira o consumo de tokens, a taxa de acerto do cache e os multiplicadores de cobrança com os relatórios. |
+
+Por exemplo, publique três canais na ordem A → B → C com o ID `team-chat`. Se A estiver suspenso, o gateway começa por B. Se B falhar antes de enviar conteúdo, o gateway pode tentar C conforme a política de erros, as tentativas disponíveis e as permissões da chave. O aplicativo continua solicitando `team-chat`.
+
+### Outros recursos
 
 - 🔌 **APIs de modelos unificadas** — OpenAI Chat / Responses / Images, Anthropic Messages e catálogo unificado; Raccoon, Loomy, ModelScope, WorkBuddy e Doubao Work geram imagens, e Raccoon, Loomy, ModelScope e WorkBuddy também editam imagens de referência. Ambos os recursos estão disponíveis como ferramentas do assistente de IA
 - 🧭 **Roteamento de IA** — modelos, prioridade de contas, balanceamento, afinidade de sessão e failover
@@ -66,38 +74,13 @@ Agradecemos à Beichen API, à IPWO e à ProxyLane por patrocinarem este projeto
 
 ## 🚀 Início rápido
 
-Três formas — escolha a que combina com o seu ambiente; **o guia completo de instalação, atualização, desinstalação e solução de problemas está em [Instalação e implantação](./install.pt-BR.md)**.
+Este repositório publica o código-fonte por tag de versão. Compile o `agent2api-server` ou crie uma imagem Docker a partir da tag desejada. [📦 Instalação e implantação](./install.pt-BR.md)
 
-| Forma | Artefato | Interface |
-| --- | --- | --- |
-| **Desktop** (Windows / macOS / Linux) | `Agent2API_<versão>_x64-setup.exe`, `_universal.dmg`, `_amd64.deb`, `_amd64.AppImage` | Janela do app |
-| **Servidor** (Windows Server / Linux, sem GUI) | `agent2api-server-windows-amd64.zip`, `agent2api-server-linux-<arch>.tar.gz` | Painel no navegador |
-| **Docker** | `ghcr.io/shifuf/agent2api:latest` (amd64 / arm64) | Painel no navegador |
-
-**Desktop**: adicione um canal e uma conta, publique um modelo em Gerenciamento de Modelos, crie uma chave do gateway e aplique o perfil na página "Agent", ou configure o cliente com `http://127.0.0.1:3065/v1` e essa chave. Recursos adicionais exigem o plugin correspondente.
-
-**Servidor** (sem GUI; registrado como serviço do sistema e iniciado no boot):
-
-```bash
-# Linux
-tar -xzf agent2api-server-linux-amd64.tar.gz && cd agent2api-server-linux-amd64 && sudo bash install.sh
-```
-
-```powershell
-# Windows Server (PowerShell como administrador)
-Expand-Archive agent2api-server-windows-amd64.zip -DestinationPath C:\agent2api-pkg
-cd C:\agent2api-pkg; .\install-service.ps1
-```
-
-**Docker**:
-
-```bash
-docker run -d --name agent2api --restart unless-stopped -p 3065:3065 -v ./data:/data ghcr.io/shifuf/agent2api:latest
-```
-
-Em qualquer forma, abra o painel depois (`http://127.0.0.1:3065/`; use o IP do host nas formas servidor e Docker), registre o administrador e crie uma chave na página "Gateway Keys". Teste de conectividade: `curl http://127.0.0.1:3065/health`
-
-**Celular**: abra `http://<IP do gateway>:3065/m` no navegador (dá para "Adicionar à tela inicial" e virar um PWA em tela cheia). Para um ícone próprio, instale o `Agent2API-<versão>.apk` (Android) ou `Agent2API-<versão>.ipa` (iOS, não assinado — reassine você mesmo) do Release. Detalhes: [Instalação e implantação → Celular](install.pt-BR.md#celular).
+| Etapa | Ação |
+| --- | --- |
+| **Painel web** | Adicione um canal e uma conta. Consulte os modelos do provedor e importe os desejados. |
+| **Publicação** | Crie e ative um grupo de roteamento. Gere uma chave do gateway que permita ao aplicativo acessar esse grupo. |
+| **Cliente** | Defina a URL base do cliente compatível com OpenAI como `<url-do-gateway>/v1`. Informe a chave do gateway e o ID público do grupo. |
 
 ## 📸 Guia visual e capturas de tela
 

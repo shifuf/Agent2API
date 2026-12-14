@@ -2,27 +2,35 @@
 
 # Agent2API
 
-**AI 라우팅 게이트웨이 + Agent 클라이언트 설정 관리로 모델 API와 로컬 설정을 통합**
+**하나의 게이트웨이에서 여러 AI 서비스와 계정, 모델 관리**
 
 [English](../README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-Hant.md) | [日本語](./README.ja.md) | **한국어** | [Português (BR)](./README.pt-BR.md)
 
 [![license](https://img.shields.io/badge/license-AGPL--3.0-green)](../LICENSE)
 [![release](https://img.shields.io/github/v/release/shifuf/Agent2API?include_prereleases)](https://github.com/shifuf/Agent2API/releases/latest)
-[![docker pulls](https://img.shields.io/docker/pulls/aimodcc/agent2api)](https://hub.docker.com/r/aimodcc/agent2api)
-[![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
-[![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
+[![server](https://img.shields.io/badge/server-Linux%20%7C%20Docker-blue)](./install.ko.md)
+[![stars](https://img.shields.io/github/stars/shifuf/Agent2API?style=flat&color=yellow)](https://github.com/shifuf/Agent2API/stargazers)
 
 [✨ 핵심 기능](#-핵심-기능) • [💬 커뮤니티 및 지원](#-커뮤니티-및-지원) • [🚀 빠른 시작](#-빠른-시작) • [📦 설치와 배포](./install.ko.md) • [📸 사용 매뉴얼 & 화면 미리보기](#-사용-매뉴얼--화면-미리보기) • [🔧 개발 및 빌드](#-개발-및-빌드) • [📜 사용 고지](#-사용-고지)
 
 </div>
 
-[Agent2API](https://github.com/aimod-cc/Agent2API)의 서버용 포크입니다. AGPL-3.0-only에 따라 라우팅 그룹, 키별 모델 선택과 프로토콜 자동 감지를 제공합니다. 릴리스 태그의 소스로 Docker 이미지를 빌드하세요.
-
----
-
-Agent2API는 **AI 라우팅 게이트웨이와 Agent 클라이언트 설정 관리** 프로젝트입니다. 사용자 지정 AI 공급자를 통합 모델 API에 연결하고 계정 라우팅, 모델 매핑, 게이트웨이 키와 요청 리포트를 한곳에서 관리합니다. 로컬 Agent 클라이언트의 연결 프로필 가져오기, 전환, 쓰기 미리보기도 지원합니다.
+이 프로젝트는 [Agent2API](https://github.com/aimod-cc/Agent2API)를 기반으로 한 서버 버전이며 AGPL-3.0-only 라이선스를 따릅니다. 관리자는 웹 패널에서 업스트림 서비스를 설정합니다. 앱은 게이트웨이 URL과 게이트웨이 키, 공개 모델 ID로 연결합니다.
 
 ## ✨ 핵심 기능
+
+| 기능 | 관리 패널에서 할 수 있는 일 |
+| --- | --- |
+| **라우팅 그룹** | 여러 채널의 모델을 하나의 ID로 공개합니다. 순서대로 전환하거나 가중치로 트래픽을 분산할 수 있으며 같은 대화에서는 기존 계정을 우선할 수 있습니다. |
+| **모델 동기화** | 모델 관리에서 저장된 채널의 모델을 조회하면 새 모델이 조회에 사용한 계정의 모델 목록에 추가됩니다. 필요한 모델을 가져오면 라우팅 그룹에서 선택할 수 있습니다. |
+| **프로토콜 자동 감지** | 채널별로 활성화합니다. 업스트림이 엔드포인트를 거부하면 재시도 한도 내에서 호환 프로토콜을 시도합니다. 모델별로 지정한 프로토콜이 우선합니다. |
+| **장애 조치와 일시 정지** | 오류 유형에 따라 재시도하거나 채널을 전환합니다. 연속 실패 횟수가 기준에 도달하면 대기 시간이 끝날 때까지 해당 채널을 건너뜁니다. |
+| **게이트웨이 키** | 앱별로 사용 가능한 채널, 계정, 라우팅 그룹, 모델과 사용량을 제한합니다. 키를 복제하면 제한도 함께 복사됩니다. |
+| **요청 추적과 비용** | 요청 타임라인에서 각 시도와 전환을 추적하고 보고서와 대조해 토큰 사용량, 캐시 적중률, 과금 배율을 확인합니다. |
+
+예를 들어 A → B → C 순서로 시도하는 그룹을 `team-chat`으로 공개합니다. A가 일시 정지 상태라면 B부터 시작합니다. B가 응답 내용을 보내기 전에 실패하면 오류 정책, 남은 재시도 횟수와 키 권한에 따라 C를 시도합니다. 앱은 계속 `team-chat`을 요청합니다.
+
+### 기타 기능
 
 - 🔌 **통합 모델 API** — OpenAI Chat / Responses / Images, Anthropic Messages 및 통합 모델 목록. Raccoon, Loomy, ModelScope, WorkBuddy, Doubao Work가 이미지 생성을 제공하며 Raccoon, Loomy, ModelScope, WorkBuddy는 참조 이미지 편집도 지원. 생성과 편집은 AI 어시스턴트 도구로도 사용 가능
 - 🧭 **AI 라우팅** — 모델 매핑, 계정 우선순위, 부하 분산, 세션 고정 및 장애 전환
@@ -66,38 +74,13 @@ Agent2API는 **AI 라우팅 게이트웨이와 Agent 클라이언트 설정 관�
 
 ## 🚀 빠른 시작
 
-세 가지 형태 중 환경에 맞는 것을 고르세요. **설치, 업그레이드, 제거, 문제 해결의 전체 안내는 [설치와 배포](./install.ko.md) 에 있습니다**.
+이 저장소는 버전 태그별로 소스 코드를 제공합니다. 원하는 태그에서 `agent2api-server` 또는 Docker 이미지를 빌드하세요. [📦 설치와 배포](./install.ko.md)
 
-| 형태 | 산출물 | 인터페이스 |
-| --- | --- | --- |
-| **데스크톱**(Windows / macOS / Linux) | `Agent2API_<버전>_x64-setup.exe`, `_universal.dmg`, `_amd64.deb`, `_amd64.AppImage` | 앱 창 |
-| **서버**(Windows Server / Linux, GUI 없음) | `agent2api-server-windows-amd64.zip`, `agent2api-server-linux-<arch>.tar.gz` | 브라우저 패널 |
-| **Docker** | `ghcr.io/shifuf/agent2api:latest`(amd64 / arm64) | 브라우저 패널 |
-
-**데스크톱**: 채널과 계정을 추가하고 "모델 관리"에서 공개 모델을 추가한 뒤 게이트웨이 키를 만드세요. "Agent" 페이지에서 연결 설정을 적용하거나 클라이언트에 `http://127.0.0.1:3065/v1`과 해당 키를 입력하세요. 추가 기능은 해당 플러그인을 먼저 설치해야 합니다.
-
-**서버**(GUI 없음. 시스템 서비스로 등록되어 부팅 시 자동 시작):
-
-```bash
-# Linux
-tar -xzf agent2api-server-linux-amd64.tar.gz && cd agent2api-server-linux-amd64 && sudo bash install.sh
-```
-
-```powershell
-# Windows Server (관리자 PowerShell)
-Expand-Archive agent2api-server-windows-amd64.zip -DestinationPath C:\agent2api-pkg
-cd C:\agent2api-pkg; .\install-service.ps1
-```
-
-**Docker**:
-
-```bash
-docker run -d --name agent2api --restart unless-stopped -p 3065:3065 -v ./data:/data ghcr.io/shifuf/agent2api:latest
-```
-
-어느 형태든 설치 후 패널(`http://127.0.0.1:3065/`. 서버와 Docker 는 호스트 IP 로 바꿔서)을 열어 관리자 계정을 등록하고, "게이트웨이 키" 페이지에서 키를 만드세요. 연결 확인: `curl http://127.0.0.1:3065/health`
-
-**모바일**: 브라우저에서 `http://<게이트웨이 IP>:3065/m`를 열면 됩니다("홈 화면에 추가"로 전체 화면 PWA 가능). 독립 아이콘이 필요하면 Release의 `Agent2API-<버전>.apk`(Android) 또는 `Agent2API-<버전>.ipa`(iOS, 미서명 — 직접 재서명 필요)를 설치하세요. 자세한 내용: [설치 및 배포 → 모바일](install.ko.md#모바일).
+| 단계 | 작업 |
+| --- | --- |
+| **관리 패널** | 채널과 계정을 추가하고 업스트림 모델을 조회한 뒤 필요한 모델을 가져옵니다. |
+| **모델 공개** | 라우팅 그룹을 만들고 활성화한 다음 해당 그룹에 접근할 수 있는 게이트웨이 키를 앱에 발급합니다. |
+| **클라이언트** | OpenAI 호환 클라이언트의 Base URL을 `<게이트웨이 URL>/v1`로 설정하고 게이트웨이 키와 그룹의 공개 모델 ID를 입력합니다. |
 
 ## 📸 사용 매뉴얼 & 화면 미리보기
 

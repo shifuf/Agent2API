@@ -2,27 +2,35 @@
 
 # Agent2API
 
-**AI ルーティングゲートウェイ + Agent クライアント設定管理で、モデル API とローカル設定を統合**
+**複数の AI サービス、アカウント、モデルを 1 つのゲートウェイで管理**
 
 [English](../README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-Hant.md) | **日本語** | [한국어](./README.ko.md) | [Português (BR)](./README.pt-BR.md)
 
 [![license](https://img.shields.io/badge/license-AGPL--3.0-green)](../LICENSE)
 [![release](https://img.shields.io/github/v/release/shifuf/Agent2API?include_prereleases)](https://github.com/shifuf/Agent2API/releases/latest)
-[![docker pulls](https://img.shields.io/docker/pulls/aimodcc/agent2api)](https://hub.docker.com/r/aimodcc/agent2api)
-[![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
-[![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
+[![server](https://img.shields.io/badge/server-Linux%20%7C%20Docker-blue)](./install.ja.md)
+[![stars](https://img.shields.io/github/stars/shifuf/Agent2API?style=flat&color=yellow)](https://github.com/shifuf/Agent2API/stargazers)
 
 [✨ 主な機能](#-主な機能) • [💬 コミュニティとサポート](#-コミュニティとサポート) • [🚀 クイックスタート](#-クイックスタート) • [📦 インストールとデプロイ](./install.ja.md) • [📸 操作ガイド＆画面プレビュー](#-操作ガイド画面プレビュー) • [🔧 開発とビルド](#-開発とビルド) • [📜 使用に関する告知](#-使用に関する告知)
 
 </div>
 
-[Agent2API](https://github.com/aimod-cc/Agent2API) のサーバー向けフォークです。AGPL-3.0-only の下でルーティンググループ、キー別のモデル選択、プロトコル自動検出を提供します。リリースタグのソースから Docker イメージをビルドしてください。
-
----
-
-Agent2API は **AI ルーティングゲートウェイと Agent クライアント設定管理**のプロジェクトです。カスタム AI プロバイダーを統一 API に接続し、アカウントのルーティング、モデルマッピング、ゲートウェイキー、リクエストレポートを集中管理します。ローカル Agent クライアントの接続プロファイルのインポート、切り替え、書き込みプレビューにも対応します。
+本プロジェクトは [Agent2API](https://github.com/aimod-cc/Agent2API) をベースにしたサーバー版で、AGPL-3.0-only を継承しています。管理者は Web パネルで接続先を設定します。アプリはゲートウェイの URL、ゲートウェイキー、公開モデル ID を使って接続します。
 
 ## ✨ 主な機能
+
+| 機能 | パネルでできること |
+| --- | --- |
+| **ルーティンググループ** | 複数の接続先のモデルを 1 つの ID で公開できます。指定順での切り替え、重み付きの振り分け、同じ会話でのアカウントの優先利用に対応します。 |
+| **モデル同期** | モデル管理で登録済みのチャネルからモデルを取得すると、取得に使ったアカウントの一覧に新しいモデルが追加されます。必要なモデルをインポートすると、グループで選択できます。 |
+| **プロトコルの自動検出** | チャネルごとに有効にできます。接続先がエンドポイントを拒否した場合、再試行の上限内で互換プロトコルを試します。モデルごとの明示的な指定が優先されます。 |
+| **フェイルオーバーと一時停止** | エラーの種類に応じて再試行や切り替えを設定できます。連続失敗がしきい値に達すると、クールダウンが終わるまでそのチャネルをスキップします。 |
+| **ゲートウェイキー** | アプリごとにチャネル、アカウント、グループ、モデル、利用量を制限できます。キーを複製すると制限も引き継がれます。 |
+| **リクエスト追跡と料金** | タイムラインで各試行と切り替えを追跡し、レポートと照らしてトークン使用量、キャッシュヒット率、料金倍率を確認できます。 |
+
+例えば A → B → C の順に試すグループを `team-chat` として公開します。A が一時停止中なら B から始まります。B が出力前に失敗すると、エラーの種類、残りの再試行回数、キーの権限に応じて C を試します。アプリが指定するモデルは常に `team-chat` です。
+
+### その他の機能
 
 - 🔌 **統一モデル API** — OpenAI Chat / Responses / Images、Anthropic Messages と統一モデル一覧。Raccoon、Loomy、ModelScope、WorkBuddy、豆包工作 が画像生成を提供し、Raccoon、Loomy、ModelScope、WorkBuddy は参照画像の編集にも対応。生成と編集は AI アシスタントのツールからも利用可能
 - 🧭 **AI ルーティング** — モデルマッピング、アカウント優先度、負荷分散、セッション固定、フェイルオーバー
@@ -66,38 +74,13 @@ Agent2API は **AI ルーティングゲートウェイと Agent クライアン
 
 ## 🚀 クイックスタート
 
-3 つの形態からお使いの環境に合うものを選んでください。**インストール・アップグレード・アンインストール・トラブルシューティングの詳細は [インストールとデプロイ](./install.ja.md) にあります**。
+このリポジトリではバージョンタグごとにソースコードを公開しています。対象のタグから `agent2api-server` または Docker イメージをビルドしてください。 [📦 インストールとデプロイ](./install.ja.md)
 
-| 形態 | 成果物 | インターフェース |
-| --- | --- | --- |
-| **デスクトップ**（Windows / macOS / Linux） | `Agent2API_<バージョン>_x64-setup.exe`、`_universal.dmg`、`_amd64.deb`、`_amd64.AppImage` | アプリウィンドウ |
-| **サーバー**（Windows Server / Linux、GUI なし） | `agent2api-server-windows-amd64.zip`、`agent2api-server-linux-<arch>.tar.gz` | ブラウザーパネル |
-| **Docker** | `ghcr.io/shifuf/agent2api:latest`（amd64 / arm64） | ブラウザーパネル |
-
-**デスクトップ**: チャネルとアカウントを追加し、「モデル管理」で公開モデルを追加してからゲートウェイキーを作成。「Agent」ページで接続設定を適用するか、クライアントに `http://127.0.0.1:3065/v1` とそのキーを設定してください。追加の機能は対応プラグインのインストールが必要です。
-
-**サーバー**（GUI なし。システムサービスとして登録され、起動時に自動開始）:
-
-```bash
-# Linux
-tar -xzf agent2api-server-linux-amd64.tar.gz && cd agent2api-server-linux-amd64 && sudo bash install.sh
-```
-
-```powershell
-# Windows Server（管理者 PowerShell）
-Expand-Archive agent2api-server-windows-amd64.zip -DestinationPath C:\agent2api-pkg
-cd C:\agent2api-pkg; .\install-service.ps1
-```
-
-**Docker**:
-
-```bash
-docker run -d --name agent2api --restart unless-stopped -p 3065:3065 -v ./data:/data ghcr.io/shifuf/agent2api:latest
-```
-
-どの形態でも、導入後にパネル（`http://127.0.0.1:3065/`。サーバーと Docker はホストの IP に読み替え）を開いて管理者アカウントを登録し、「ゲートウェイキー」ページでキーを作成してください。疎通確認: `curl http://127.0.0.1:3065/health`
-
-**モバイル**: ブラウザーで `http://<ゲートウェイIP>:3065/m` を開けば使えます（「ホーム画面に追加」で全画面 PWA に）。独立したアイコンが欲しい場合は、Release の `Agent2API-<バージョン>.apk`（Android）または `Agent2API-<バージョン>.ipa`（iOS、未署名・自己再署名が必要）をインストールしてください。詳細: [インストールとデプロイ → モバイル](install.ja.md#モバイル)。
+| 手順 | 操作 |
+| --- | --- |
+| **管理パネル** | チャネルとアカウントを追加し、接続先のモデルを取得してインポートします。 |
+| **モデルの公開** | ルーティンググループを作成して有効にし、そのグループを利用できるゲートウェイキーをアプリ用に発行します。 |
+| **クライアント** | OpenAI 互換クライアントの Base URL を `<ゲートウェイURL>/v1` に設定し、ゲートウェイキーとグループの公開モデル ID を入力します。 |
 
 ## 📸 操作ガイド＆画面プレビュー
 
