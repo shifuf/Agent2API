@@ -90,12 +90,13 @@ function getLatestTagOnHead() {
 }
 
 function readBuildRepoWiring() {
-  const buildYml = readFileSync(path.join(ROOT, '.github/workflows/build.yml'), 'utf8')
+  const workflowPath = path.join(ROOT, '.github/workflows/build.yml')
+  const buildYml = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : null
   const versionRs = readFileSync(path.join(ROOT, 'desktop-tauri/src-tauri/server/src/server/core/update/version.rs'), 'utf8')
   const pluginUpdateRs = readFileSync(path.join(ROOT, 'desktop-tauri/src-tauri/server/src/server/core/plugin_host/update.rs'), 'utf8')
   const serverCargo = readFileSync(path.join(ROOT, 'desktop-tauri/src-tauri/server/Cargo.toml'), 'utf8')
 
-  const workflowRepo = /repository:\s*([^\s#]+)/.exec(buildYml)?.[1] || '?'
+  const workflowRepo = buildYml === null ? '手动构建' : /repository:\s*([^\s#]+)/.exec(buildYml)?.[1] || '?'
   const appDefaultRepo = /DEFAULT_REPO[^"]*"([^"]+)"/.exec(versionRs)?.[1] || '?'
   const pluginFallbackRepo = /FALLBACK_REPO[^"]*"([^"]+)"/.exec(pluginUpdateRs)?.[1] || '?'
   const protoTag = /agent2api-provider-protocol\s*=\s*\{[^\n]*tag\s*=\s*"([^"]+)"/.exec(serverCargo)?.[1] || '?'
