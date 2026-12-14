@@ -53,7 +53,9 @@ services:
       AGENT2API_PANEL_PORT: ${AGENT2API_PANEL_PORT:-}
       # 登录页人机验证组件环境变量，默认为1开启，0为关闭
       AGENT2API_CAPTCHA_ENABLED: ${AGENT2API_CAPTCHA_ENABLED:-1}
-      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT
+      # 可选：AGENT2API_VERBOSE / AGENT2API_ALLOW_NO_KEY / AGENT2API_PROXY_PORT / AGENT2API_TRUSTED_PROXIES
+      # 可信反代白名单（逗号分隔 CIDR，如 "127.0.0.1/32,172.16.0.0/12"）；默认不启用，不信任转发头
+      # AGENT2API_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12"
       # fork 默认关闭容器内更新，避免运行中的容器被上游 Release 覆盖；
       # 如需开启，请同时把更新源改为自己的 Release。
       AGENT2API_SELF_UPDATE: ${AGENT2API_SELF_UPDATE:-0}

@@ -713,7 +713,15 @@ impl NewRequestEntry {
             None
         } else {
             let um = self.upstream_model.trim();
-            crate::server::core::model_pricing::calc::calc_request_cost_detail(
+            let tier_obj = self.route.get("serviceTier").and_then(Value::as_object);
+            let requested_tier = tier_obj.and_then(|o| o.get("requested")).and_then(Value::as_str);
+            let outbound_tier = tier_obj.and_then(|o| o.get("outbound")).and_then(Value::as_str);
+            let response_tier = tier_obj.and_then(|o| o.get("response")).and_then(Value::as_str);
+            let effective_tier = crate::server::core::service_tier::effective_billing_tier(
+                outbound_tier.or(requested_tier),
+                response_tier,
+            );
+            crate::server::core::model_pricing::calc::calc_request_cost_detail_with_tier(
                 &crate::server::core::model_pricing::settings(),
                 &provider,
                 &self.model,
@@ -724,6 +732,7 @@ impl NewRequestEntry {
                 cache_read_norm,
                 cw,
                 cw1h,
+                (effective_tier != "default").then_some(effective_tier),
             )
         };
         let cost_usd = detail.as_ref().and_then(|known| known.as_ref().map(|quote| quote.cost_usd));
@@ -1449,6 +1458,7 @@ pub(super) struct RequestListRow {
     pub decode_status: String,
     pub downstream_request_id: String,
     pub upstream_request_id: String,
+    pub service_tier_json: String,
     pub client_ip: String,
 }
 

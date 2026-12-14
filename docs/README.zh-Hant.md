@@ -7,7 +7,7 @@
 [English](../README.md) | [简体中文](./README.zh-CN.md) | **繁體中文** | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Português (BR)](./README.pt-BR.md)
 
 [![license](https://img.shields.io/badge/license-AGPL--3.0-green)](../LICENSE)
-[![release](https://img.shields.io/github/v/release/aimod-cc/Agent2API?include_prereleases)](https://github.com/aimod-cc/Agent2API/releases/latest)
+[![release](https://img.shields.io/github/v/release/shifuf/Agent2API?include_prereleases)](https://github.com/shifuf/Agent2API/releases/latest)
 [![docker pulls](https://img.shields.io/docker/pulls/aimodcc/agent2api)](https://hub.docker.com/r/aimodcc/agent2api)
 [![stars](https://img.shields.io/github/stars/aimod-cc/Agent2API?style=flat&color=yellow)](https://github.com/aimod-cc/Agent2API/stargazers)
 [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-blue)](https://github.com/aimod-cc/Agent2API/releases/latest)
@@ -15,6 +15,8 @@
 [✨ 核心特性](#-核心特性) • [💬 社群與支援](#-社群與支援) • [🚀 快速開始](#-快速開始) • [📦 安裝與部署](./install.zh-Hant.md) • [📸 介面預覽與操作手冊](#-介面預覽與操作手冊) • [🔧 開發與建置](#-開發與建置) • [📜 使用聲明](#-使用聲明)
 
 </div>
+
+此伺服器版本基於 [Agent2API](https://github.com/aimod-cc/Agent2API)，沿用 AGPL-3.0-only 授權。提供路由群組、逐 Key 模型選擇及協定自動偵測。版本標籤對應原始碼，請自行建置對應版本的 Docker 映像。
 
 ---
 

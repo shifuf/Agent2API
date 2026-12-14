@@ -169,9 +169,9 @@ mod sync360_tests {
         let source = BackupKeys { values: BTreeMap::from([(scope.clone(), Zeroizing::new(source_key))]) };
         let mut transform = SecretTransform { source: &source, rewrite: true, local: BTreeMap::from([(scope, Zeroizing::new(destination))]), count: 0 };
         for name in ["panelOauth", "panelOauthExternal"] {
-            let mut value = json!({"publicBaseUrl":"https://fixture.invalid", "google":{"clientSecretEnc":crypto::seal_with_key(b"google", &source_key).unwrap()},"github":{"clientSecretEnc":crypto::seal_with_key(b"github", &source_key).unwrap()}});
+            let mut value = json!({"publicBaseUrl":"https://fixture.invalid", "google":{"clientSecretEnc":crypto::seal_with_key(b"google", &source_key).unwrap()},"github":{"clientSecretEnc":crypto::seal_with_key(b"github", &source_key).unwrap()},"oidc":{"clientSecretEnc":crypto::seal_with_key(b"oidc", &source_key).unwrap()}});
             transform.config(name, &mut value).unwrap();
-            for provider in ["google", "github"] {
+            for provider in ["google", "github", "oidc"] {
                 assert_eq!(crypto::open_with_key(value[provider]["clientSecretEnc"].as_str().unwrap(), &destination).unwrap(), provider.as_bytes());
             }
             let mut invalid = json!({"google":{"clientSecretEnc":"plaintext"}});
@@ -288,7 +288,7 @@ struct SecretTransform<'a> {
 impl SecretTransform<'_> {
     fn external_oauth(&mut self, value: &mut Value) -> Result<(), String> {
         if !value.is_object() { return Err("OAuth 设置格式无效".into()); }
-        for provider in ["google", "github"] {
+        for provider in ["google", "github", "oidc"] {
             if let Some(settings) = value.get_mut(provider) {
                 if !settings.is_object() { return Err("OAuth 提供商设置格式无效".into()); }
                 if let Some(secret) = settings.get_mut("clientSecretEnc") {
@@ -403,7 +403,7 @@ impl SecretTransform<'_> {
                 }
             }
             "panelOauthExternal" => self.external_oauth(value)?,
-            "panelOauth" if value.get("settingsEnc").is_none() && (value.get("google").is_some() || value.get("github").is_some()) => self.external_oauth(value)?,
+            "panelOauth" if value.get("settingsEnc").is_none() && (value.get("google").is_some() || value.get("github").is_some() || value.get("oidc").is_some()) => self.external_oauth(value)?,
             "panelTurnstile" | "panelOauth" => {
                 let encrypted = value.get_mut("settingsEnc").ok_or("面板身份设置缺少密文")?;
                 if !encrypted.as_str().is_some_and(crypto::is_envelope) { return Err("面板身份设置必须包含有效密文".into()); }

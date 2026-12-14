@@ -175,6 +175,7 @@ http://<サーバーIP>:3065/
 | `AGENT2API_PROXY_API_KEY` | ゲートウェイキーを 1 本事前設定し、「パネルで最初の 1 本を作る」手順を省略 |
 | `AGENT2API_PROXY_HOME` | データディレクトリ |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_TRUSTED_PROXIES` | 信頼するリバースプロキシの IP/CIDR 許可リスト（カンマ区切り、例: `127.0.0.1/32,10.0.0.0/8`）。未設定時は転送ヘッダーを一切信頼せず、直接接続先が一致した場合のみ `X-Forwarded-For` を右から順に辿って実クライアント IP を取得 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 管理プレーンがそのポートで待ち受け、メインポートは `/v1/*` のみを提供 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（純粋な内部ネットワーク限定） |
@@ -190,9 +191,11 @@ Linux では `/etc/agent2api/agent2api.env` に、Windows ではサービスの�
 
 ## Docker
 
-この fork は `ghcr.io/shifuf/agent2api` にイメージを公開します。`main` への push で `latest`、`beta` への push で `beta` を更新します。各ビルドは固定用の `sha-<完全なコミット SHA>` も公開します。Actions の **Docker package** から手動実行すると、main/beta は対応するタグ、その他のブランチは `dev` のみ更新します。amd64 / arm64 に対応し、デスクトップ、ログイン、モバイル UI、翻訳をソースから再ビルドします。
+このフォークでは GitHub Actions ワークフローを削除しました。対象バージョンのソースのルートでイメージをビルドしてください。`ghcr.io/shifuf/agent2api` を使う場合は公開済みタグのバージョンを確認してください。
 
-ワークフローはこのリポジトリの `GITHUB_TOKEN` で GHCR に公開し、Docker Hub や上流のビルド用認証情報は不要です。別の fork ではパスが小文字の `ghcr.io/<所有者>/<リポジトリ>` に自動変更されます。Actions を有効にして push し、**Actions → Docker package** で結果を確認してください。初回公開後に匿名 pull を許可する場合、パッケージの可視性を Public に変更します。このワークフローはコンテナパッケージのみ公開し、Git tag / GitHub Release の作成やバージョン番号の変更は行いません。
+```bash
+docker build -t agent2api:local .
+```
 
 本リポジトリの Compose は `AGENT2API_IMAGE`（既定 `ghcr.io/shifuf/agent2api`）と `AGENT2API_VERSION`（既定 `latest`）を受け付けます。イメージ選択用で、アプリには渡されません。取得とデプロイ：
 
@@ -230,6 +233,7 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 管理者アカウントとパスワードを事前設定（パスワードは平文で指定、起動時に自動でハッシュ化）。未設定ならパネルで登録 |
 | `AGENT2API_PANEL_PORT` | パネルを別ポートに分離: 設定するとパネル（UI + `/api/*`）がそのポートだけで待ち受け、公開側はメインポートのみをマッピングして管理面を内部に留められます（パネルポートはループバックに束縛。`127.0.0.1:3066:3066` のように記述） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | リッスンアドレス（既定 `0.0.0.0`）/ ポート（既定 `3065`） |
+| `AGENT2API_TRUSTED_PROXIES` | 信頼するリバースプロキシの IP/CIDR 許可リスト（カンマ区切り、例: `127.0.0.1/32,10.0.0.0/8`）。未設定時は転送ヘッダーを一切信頼せず、直接接続先が一致した場合のみ `X-Forwarded-For` を右から順に辿って実クライアント IP を取得 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論リクエスト本文の上限（バイト単位の正整数、既定は無制限）。超過時は HTTP 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | `1` で fail-closed を無効化（キー未設定でも `/v1` を許可。純粋な内部ネットワーク限定） |
 | `AGENT2API_CAPTCHA_ENABLED` | ログインページの人間確認ウィジェット: 既定 `1`（有効）、`0` で無効 |
@@ -246,7 +250,7 @@ services:
 
 ### 上流のコンテナからこの fork への移行
 
-この fork の **Docker package** ビルドが成功し、対象の `sha-<40 桁の完全なコミット SHA>` イメージを pull できることを確認してから進めます。リポジトリにワークフローがあるだけでは公開済みとは限りません。以下は Linux 上で `docker run` により作成した `agent2api`、ポート `3065:3065`、`AGENT2API_PROXY_HOME=/data`、bind mount `/www/server/panel/data:/data` を想定します。実際のマウントを確認し、現在のディレクトリから以前の `./data` の場所を推測しないでください：
+対象イメージを取得できることを確認するか、ローカルビルドに合わせてコマンドを調整してください。以下は Linux 上で `docker run` により作成した `agent2api`、ポート `3065:3065`、`AGENT2API_PROXY_HOME=/data`、bind mount `/www/server/panel/data:/data` を想定します。実際のマウントを確認し、現在のディレクトリから以前の `./data` の場所を推測しないでください：
 
 ```bash
 docker inspect --format '{{.Config.Image}}{{println}}{{range .Mounts}}{{println .Type .Source "->" .Destination}}{{end}}' agent2api
@@ -387,6 +391,7 @@ Nginx 経由でパネルやゲートウェイを公開する場合は、`proxy_r
 
 - **パネルのリアルタイム通知（`/api/panel/events`）ではバッファリングと gzip 圧縮を無効化**: サーバーは 15 秒ごとにハートビートを送信し、`X-Accel-Buffering: no` と `Cache-Control: no-cache, no-store, no-transform` を返していますが、Nginx で `gzip on` が有効（または前段の CDN / プロキシが応答をバッファリング・圧縮している）と小さな SSE チャンクが溜まり、フロントエンド側がタイムアウトして再接続を繰り返します。
 - **`/health` をそのまま転送する**: パネルは定期的に `/health` の JSON 応答を確認します。リバースプロキシが `/health` を遮断・書き換え・未転送にしていると、上部に接続エラーのバナーが繰り返し表示されます。ポート分離構成（`AGENT2API_PANEL_PORT` を設定）でもパネル側ポートで `/health` を提供します（`3.6.3` 以前ではパネル側ポートに `/health` がなかったため、旧バージョンではパネル用リバースプロキシで `location = /health` のみゲートウェイ側ポートへ転送してください）。
+- **実クライアント IP の引き継ぎ（必要時のみ有効化）**: 偽装防止のため既定では直接接続元の IP のみを使用し、`X-Forwarded-For` 等は信頼しません。Nginx 等のリバースプロキシ配下では、ゲートウェイプロセスに `AGENT2API_TRUSTED_PROXIES` を設定してください（例: 同一ホストなら `127.0.0.1/32`、Docker 等はプロキシの IP/CIDR。多段プロキシは許可リストに従い右から剥離し、`X-Real-IP` 単独では参照しません）。管理下のプロキシのみを追加してください。
 
 設定例:
 

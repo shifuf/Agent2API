@@ -798,6 +798,7 @@ export type KeysPayload = {
   accounts?: KeyAccountOption[]
   routingGroups?: KeyRoutingGroupOption[]
   modelsByProvider?: Record<string, string[]>
+  created?: GatewayKey
 }
 
 export function fetchKeys(signal?: AbortSignal): Promise<KeysPayload> {
@@ -838,6 +839,13 @@ export function updateKey(
 
 export function deleteKey(id: string): Promise<KeysPayload> {
   return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function cloneKey(id: string): Promise<KeysPayload> {
+  return apiCall<KeysPayload>(`/api/keys/${encodeURIComponent(id)}/clone`, {
+    method: 'POST',
+    body: {},
+  })
 }
 
 export function resetKeyUsage(id: string): Promise<KeysPayload> {

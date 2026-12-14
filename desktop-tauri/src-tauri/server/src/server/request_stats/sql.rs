@@ -120,7 +120,9 @@ pub(super) const REQUEST_LIST_SELECT: &str = "row_id, id, ts, model, account_id,
      CASE WHEN privacy_hits <> '' AND privacy_hits <> '[]' AND json_valid(privacy_hits) \
           THEN COALESCE(json_array_length(privacy_hits), 0) ELSE 0 END AS privacy_hit_count, decode_status, \
      downstream_request_id, upstream_request_id, pricing_evidence, \
-     CASE WHEN route IS NOT NULL AND json_valid(route) THEN COALESCE(json_extract(route, '$.visionParent'), '') <> '' ELSE 0 END AS auxiliary, client_ip";
+     CASE WHEN route IS NOT NULL AND json_valid(route) THEN COALESCE(json_extract(route, '$.visionParent'), '') <> '' ELSE 0 END AS auxiliary, client_ip, \
+     CASE WHEN route IS NOT NULL AND instr(route, 'serviceTier') > 0 AND json_valid(route) \
+          THEN COALESCE(json_extract(route, '$.serviceTier'), '') ELSE '' END AS service_tier_json";
 
 // `request_daily`（按天聚合）那一支的列常量、编解码与读-改-写语句在
 // `daily.rs` —— 两张表的语句分文件后各自独立演化。
@@ -273,6 +275,7 @@ pub(super) fn decode_request_list(row: &rusqlite::Row<'_>) -> rusqlite::Result<R
         pricing_evidence: row.get::<_, Option<String>>(53)?.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null),
         auxiliary: row.get::<_, i64>(54)? != 0,
         client_ip: row.get::<_, Option<String>>(55)?.unwrap_or_default(),
+        service_tier_json: row.get::<_, Option<String>>(56)?.unwrap_or_default(),
     })
 }
 

@@ -175,6 +175,7 @@ http://<서버IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 게이트웨이 키를 하나 미리 설정해 "패널에서 첫 키 만들기"를 건너뜀 |
 | `AGENT2API_PROXY_HOME` | 데이터 디렉터리 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_TRUSTED_PROXIES` | 신뢰할 리버스 프록시 IP/CIDR 허용 목록(쉼표 구분, 예: `127.0.0.1/32,10.0.0.0/8`). 비워 두면 전달 헤더를 신뢰하지 않으며, 직접 연결 주소가 일치할 때만 `X-Forwarded-For`를 오른쪽부터 해석해 실제 클라이언트 IP를 기록 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 관리 플레인이 그 포트에서 수신하고 주 포트는 `/v1/*` 만 제공 |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(순수 내부망 한정) |
@@ -190,9 +191,11 @@ Linux 에서는 `/etc/agent2api/agent2api.env` 에, Windows 에서는 서비스 
 
 ## Docker
 
-이 fork는 `ghcr.io/shifuf/agent2api`에 이미지를 게시합니다. `main`에 push하면 `latest`, `beta`에 push하면 `beta`가 갱신됩니다. 각 빌드는 버전 고정용 `sha-<전체 커밋 SHA>`도 게시합니다. Actions의 **Docker package**를 수동 실행하면 main/beta는 해당 태그를, 다른 브랜치는 `dev`만 갱신합니다. amd64 / arm64를 지원하며 데스크톱, 로그인, 모바일 UI와 번역을 소스에서 다시 빌드합니다.
+이 저장소의 GitHub Actions 워크플로를 삭제했습니다. 원하는 버전의 소스 루트에서 이미지를 빌드하세요. `ghcr.io/shifuf/agent2api` 사용 시 게시된 태그의 버전을 확인하세요.
 
-워크플로는 현재 저장소의 `GITHUB_TOKEN`으로 GHCR에 게시하므로 Docker Hub 또는 상위 빌드 저장소 자격 증명이 필요 없습니다. 다른 fork에서는 경로가 소문자 `ghcr.io/<소유자>/<저장소>`로 자동 변경됩니다. Actions를 활성화하고 코드를 push한 다음 **Actions → Docker package**에서 결과를 확인하세요. 첫 게시 후 익명 pull을 허용하려면 패키지 공개 범위를 Public으로 변경하세요. 컨테이너 패키지만 게시하며 Git tag / GitHub Release를 만들거나 버전 번호를 변경하지 않습니다.
+```bash
+docker build -t agent2api:local .
+```
 
 저장소의 Compose 파일은 `AGENT2API_IMAGE`(기본 `ghcr.io/shifuf/agent2api`)와 `AGENT2API_VERSION`(기본 `latest`)을 지원합니다. 이미지 선택에만 사용되며 앱에는 전달하지 않습니다. 가져오기 및 배포:
 
@@ -230,6 +233,7 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 관리자 계정과 비밀번호 사전 설정(비밀번호는 평문으로 입력, 시작 시 자동 해시). 미설정 시 패널에서 등록 |
 | `AGENT2API_PANEL_PORT` | 패널을 별도 포트로 분리: 설정하면 패널(UI + `/api/*`)이 해당 포트만 수신하고, 공개 측에는 메인 포트만 매핑해 관리 표면을 내부에 둘 수 있습니다(패널 포트는 루프백에 바인딩. `127.0.0.1:3066:3066`처럼 기재) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 수신 주소(기본 `0.0.0.0`) / 포트(기본 `3065`) |
+| `AGENT2API_TRUSTED_PROXIES` | 신뢰할 리버스 프록시 IP/CIDR 허용 목록(쉼표 구분, 예: `127.0.0.1/32,10.0.0.0/8`). 비워 두면 전달 헤더를 신뢰하지 않으며, 직접 연결 주소가 일치할 때만 `X-Forwarded-For`를 오른쪽부터 해석해 실제 클라이언트 IP를 기록 |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 추론 요청 본문의 최대 크기(바이트 단위 양의 정수, 기본값은 무제한). 초과하면 HTTP 413을 반환합니다. |
 | `AGENT2API_ALLOW_NO_KEY` | `1`이면 fail-closed 해제(키 미설정이어도 `/v1` 허용, 순수 내부망 한정) |
 | `AGENT2API_CAPTCHA_ENABLED` | 로그인 페이지 사람 확인 위젯: 기본 `1`(켜짐), `0`은 끔 |
@@ -246,7 +250,7 @@ services:
 
 ### 업스트림 컨테이너에서 이 fork로 이전
 
-이 fork의 **Docker package** 빌드가 성공하고 대상 `sha-<40자리 전체 커밋 SHA>` 이미지를 pull할 수 있는지 확인한 뒤 진행하세요. 저장소에 워크플로 파일이 있다고 이미지가 게시된 것은 아닙니다. 아래 예시는 Linux에서 `docker run`으로 만든 `agent2api`, 포트 `3065:3065`, `AGENT2API_PROXY_HOME=/data`, bind mount `/www/server/panel/data:/data`를 가정합니다. 실제 마운트를 먼저 확인하고, 현재 디렉터리로 이전 `./data` 경로를 추측하지 마세요:
+대상 이미지를 가져올 수 있는지 확인하거나 로컬 빌드에 맞게 명령을 조정하세요. 아래 예시는 Linux에서 `docker run`으로 만든 `agent2api`, 포트 `3065:3065`, `AGENT2API_PROXY_HOME=/data`, bind mount `/www/server/panel/data:/data`를 가정합니다. 실제 마운트를 먼저 확인하고, 현재 디렉터리로 이전 `./data` 경로를 추측하지 마세요:
 
 ```bash
 docker inspect --format '{{.Config.Image}}{{println}}{{range .Mounts}}{{println .Type .Source "->" .Destination}}{{end}}' agent2api
@@ -387,6 +391,7 @@ Nginx 뒤에서 패널이나 게이트웨이를 공개할 때는 `proxy_read_tim
 
 - **패널 실시간 푸시(`/api/panel/events`)에서 버퍼링과 gzip 압축 끄기**: 서버는 15초마다 하트비트를 보내고 `X-Accel-Buffering: no` 및 `Cache-Control: no-cache, no-store, no-transform` 헤더를 반환하지만, Nginx에 `gzip on`이 켜져 있거나 앞단 CDN/프록시가 응답을 버퍼링·압축하면 작은 SSE 청크가 버퍼에 쌓여 프런트엔드가 타임아웃으로 재연결을 반복할 수 있습니다.
 - **`/health`를 그대로 전달하기**: 웹 패널은 `/health`의 JSON 상태를 주기적으로 확인합니다. 프록시가 `/health`를 차단·변조하거나 전달하지 않으면 상단에 서버 연결 끊김 배너가 반복해서 표시됩니다. 포트 분리 배포(`AGENT2API_PANEL_PORT` 설정)에서도 패널 포트가 `/health`를 제공합니다(`3.6.3` 이하 버전은 패널 포트에 `/health`가 마운트되지 않았으므로 구버전에서는 패널 리버스 프록시에서 `location = /health`만 게이트웨이 포트로 전달해야 합니다).
+- **실제 클라이언트 IP 전달(필요 시 설정)**: 헤더 스푸핑을 막기 위해 기본값은 직접 TCP 연결 주소만 사용합니다. Nginx 등 리버스 프록시 뒤에서는 게이트웨이 프로세스에 `AGENT2API_TRUSTED_PROXIES`를 지정하세요(예: 동일 호스트는 `127.0.0.1/32`, 컨테이너 브리지는 실제 프록시 CIDR. 다중 프록시는 허용 목록 기준으로 오른쪽부터 벗겨 내며 `X-Real-IP`만 단독 사용하지 않습니다). 직접 통제하는 프록시 주소만 허용 목록에 넣으세요.
 
 참고 설정:
 

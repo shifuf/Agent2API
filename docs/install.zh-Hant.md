@@ -185,6 +185,7 @@ http://<伺服器IP>:3065/
 | `AGENT2API_PROXY_API_KEY` | 預置一把閘道 Key，跳過「面板裡建第一把」 |
 | `AGENT2API_PROXY_HOME` | 資料目錄 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 監聽位址（預設 `0.0.0.0`）/ 連接埠（預設 `3065`） |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 白名單（逗號分隔，如 `127.0.0.1/32,10.0.0.0/8`）。預設留空不信任轉發標頭；僅直連對端命中白名單時從 `X-Forwarded-For` 由右向左解析真實用戶端 IP |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論請求本文上限（正整數位元組數，預設無限制）。超限時回傳 HTTP 413。 |
 | `AGENT2API_PANEL_PORT` | 面板分連接埠：管理面單獨監聽該連接埠，主連接埠只留 `/v1/*` |
 | `AGENT2API_ALLOW_NO_KEY` | 設 `1` 關閉 fail-closed（僅純內網） |
@@ -204,9 +205,11 @@ Linux 寫在 `/etc/agent2api/agent2api.env`；Windows 改服務登錄檔的
 
 ## Docker
 
-此 fork 的映像發布到 `ghcr.io/shifuf/agent2api`。推送至 `main` 後更新 `latest`，推送至 `beta` 後更新 `beta`；每次建置也會發布 `sha-<完整提交 SHA>`，可用來固定版本。Actions 頁的 **Docker package** 可手動建置：選擇 main/beta 更新對應標籤，其他分支只更新 `dev`。映像包含 amd64 / arm64 兩種架構，建置時重新產生桌面、登入頁、手機端和多語言資源。
+本儲存庫已移除 GitHub Actions 工作流程。請在目標版本的原始碼根目錄建置映像。使用 `ghcr.io/shifuf/agent2api` 時，請先核對已發布標籤對應的版本。
 
-工作流程使用目前儲存庫的 `GITHUB_TOKEN` 發布至 GHCR，不需要 Docker Hub 或上游建置儲存庫的金鑰。fork 至其他帳號後，映像路徑自動變為 `ghcr.io/<帳號>/<儲存庫名稱>`（全小寫）。首次啟用儲存庫的 Actions 並推送程式碼後，在 **Actions → Docker package** 查看結果；若需匿名拉取，請在套件設定中將可見性改為 Public。此工作流程只發布容器套件，不建立 tag 或 GitHub Release，也不修改版本號。
+```bash
+docker build -t agent2api:local .
+```
 
 本儲存庫的 Compose 檔案支援 `AGENT2API_IMAGE`（預設 `ghcr.io/shifuf/agent2api`）與 `AGENT2API_VERSION`（預設 `latest`）；兩項僅用於選擇映像，不傳入應用程式。拉取並部署：
 
@@ -244,6 +247,7 @@ services:
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 預置管理員帳號密碼（密碼明文填，啟動時自動轉雜湊）；不填走面板註冊 |
 | `AGENT2API_PANEL_PORT` | 面板分連接埠：設定後面板（介面 + `/api/*`）單獨監聽該連接埠，公網只映射主連接埠即可把管理面留在內網（面板連接埠綁定迴環位址，寫 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 監聽位址（預設 `0.0.0.0`）/ 連接埠（預設 `3065`） |
+| `AGENT2API_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 白名單（逗號分隔，如 `127.0.0.1/32,10.0.0.0/8`）。預設留空不信任轉發標頭；僅直連對端命中白名單時從 `X-Forwarded-For` 由右向左解析真實用戶端 IP |
 | `AGENT2API_GATEWAY_MAX_BODY_BYTES` | 推論請求本文上限（正整數位元組數，預設無限制）。超限時回傳 HTTP 413。 |
 | `AGENT2API_ALLOW_NO_KEY` | 設 `1` 關閉 fail-closed（未設 Key 也放行 `/v1`，僅限純內網） |
 | `AGENT2API_CAPTCHA_ENABLED` | 登入頁人機驗證元件：預設 `1` 開啟，`0` 關閉 |
@@ -260,7 +264,7 @@ services:
 
 ### 從上游容器遷移到此 fork
 
-先等待此 fork 的 **Docker package** 建置成功，並確認目標 `sha-<完整 40 位提交 SHA>` 映像可拉取。儲存庫中有工作流程檔案，不代表映像已發布。以下假設 Linux 上有以 `docker run` 建立的 `agent2api`、連接埠 `3065:3065`、`AGENT2API_PROXY_HOME=/data`，以及 bind mount `/www/server/panel/data:/data`。路徑僅為範例，先核對實際掛載，不可從目前目錄推測原本的 `./data`：
+請先確認可拉取目標映像，或依本機建置的映像調整下方指令。以下假設 Linux 上有以 `docker run` 建立的 `agent2api`、連接埠 `3065:3065`、`AGENT2API_PROXY_HOME=/data`，以及 bind mount `/www/server/panel/data:/data`。路徑僅為範例，先核對實際掛載，不可從目前目錄推測原本的 `./data`：
 
 ```bash
 docker inspect --format '{{.Config.Image}}{{println}}{{range .Mounts}}{{println .Type .Source "->" .Destination}}{{end}}' agent2api
@@ -401,6 +405,7 @@ print(resp.choices[0].message.content)
 
 - **面板即時推送（`/api/panel/events`）必須關閉緩衝與 gzip 壓縮**：伺服器每 15 秒發送一次心跳，並已附上 `X-Accel-Buffering: no` 與 `Cache-Control: no-cache, no-store, no-transform`，但若 Nginx 啟用了 `gzip on`（或前置 CDN / 反向代理啟用了回應緩衝與壓縮），小塊事件串流仍會被滯留在緩衝區中，導致前端逾時反覆重連。
 - **保持 `/health` 原樣轉發**：面板會定期偵測 `/health` 回傳的 JSON 狀態；若反向代理攔截、改寫或未轉發 `/health`，頂部會反覆提示「未連上伺服器」。拆連接埠部署（設定 `AGENT2API_PANEL_PORT`）時，面板連接埠同樣提供 `/health`（`3.6.3` 及更早版本未在面板連接埠掛載此路徑，需在面板反向代理中將 `location = /health` 單獨轉發至閘道連接埠）。
+- **透傳真實用戶端 IP（按需開啟）**：閘道預設只讀取直連對端 IP，絕不預設信任 `X-Forwarded-For` 等請求標頭以防偽造；經同機或內網 Nginx 反向代理時，可為閘道行程設定 `AGENT2API_TRUSTED_PROXIES`（例如同機填 `127.0.0.1/32`，容器橋接依實際代理 IP/CIDR 填寫，多層代理依白名單由右向左剝離，不單獨讀取 `X-Real-IP`）。僅將確認受控的反向代理位址加入白名單。
 
 參考設定：
 

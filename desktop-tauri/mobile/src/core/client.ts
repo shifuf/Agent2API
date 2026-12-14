@@ -25,6 +25,8 @@ export type PanelStatus = {
   oauth?: {
     google?: boolean
     github?: boolean
+    oidc?: boolean
+    oidcName?: string
   } | null
 }
 
