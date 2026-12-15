@@ -6,6 +6,9 @@
 
 use super::manifest::{self, ArtifactMeta, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES};
 use super::{s3, settings, webdav};
+use std::collections::{BTreeMap, BTreeSet};
+
+type DirectoryEntries = BTreeSet<(String, bool)>;
 
 /// 一次同步要用到的传输实现
 pub(crate) enum Transport {
@@ -136,60 +139,100 @@ impl Transport {
         if self.is_regular_file(name).await? { self.delete(name).await?; }
         Ok(())
     }
-    async fn directory_names(&self,name: &str) -> Result<std::collections::BTreeSet<String>,String> {
+    async fn directory_entries(&self, name: &str) -> Result<DirectoryEntries, String> {
         match self {
             Self::WebDav { base_url,auth,segments,user_agent } => {
                 let mut parts=segments.clone();parts.extend(manifest::sanitize_segments(name)?);
-                Ok(webdav::child_names(&webdav::build_remote_url(base_url,&parts)?,auth,user_agent).await?.into_iter().collect())
+                Ok(webdav::children(&webdav::build_remote_url(base_url,&parts)?,auth,user_agent).await?.into_iter().collect())
             }
             Self::S3 { credentials,prefix } => {
                 let root=format!("{prefix}/{name}/");
-                Ok(s3::list_keys(credentials,&root).await?.iter().filter_map(|key|
-                    key.strip_prefix(&root).and_then(|rest|rest.split_once('/')).map(|(child,_)|child.to_string())).collect())
+                Ok(s3::list_keys(credentials,&root).await?.iter().filter_map(|key| {
+                    let rest = key.strip_prefix(&root)?;
+                    let (child, directory) = rest.split_once('/').map_or((rest, false), |(child, _)| (child, true));
+                    (!child.is_empty()).then(|| (child.to_string(), directory))
+                }).collect())
             }
         }
     }
     pub(crate) async fn remove_history_artifacts(&self, directory: &str, stored: &manifest::SyncManifest,
         keep: Option<&std::collections::BTreeMap<String,ArtifactMeta>>) -> Result<(),String> {
+        self.remove_listed_history_artifacts(directory, stored, keep, None).await
+    }
+
+    async fn remove_listed_history_artifacts(&self, directory: &str, stored: &manifest::SyncManifest,
+        keep: Option<&BTreeMap<String, ArtifactMeta>>, entries: Option<&DirectoryEntries>) -> Result<(), String> {
         if stored.format != manifest::PROTOCOL_FORMAT || stored.version != manifest::PROTOCOL_VERSION { return Ok(()) }
+        let mut listings = BTreeMap::new();
+        if let Some(entries) = entries { listings.insert(directory.to_string(), regular_files(entries)); }
         for name in stored.artifacts.keys() {
             if keep.is_some_and(|artifacts|artifacts.contains_key(name)) { continue }
             if !owned_history_artifact(name) { continue }
             let object = format!("{directory}/{name}");
-            if self.is_regular_file(&object).await? { self.delete(&object).await?; }
+            if matches!(self, Self::WebDav { .. }) {
+                let (parent, filename) = object.rsplit_once('/').ok_or("历史文件路径无效")?;
+                if !listings.contains_key(parent) {
+                    listings.insert(parent.to_string(), regular_files(&self.directory_entries(parent).await?));
+                }
+                if !listings[parent].contains(filename) { continue }
+            }
+            self.delete(&object).await?;
         }
         Ok(())
     }
+
+    async fn remove_empty_history_directory(&self, name: &str) -> Result<(), String> {
+        if !history_collection(name) { return Err("只能清理历史日期或快照目录".into()); }
+        if let Self::WebDav { base_url, auth, segments, user_agent } = self {
+            let mut parts = segments.clone(); parts.extend(manifest::sanitize_segments(name)?);
+            let url = webdav::build_remote_url(base_url, &parts)?;
+            // Recheck after deleting known files. Unknown children keep the collection intact.
+            if webdav::children(&url, auth, user_agent).await?.is_empty() {
+                webdav::delete(&format!("{url}/"), auth, user_agent).await?;
+            }
+        }
+        // S3 prefixes are virtual: deleting their objects already removes them.
+        Ok(())
+    }
+
     pub(crate) async fn prune_history(&self, now: i64) -> Result<(), String> {
-        let dates=self.directory_names("history").await?;
+        let dates=self.directory_entries("history").await?.into_iter().filter_map(|(name, directory)| directory.then_some(name));
         for date in dates {
             let Ok(parsed)=chrono::NaiveDate::parse_from_str(&date,"%Y-%m-%d") else { continue };
             if parsed.format("%Y-%m-%d").to_string()!=date { continue }
             let directory=format!("history/{date}");
+            let entries = self.directory_entries(&directory).await?;
             let manifest_name=format!("{directory}/{}",manifest::REMOTE_MANIFEST);
-            let stored=if self.is_regular_file(&manifest_name).await? {
+            let stored=if matches!(self, Self::S3 { .. }) || regular_files(&entries).contains(manifest::REMOTE_MANIFEST) {
                 self.get(&manifest_name,MAX_MANIFEST_BYTES).await?.and_then(|bytes|serde_json::from_slice::<manifest::SyncManifest>(&bytes).ok())
             } else { None };
             let stored=stored.filter(|value|value.format==manifest::PROTOCOL_FORMAT&&value.version==manifest::PROTOCOL_VERSION);
             let expired=super::policy::expired_day(&date,now);
-            for generation in self.directory_names(&directory).await? {
+            for generation in entries.iter().filter_map(|(name, directory)| directory.then_some(name)) {
                 if generation.len()!=64 || !generation.bytes().all(|b|b.is_ascii_hexdigit()) { continue }
                 if !expired && stored.as_ref().is_some_and(|value|value.artifacts.keys().any(|name|name.starts_with(&format!("{generation}/")))) { continue }
                 let staged=format!("{directory}/{generation}");
                 let marker=format!("{staged}/{}",manifest::REMOTE_MANIFEST);
-                if !self.is_regular_file(&marker).await? { continue }
+                let staged_entries = self.directory_entries(&staged).await?;
+                if staged_entries.is_empty() {
+                    self.remove_empty_history_directory(&staged).await?;
+                    continue;
+                }
+                if !matches!(self, Self::S3 { .. }) && !regular_files(&staged_entries).contains(manifest::REMOTE_MANIFEST) { continue }
                 let Some(bytes)=self.get(&marker,MAX_MANIFEST_BYTES).await? else { continue };
                 let Ok(owned)=serde_json::from_slice::<manifest::SyncManifest>(&bytes) else { continue };
                 if owned.format!=manifest::PROTOCOL_FORMAT||owned.version!=manifest::PROTOCOL_VERSION { continue }
-                self.remove_history_artifacts(&staged,&owned,None).await?;
-                self.delete_regular(&marker).await?;
+                self.remove_listed_history_artifacts(&staged,&owned,None,Some(&staged_entries)).await?;
+                self.delete(&marker).await?;
+                self.remove_empty_history_directory(&staged).await?;
             }
             if expired {
                 if let Some(stored)=stored {
-                    self.remove_history_artifacts(&directory,&stored,None).await?;
-                    self.delete_regular(&manifest_name).await?;
+                    self.remove_listed_history_artifacts(&directory,&stored,None,Some(&entries)).await?;
+                    self.delete(&manifest_name).await?;
                 }
             }
+            self.remove_empty_history_directory(&directory).await?;
         }
         Ok(())
     }
@@ -256,6 +299,22 @@ impl Transport {
     }
 }
 
+fn regular_files(entries: &DirectoryEntries) -> BTreeSet<String> {
+    entries.iter().filter_map(|(name, directory)| {
+        (!directory && !entries.contains(&(name.clone(), true))).then(|| name.clone())
+    }).collect()
+}
+
+fn history_collection(name: &str) -> bool {
+    let parts: Vec<_> = name.split('/').collect();
+    let date = match parts.as_slice() {
+        ["history", date] => *date,
+        ["history", date, generation] if generation.len() == 64 && generation.bytes().all(|b| b.is_ascii_hexdigit()) => *date,
+        _ => return false,
+    };
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+}
+
 fn owned_history_artifact(name: &str) -> bool {
     let parts: Vec<_> = name.split('/').collect();
     let file = match parts.as_slice() {
@@ -266,13 +325,5 @@ fn owned_history_artifact(name: &str) -> bool {
     [manifest::REMOTE_SNAPSHOT,manifest::REMOTE_KEY_FILE].contains(&file)
 }
 #[cfg(test)]
-mod history_tests {
-    use super::*;
-    #[test] fn only_protocol_files_and_immutable_generation_paths_can_be_deleted() {
-        assert!(owned_history_artifact("snapshot.json"));
-        assert!(owned_history_artifact(&format!("{}/snapshot.json","a".repeat(64))));
-        for name in ["../snapshot.json","snapshot.json/data.txt","notes","manifest.json","day/snapshot.json","a/account.key.enc/extra"] {
-            assert!(!owned_history_artifact(name));
-        }
-    }
-}
+#[path = "history_tests.rs"]
+mod history_tests;

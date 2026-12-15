@@ -374,40 +374,78 @@ pub(crate) async fn delete(url: &str, auth: &WebDavAuth, user_agent: &str) -> Re
 pub(crate) async fn children(url: &str, auth: &WebDavAuth, user_agent: &str) -> Result<Vec<(String, bool)>, String> {
     let root = if url.ends_with('/') { url.to_string() } else { format!("{url}/") };
     let base = Url::parse(&root).map_err(|e|e.to_string())?;
-    let response = apply_auth(client(user_agent)?.request(method_propfind(), &root)
-        .header("Depth", "1").header("Content-Type", "application/xml")
-        .body(r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#)
-        .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS)), auth)
-        .send().await.map_err(|e|transport_error("PROPFIND", &root, &e))?;
-    if response.status() == StatusCode::NOT_FOUND { return Ok(Vec::new()); }
-    if response.status() != StatusCode::MULTI_STATUS { return Err(status_error("PROPFIND", response.status(), &root)); }
-    let mut body = Vec::new();
-    use futures::StreamExt as _;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e|transport_error("PROPFIND", &root, &e))?;
-        if body.len().saturating_add(chunk.len()) > 2_000_000 { return Err("WebDAV 目录清单超过上限".into()); }
-        body.extend_from_slice(&chunk);
-    }
+    let Some(body) = propfind_body(&client(user_agent)?, &root, auth).await? else { return Ok(Vec::new()); };
     let xml = String::from_utf8(body).map_err(|_|"WebDAV 目录响应不是UTF-8".to_string())?;
-    if !xml.contains("multistatus") { return Err("WebDAV 目录响应缺少multistatus".into()); }
+    let response_count = super::xml::response_count(&xml, "multistatus")?;
+    let entries = super::xml::blocks(&xml, "response")?;
+    if response_count == 0 || entries.len() != response_count { return Err("WebDAV 目录响应缺少完整的条目".into()); }
+    let resource_type = regex::Regex::new(r"<(?:[A-Za-z_][\w.-]*:)?resourcetype\b").map_err(|e|e.to_string())?;
+    let collection = regex::Regex::new(r"<(?:[A-Za-z_][\w.-]*:)?collection\b").map_err(|e|e.to_string())?;
     let mut names = std::collections::BTreeSet::new();
-    for entry in super::xml::blocks(&xml, "response")? {
-        let Some(href) = super::xml::text(entry, "href")? else { continue };
+    let mut saw_self = false;
+    for entry in entries {
+        let href = super::xml::text(entry, "href")?.ok_or("WebDAV 目录条目缺少href")?;
+        let child = base.join(&href).map_err(|_| "WebDAV 目录条目地址无效")?;
+        if child.origin() != base.origin() || child.query().is_some() || child.fragment().is_some() {
+            return Err("WebDAV 目录条目超出请求范围".into());
+        }
+        let is_self = child.path().trim_end_matches('/') == base.path().trim_end_matches('/');
+        let relative = if is_self { "" } else { child.path().strip_prefix(base.path()).ok_or("WebDAV 目录条目超出请求范围")? };
+        let name = relative.trim_end_matches('/');
+        if name.contains('/') { return Err("WebDAV Depth:1 响应包含非直属子项".into()); }
         let prop = super::xml::blocks(entry,"propstat")?.into_iter().find(|block|
             super::xml::text(block,"status").ok().flatten().is_some_and(|status|status.split_whitespace().nth(1)==Some("200"))
-                && regex::Regex::new(r"<(?:[A-Za-z_][\w.-]*:)?resourcetype\b").is_ok_and(|pattern|pattern.is_match(block)));
-        let Some(prop) = prop else { continue };
-        let Ok(child) = base.join(&href) else { continue };
-        if child.origin() != base.origin() || child.query().is_some() || child.fragment().is_some() { continue }
-        let Some(relative) = child.path().strip_prefix(base.path()) else { continue };
-        let name = relative.trim_end_matches('/');
-        if !name.is_empty() && !name.contains('/') {
-            let collection = relative.ends_with('/') || regex::Regex::new(r"<(?:[A-Za-z_][\w.-]*:)?collection\b").map_err(|e|e.to_string())?.is_match(prop);
-            names.insert((name.to_string(),collection));
+                && resource_type.is_match(block));
+        // An inaccessible or incomplete child must not turn a nonempty collection into an empty one.
+        let prop = prop.ok_or("WebDAV 目录条目的属性读取失败，保留目录并稍后重试")?;
+        if is_self {
+            if !collection.is_match(prop) { return Err("WebDAV 请求目标不是目录".into()); }
+            saw_self = true;
+        }
+        if !name.is_empty() {
+            names.insert((name.to_string(), relative.ends_with('/') || collection.is_match(prop)));
         }
     }
+    if !saw_self { return Err("WebDAV 目录响应缺少当前目录的完整属性".into()); }
     Ok(names.into_iter().collect())
+}
+
+async fn propfind_body(http: &reqwest::Client, url: &str, auth: &WebDavAuth) -> Result<Option<Vec<u8>>, String> {
+    const ATTEMPTS: usize = 3;
+    for attempt in 0..ATTEMPTS {
+        let result: Result<Option<Vec<u8>>, (String, bool)> = async {
+            let response = apply_auth(http.request(method_propfind(), url)
+                .header("Depth", "1").header("Content-Type", "application/xml")
+                .body(r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#)
+                .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS)), auth)
+                .send().await.map_err(|error| (transport_error("PROPFIND", url, &error), transient_read_error(&error)))?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND { return Ok(None); }
+            if status != StatusCode::MULTI_STATUS {
+                let retry = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+                return Err((status_error("PROPFIND", status, url), retry));
+            }
+            use futures::StreamExt as _;
+            let mut body = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|error| (transport_error("PROPFIND", url, &error), transient_read_error(&error)))?;
+                if body.len().saturating_add(chunk.len()) > 2_000_000 { return Err(("WebDAV 目录清单超过上限".into(), false)); }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Some(body))
+        }.await;
+        match result {
+            Ok(body) => return Ok(body),
+            Err((_, true)) if attempt + 1 < ATTEMPTS => tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await,
+            Err((message, _)) => return Err(message),
+        }
+    }
+    Err("WebDAV 目录读取重试次数已耗尽".into())
+}
+
+fn transient_read_error(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_body()
 }
 
 
