@@ -102,6 +102,7 @@ export function showCategory(category?: string | null): void {
     ? String(normalized)
     : CATEGORIES[0].id
   publish({ category: target, scrollReset: snapshot.scrollReset + 1 })
+  categoryLoadHandler?.(target)
 }
 
 /** 导航项点击：切换并记住偏好 */
@@ -159,6 +160,11 @@ export async function panelLogout(): Promise<boolean> {
 
 
 let loadHandler: (() => Promise<void>) | null = null
+let categoryLoadHandler: ((category: string) => void) | null = null
+
+export function registerCategoryLoadHandler(handler: (category: string) => void): void {
+  categoryLoadHandler = handler
+}
 
 export function registerLoadHandler(handler: () => Promise<void>): void {
   loadHandler = handler

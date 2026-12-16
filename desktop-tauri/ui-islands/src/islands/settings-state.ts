@@ -26,7 +26,7 @@ import {
   loadStreamKeepalive,
   loadTimeouts,
 } from './settings-state/settings-gateway-numeric'
-import { getSnapshot, publish, registerLoadHandler, renderUnits, restoreCategory, showCategory } from './settings-state/settings-store'
+import { getSnapshot, publish, registerCategoryLoadHandler, registerLoadHandler, renderUnits, restoreCategory, showCategory } from './settings-state/settings-store'
 import { readPanelLogin } from './settings-state/settings-types'
 
 export * from './settings-state/settings-types'
@@ -95,3 +95,6 @@ export async function load({ checkUpdate = false }: { checkUpdate?: boolean } = 
 
 
 registerLoadHandler(() => load())
+registerCategoryLoadHandler(category => {
+  if (settingsOpened) void loadCategory(category)
+})
