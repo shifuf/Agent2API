@@ -57,24 +57,20 @@ import { OauthSettingsPanel } from '../settings-oauth'
 import { PrivacyPanel } from '../settings-privacy'
 import { SanitizePanel } from '../settings-sanitize'
 import {
-  ExpertHiddenBanner,
   NumberRow,
   PanelHead,
   RefreshButton,
   StatusBadge,
   SwitchRow,
   numericBadge,
-  type SettingsMode,
 } from './settings-primitives'
 
 /* ─── 安全分类 ─────────────────────────────── */
-export function SecurityPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnapshot; mode: SettingsMode; onSwitchExpert: () => void }) {
+export function SecurityPane({ snap }: { snap: SettingsSnapshot }) {
   return (
     <>
       <PrivacyPanel snap={snap} />
-      {mode === 'expert' ? (
-        <>
-          <SanitizePanel snap={snap} />
+      <SanitizePanel snap={snap} />
 
       <Card render={<section />} className='panel'>
         <PanelHead
@@ -110,10 +106,6 @@ export function SecurityPane({ snap, mode, onSwitchExpert }: { snap: SettingsSna
           <div className='hint retention-note'>{NOTES.cors}</div>
         </CardContent>
       </Card>
-        </>
-      ) : (
-        <ExpertHiddenBanner count={2} onSwitchExpert={onSwitchExpert} />
-      )}
     </>
   )
 }
@@ -149,7 +141,7 @@ function storageBadge(state: StorageState): React.ReactNode {
  * 「重置管理员」是同一个动作，只是换了名字，却会让人以为「只是暂时关掉」。
  * 所以这里只显示状态，要关就按下面的重置说明走，语义清楚、后果可见。
  */
-export function AccountPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnapshot; mode: SettingsMode; onSwitchExpert: () => void }) {
+export function AccountPane({ snap }: { snap: SettingsSnapshot }) {
   const account = snap.account
   const [resetOpen, setResetOpen] = React.useState(false)
   // 「退出登录」成功后整页跳回登录页，那时组件已不在；只有失败才需要把按钮解禁
@@ -274,22 +266,16 @@ export function AccountPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnap
         </Card>
       ) : null}
 
-      {mode === 'expert' ? (
-        <>
-          <CaptchaSettingsPanel disabled={snap.busy !== null} />
-          <OauthSettingsPanel />
+      <CaptchaSettingsPanel disabled={snap.busy !== null} />
+      <OauthSettingsPanel />
       <details className='panel p-4'><summary>{t('已有登录配置')}</summary>
         <OAuthEditor api={legacyOauth} identity={gatewayIdentity} t={t} native={shared().workbuddyDesktop?.platform !== 'web'} />
       </details>
-        </>
-      ) : (
-        <ExpertHiddenBanner count={2} onSwitchExpert={onSwitchExpert} />
-      )}
     </>
   )
 }
 
-export function DataPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnapshot; mode: SettingsMode; onSwitchExpert: () => void }) {
+export function DataPane({ snap }: { snap: SettingsSnapshot }) {
   const io = snap.busy
   const storage = snap.storage
   // 库打不开时各计数都是后端回落出来的 0，与「真的没有数据」在数字上无法区分 ——
@@ -353,8 +339,6 @@ export function DataPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnapsho
         </CardContent>
       </Card>
 
-      {mode === 'expert' ? (
-        <>
       <Card render={<section />} className='panel'>
         <PanelHead
           title={t('数据保留')}
@@ -425,10 +409,6 @@ export function DataPane({ snap, mode, onSwitchExpert }: { snap: SettingsSnapsho
           <div className='hint retention-note'>{NOTES.storage}</div>
         </CardContent>
       </Card>
-        </>
-      ) : (
-        <ExpertHiddenBanner count={2} onSwitchExpert={onSwitchExpert} />
-      )}
     </>
   )
 }
