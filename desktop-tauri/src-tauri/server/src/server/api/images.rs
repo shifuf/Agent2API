@@ -261,7 +261,8 @@ fn validate_parameters(
         payload["response_format"] = json!("b64_json");
     }
     if !custom_passthrough {
-        if let Some(field) = payload.as_object().and_then(|object| {
+        let public_payload = crate::server::core::protocol::strip_internal_fields(payload);
+        if let Some(field) = public_payload.as_object().and_then(|object| {
             object.keys().find(|key| {
                 !parameter_supported(key)
                     && !(codar && matches!(key.as_str(), "resolution" | "image_urls" | "mask_url"))
@@ -635,6 +636,21 @@ pub(super) async fn execute_with_telemetry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_parameters_validate_public_fields_with_internal_route_metadata() {
+        let mut payload = json!({
+            "model": "image-route",
+            "prompt": "fixture",
+            "_wb_route_group_id": "image-route",
+            "_wb_route_candidate_model": "wire-image"
+        });
+        validate_parameters(&mut payload, image_models::ImageOperation::Generate, false, false)
+            .expect("内部路由元数据应继续保留在请求中");
+        assert_eq!(payload["_wb_route_group_id"], "image-route");
+        payload["unknown_public_parameter"] = true.into();
+        assert!(validate_parameters(&mut payload, image_models::ImageOperation::Generate, false, false).is_err());
+    }
 
     #[test]
     fn custom_passthrough_allows_vendor_extensions_while_builtin_keeps_strict_whitelist() {
