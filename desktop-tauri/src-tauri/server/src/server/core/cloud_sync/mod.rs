@@ -431,6 +431,13 @@ pub(crate) async fn download_locked(
             "warn",
         );
     }
+    if let Some(Ok(existing)) = db.with(|conn| -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut stmt = conn.prepare("SELECT id FROM accounts")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }) {
+        crate::server::core::plugin_host::wasm::tasks::retain_accounts(&existing);
+    }
 
     let current = snapshot::build(db)?;
     let content_hash = current.content_hash(key.as_deref())?;

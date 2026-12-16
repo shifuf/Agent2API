@@ -85,6 +85,7 @@
     if (headers && typeof headers === 'object' && !Array.isArray(headers)) body.headers = headers;
     if (extraBody && typeof extraBody === 'object' && !Array.isArray(extraBody)) body.extraBody = extraBody;
     if (typeof extraBodyMode === 'string') body.extraBodyMode = extraBodyMode;
+    if (typeof imagesEditStyle === 'string') body.imagesEditStyle = imagesEditStyle;
     const before = await findProvider(id);
     await providers.customRequest('POST', '/api/custom-providers/update', body);
     if (before && (before.baseUrl !== baseUrl || before.protocol !== protocol)) {

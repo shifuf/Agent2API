@@ -229,3 +229,25 @@ fn change_in(conn: &mut Connection, key: &str, mutate: impl FnOnce(&mut TaskStat
     tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
     Ok((stored.states.remove(key).unwrap_or_default(), recovered))
 }
+
+pub(super) fn mutate_all(mutate: impl FnOnce(&mut States) -> bool) -> Result<bool, String> {
+    let db = database()?;
+    let (changed, recovered) = db
+        .with_mut(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| format!("锁定任务状态失败: {error}"))?;
+            let mut stored = decode_states(load_text(&tx)?.as_deref());
+            let recovered = preserve_damage(&tx, &stored)?;
+            let changed = mutate(&mut stored.states);
+            if recovered.is_some() || stored.migrated || changed {
+                write_states(&tx, &stored.states)?;
+                tx.commit().map_err(|error| format!("提交任务状态失败: {error}"))?;
+
+            }
+            Ok::<_, String>((changed, recovered))
+        })
+        .ok_or_else(|| "任务状态数据库不可用".to_string())??;
+    log_recovery(recovered);
+    Ok(changed)
+}

@@ -8,8 +8,9 @@ use crate::server::core::task_state::{self, Claim, TaskState};
 use crate::server::logging;
 
 use super::{
-    api_base, pick_android_apk, pick_asset_by_name, pick_installer, pick_ios_ipa,
-    server_bundle_name, version, UpdateError, UpdateManager, CURRENT_VERSION,
+    api_base, integrity::{self, ReleaseAssetDigest}, pick_android_apk, pick_asset_by_name,
+    pick_installer, pick_ios_ipa, server_bundle_name, version, UpdateError, UpdateManager,
+    CURRENT_VERSION,
 };
 
 /// 官网版本查询请求的超时，安装包下载另有逐块读取超时。
@@ -45,6 +46,35 @@ impl UpdateManager {
         })
     }
 
+    fn restore_state_digests(&self, state: &TaskState) {
+        if !self.current_channel_result(state) {
+            return;
+        }
+        let Some(value) = state.value.as_ref() else {
+            return;
+        };
+        let Some(raw_digests) = value.get("digests") else {
+            return;
+        };
+        let Ok(digests) = serde_json::from_value::<Vec<ReleaseAssetDigest>>(raw_digests.clone()) else {
+            return;
+        };
+        let repository = value
+            .get("repository")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.repository());
+        integrity::restore_website_digests(&repository, &digests);
+    }
+
+    pub fn restore_cached_digests(&self, current_version: &str) {
+        if let Ok(state) = self.check_state(current_version) {
+            self.restore_state_digests(&state);
+        }
+    }
+
     /// 把落盘的那份 Release 装回内存缓存（版本比较与响应组装都读它）。
     fn restore_release(&self, state: &TaskState) {
         self.lock().latest = state
@@ -54,6 +84,7 @@ impl UpdateManager {
             .and_then(|value| value.get("release"))
             .filter(|value| !value.is_null())
             .cloned();
+        self.restore_state_digests(state);
     }
 
     pub fn invalidate_channel(&self) {
@@ -153,7 +184,13 @@ impl UpdateManager {
         let interval = config::scheduled_settings().update_check.interval * 60_000;
         let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         match outcome {
-            Ok(release) => {
+            Ok(fetched) => {
+                let release = fetched.as_ref().map(|item| item.release.clone());
+                let repository = fetched
+                    .as_ref()
+                    .map(|item| item.repository.clone())
+                    .unwrap_or_else(|| self.repository());
+                let digests = fetched.map(|item| item.digests).unwrap_or_default();
                 {
                     let mut guard = self.lock();
                     guard.latest = release.clone();
@@ -188,7 +225,13 @@ impl UpdateManager {
                     .finish(
                         true,
                         summary,
-                        Some(json!({ "release": release, "channels": channels, "required": required.is_some() })),
+                        Some(json!({
+                            "release": release,
+                            "repository": repository,
+                            "digests": digests,
+                            "channels": channels,
+                            "required": required.is_some(),
+                        })),
                         0,
                         interval,
                     )
@@ -310,7 +353,7 @@ impl UpdateManager {
         &self,
         channels: UpdateChannels,
         required: Option<&Value>,
-    ) -> Result<Option<Value>, UpdateError> {
+    ) -> Result<Option<FetchedRelease>, UpdateError> {
         if self.explicit_repository() { return self.fetch_custom_release(channels).await; }
         if self.official_updates_disabled() { return Ok(None); }
         let repository = self.resolve_repository().await;
@@ -334,10 +377,7 @@ impl UpdateManager {
                     version::pick_listed_release(items, channels).cloned()
                 };
                 if picked.is_some() || required.is_none() {
-                    if let Some(release) = picked.as_ref() {
-                        super::integrity::remember_website_release(release, &repository);
-                    }
-                    return Ok(picked.map(|item| release_json(&item, &repository)));
+                    return Ok(into_fetched_release(picked, repository));
                 }
             }
         }
@@ -374,16 +414,13 @@ impl UpdateManager {
                 || version::is_prerelease_version(payload["tag_name"].as_str().unwrap_or(""));
             (payload["draft"] != true && channels.accepts(prerelease)).then_some(payload)
         };
-        if let Some(release) = raw.as_ref() {
-            super::integrity::remember_website_release(release, &repository);
-        }
-        Ok(raw.map(|item| release_json(&item, &repository)))
+        Ok(into_fetched_release(raw, repository))
     }
 
     /// A configured fork is queried directly and never falls back to the official
     /// policy/CDN. Custom assets remain manual: the official installer trust chain
     /// cannot authenticate a fork's package.
-    async fn fetch_custom_release(&self, channels: UpdateChannels) -> Result<Option<Value>, UpdateError> {
+    async fn fetch_custom_release(&self, channels: UpdateChannels) -> Result<Option<FetchedRelease>, UpdateError> {
         let repository = self.repository();
         if !version::valid_repository(&repository) {
             return Err(UpdateError::with_status(400, "自定义更新仓库必须是 owner/repo"));
@@ -418,9 +455,25 @@ impl UpdateManager {
             let mut release = release_json(&payload, &repository);
             release["pageUrl"] = json!(version::custom_release_page(&repository));
             for field in ["asset", "androidAsset", "iosAsset", "serverBundle", "serverChecksums"] { release[field] = Value::Null; }
-            release
+            FetchedRelease { release, repository: repository.clone(), digests: Default::default() }
         }))
     }
+}
+
+struct FetchedRelease {
+    release: Value,
+    repository: String,
+    digests: Vec<ReleaseAssetDigest>,
+}
+
+fn into_fetched_release(raw: Option<Value>, repository: String) -> Option<FetchedRelease> {
+    let item = raw?;
+    let digests = integrity::remember_website_release(&item, &repository);
+    Some(FetchedRelease {
+        release: release_json(&item, &repository),
+        repository,
+        digests,
+    })
 }
 
 /// 一次列表请求最多取多少条 Release。
@@ -516,4 +569,59 @@ fn release_json(payload: &Value, repository: &str) -> Value {
         "serverBundle": bundle_asset.unwrap_or(Value::Null),
         "serverChecksums": bundle_checksums.unwrap_or(Value::Null),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_release_recovers_persisted_digests_for_cdn_and_website_urls() {
+        let repository = "Agent2Builder/agent2api-releases";
+        let tag = "v3.6.99-restore-test";
+        let name = "Agent2API_3.6.99-restore-test_x64-setup.exe";
+        let hash = "b3992422bdf545d629f9cb43ea943b605f87eb12e0185375de946ec58bf5d26f";
+        let cdn_url = format!(
+            "https://cdn.agent2api.dev/agent2api/installers/{repository}/{tag}/{hash}/{name}"
+        );
+        let site_url = format!("https://agent2api.dev/downloads/{repository}/{tag}/{name}");
+
+        let raw_release = json!({
+            "tag_name": tag,
+            "name": tag,
+            "body": "test notes",
+            "published_at": "2026-12-15T00:00:00Z",
+            "html_url": "https://agent2api.dev/downloads",
+            "prerelease": false,
+            "assets": [{
+                "name": name,
+                "browser_download_url": cdn_url,
+                "size": 25_098_219_u64,
+                "digest": format!("sha256:{hash}"),
+            }],
+        });
+        let extracted = integrity::remember_website_release(&raw_release, repository);
+        assert_eq!(extracted.len(), 1);
+
+        let manager = UpdateManager::new(std::env::temp_dir().join("agent2api-check-restore-test"));
+        let mut state = TaskState::default();
+        state.value = Some(json!({
+            "release": release_json(&raw_release, repository),
+            "repository": repository,
+            "digests": extracted,
+            "channels": config::update_channels(),
+            "required": true,
+        }));
+
+        manager.restore_release(&state);
+
+        assert_eq!(
+            integrity::cached_for_url(&cdn_url),
+            Some((hash.to_string(), 25_098_219))
+        );
+        assert_eq!(
+            integrity::cached_for_url(&site_url),
+            Some((hash.to_string(), 25_098_219))
+        );
+    }
 }

@@ -205,6 +205,14 @@ pub async fn create_custom_provider(State(state): State<ServerState>, body: Byte
         .get("name")
         .and_then(Value::as_str)
         .map(str::to_string);
+    // 可选的首个账号备注名（如网页一键导入携带令牌名 `accountName`）：缺省仍沿用提供商名称。
+    let account_name = payload
+        .get("accountName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or(name);
     let store = state.store();
     if let Some(value) = payload.get("keyGroups") {
         let groups = match key_groups::parse_groups(value) {
@@ -231,8 +239,9 @@ pub async fn create_custom_provider(State(state): State<ServerState>, body: Byte
     // 改不掉（issue #455 就是这个形状）。账号不写这个键 = 始终跟随提供商。
     let mut account_payload = payload.as_object().cloned().unwrap_or_default();
     account_payload.remove("baseUrl");
+    account_payload.remove("accountName");
     let account_payload = Value::Object(account_payload);
-    let upsert = match store.add_custom_account(&provider_id, &account_payload, name.as_deref()) {
+    let upsert = match store.add_custom_account(&provider_id, &account_payload, account_name.as_deref()) {
         Ok(upsert) => upsert,
         Err(error) => {
             // 回滚提供商（此刻名下没有账号，级联删除计数为 0）；回滚本身
@@ -396,7 +405,15 @@ pub async fn update_custom_provider(State(state): State<ServerState>, body: Byte
 /// 两次快照之间**值确实变了**的字段名（只给日志用，不含值 —— apiKey 不在这里，
 /// 这些字段名都可展示）
 fn describe_changes(before: Option<&Value>, after: &Value) -> String {
-    const FIELDS: &[&str] = &["name", "protocol", "baseUrl", "enabled", "balanceScheme", "stripAssistantReasoning"];
+    const FIELDS: &[&str] = &[
+        "name",
+        "protocol",
+        "baseUrl",
+        "enabled",
+        "imagesEditStyle",
+        "balanceScheme",
+        "stripAssistantReasoning",
+    ];
     let mut changed: Vec<&str> = Vec::new();
     for field in FIELDS {
         let old = before.and_then(|item| item.get(*field));

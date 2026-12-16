@@ -169,6 +169,10 @@ export type ThirdPartyPrepareResult = {
     permissionsExpanded: boolean
     repository?: string | null
     homepage?: string | null
+    releaseNotes?: string | null
+    releasePage?: string | null
+    publishedAt?: string | null
+    prerelease?: boolean
   }
 }
 

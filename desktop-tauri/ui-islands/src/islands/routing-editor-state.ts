@@ -77,6 +77,7 @@ export function useRoutingEditor(onSaved: () => void) {
       return { ...current, [model]: { ...synced, revision: refreshOrder ? workspace.revision || draft.revision : draft.revision,
         workspace: { ...synced.workspace, accounts: workspace.accounts,
           ...(refreshOrder ? { profile: workspace.profile, inheritedProfile: workspace.inheritedProfile, revision: workspace.revision } : {}),
+          models: workspace.models, configuredModels: workspace.configuredModels,
           accountStates: workspace.accountStates, metrics: workspace.metrics, queue: workspace.queue, updatedAt: workspace.updatedAt,
           globalAccountControl: workspace.globalAccountControl, legacyGlobalParticipation: workspace.legacyGlobalParticipation } } }
     })

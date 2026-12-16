@@ -49,10 +49,12 @@ import { AccountSettingsIcon, SettingGroup } from './accounts-settings-fields'
 import { CustomProviderPayloadFields } from './custom-provider-advanced-fields'
 import {
   headersRecordToRows,
+  normalizeImagesEditStyle,
   parseExtraBodyDraft,
   parseHeaderRows,
   type CustomHeaderRow,
   type ExtraBodyMode,
+  type ImagesEditStyle,
 } from '../../../ui-shared/custom-provider-payload'
 import { customProtocolLabel, previewCustomEndpointUrl } from './models-custom-source'
 import { DuplicateProviderDialog } from './add-provider-duplicate-dialog'
@@ -112,17 +114,23 @@ let createPayloadDraft: {
   headers: CustomHeaderRow[]
   extraBodyText: string
   extraBodyMode: ExtraBodyMode
+  imagesEditStyle: ImagesEditStyle
 } = {
   headers: [],
   extraBodyText: '',
   extraBodyMode: 'default',
+  imagesEditStyle: 'multipart',
 }
 
-function resetCreatePayloadDraft(headers: CustomHeaderRow[] = []): void {
+function resetCreatePayloadDraft(
+  headers: CustomHeaderRow[] = [],
+  imagesEditStyle: ImagesEditStyle = 'multipart',
+): void {
   createPayloadDraft = {
     headers,
     extraBodyText: '',
     extraBodyMode: 'default',
+    imagesEditStyle,
   }
 }
 
@@ -338,12 +346,14 @@ export function CustomProviderBlock({
   const [createHeaders, setCreateHeaders] = React.useState<CustomHeaderRow[]>(() => createPayloadDraft.headers)
   const [createExtraBodyText, setCreateExtraBodyText] = React.useState(() => createPayloadDraft.extraBodyText)
   const [createExtraBodyMode, setCreateExtraBodyMode] = React.useState<ExtraBodyMode>(() => createPayloadDraft.extraBodyMode)
+  const [createImagesEditStyle, setCreateImagesEditStyle] = React.useState<ImagesEditStyle>(() => createPayloadDraft.imagesEditStyle)
   const [advancedOpen, setAdvancedOpen] = React.useState(false)
 
   const list = React.useMemo(() => customList(), [version])
   const pickedProvider = list.find(item => item.id === providerHint)
   const current = pickedProvider?.id || ''
   const pickedName = pickedProvider?.name || t('该提供商')
+  const createPreset = mode === 'create' && presetKey ? shared().wbPresetProviders?.presetOf?.(presetKey) : null
   const selfHosted = mode === 'create' && Boolean(presetKey) && !shared().wbPresetProviders?.presetOf?.(presetKey)?.baseUrl
 
   React.useEffect(() => {
@@ -368,8 +378,9 @@ export function CustomProviderBlock({
       setDraftValue(AUTO_DETECT_PROTOCOL_ID, String(previous?.autoDetectProtocol ?? false))
       setNoAuth(previous?.noAuth ?? presetNoAuth)
       writeNoAuthDraft(NOAUTH_ID, previous?.noAuth ?? presetNoAuth)
-      const payload = createPayloadDrafts.get(presetKey) || { headers: headersRecordToRows(preset?.quirks?.headers), extraBodyText: '', extraBodyMode: 'default' as ExtraBodyMode }
+      const payload = createPayloadDrafts.get(presetKey) || { headers: headersRecordToRows(preset?.quirks?.headers), extraBodyText: '', extraBodyMode: 'default' as ExtraBodyMode, imagesEditStyle: normalizeImagesEditStyle(preset?.quirks?.imagesEditStyle) }
       createPayloadDraft = payload
+      setCreateImagesEditStyle(payload.imagesEditStyle || normalizeImagesEditStyle(preset?.quirks?.imagesEditStyle))
       setCreateHeaders(payload.headers)
       setCreateExtraBodyText(payload.extraBodyText)
       setCreateExtraBodyMode(payload.extraBodyMode)
@@ -476,7 +487,9 @@ export function CustomProviderBlock({
             <AccountSettingsIcon name='sliders' />
             <span>{t('自定义请求头与请求体')}</span>
             <small>
-              {createHeaders.some(row => row.key.trim() || row.value.trim()) || createExtraBodyText.trim()
+              {createHeaders.some(row => row.key.trim() || row.value.trim())
+                || createExtraBodyText.trim()
+                || createImagesEditStyle === 'json'
                 ? t('已配置')
                 : t('可选')}
             </small>
@@ -499,6 +512,11 @@ export function CustomProviderBlock({
               onExtraBodyModeChange={next => {
                 setCreateExtraBodyMode(next)
                 createPayloadDraft = { ...createPayloadDraft, extraBodyMode: next }
+              }}
+              imagesEditStyle={createImagesEditStyle}
+              onImagesEditStyleChange={next => {
+                setCreateImagesEditStyle(next)
+                createPayloadDraft = { ...createPayloadDraft, imagesEditStyle: next }
               }}
             />
           </CollapsibleContent>
@@ -685,6 +703,7 @@ async function submitCreate(context: FootContext, allowDuplicate = false, target
         payload.extraBody = validatedExtraBody
         payload.extraBodyMode = createPayloadDraft.extraBodyMode
       }
+      payload.imagesEditStyle = createPayloadDraft.imagesEditStyle
       if (quirks.anthropicToolType) payload.anthropicToolType = quirks.anthropicToolType
       if (preset?.clientEmulation) payload.clientEmulation = preset.clientEmulation
       if (scheme) payload.balanceScheme = scheme

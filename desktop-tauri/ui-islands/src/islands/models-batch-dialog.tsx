@@ -43,10 +43,14 @@ import {
   SelectValue,
   Field, FieldLabel,
 } from '@ui'
-import { isCustom, type ManageModel } from './models-custom-source'
+import {
+  CUSTOM_IMAGES_EDIT_STYLE_OPTIONS, CUSTOM_PROTOCOL_OPTIONS, customImagesEditStyleLabel,
+  customProtocolLabel, isCustom, type ManageModel,
+} from './models-custom-source'
 import { CUSTOM_LEVEL, POSITIVE_REASONING_LEVELS, commonLevels, modelReasoning } from './models-reasoning'
 import {
-  accept, bindingsOf, errorMessage, getSnapshot, shared, toast, writeBinding, writeSourceState, writeRemoveModel, same,
+  accept, bindingsOf, errorMessage, getSnapshot, shared, toast, writeBinding,
+  writeSourceState, writeModelImagesEditStyle, writeModelProtocol, writeRemoveModel, same,
 } from './models-panel-state'
 import { t } from '../i18n'
 
@@ -55,6 +59,8 @@ const ACTIONS = [
   { value: 'enable', label: t('启用') },
   { value: 'disable', label: t('禁用') },
   { value: 'reasoning', label: t('管理路由组') },
+  { value: 'protocol', label: t('设置请求协议') },
+  { value: 'edit_style', label: t('设置图片编辑格式') },
   { value: 'delete', label: t('删除') },
 ] as const
 
@@ -89,10 +95,19 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
     select: candidates.find(level => !['off', 'none'].includes(level.toLowerCase())) || '',
     custom: '',
   }))
+  const [protocol, setProtocol] = React.useState('__default__')
+  const [editStyle, setEditStyle] = React.useState('__default__')
   const [busy, setBusy] = React.useState(false)
   const [result, setResult] = React.useState<React.ReactNode>('')
   const level = reasoning.select === CUSTOM_LEVEL ? reasoning.custom.trim() : reasoning.select
   const removableCount = models.filter(isRemovable).length
+  const customCount = models.filter(model => isCustom(model.provider)).length
+  const customImageCount = models.filter(model => isCustom(model.provider) && model.effectiveProtocol === 'images').length
+  const availableActions = ACTIONS.filter(item => {
+    if (item.value === 'protocol') return customCount > 0
+    if (item.value === 'edit_style') return customImageCount > 0
+    return true
+  })
   const label = ACTIONS.find(item => item.value === action)?.label || t('操作')
 
   /** 批量删除不可逆，按数量做二次确认（与账号页批量删除同一口子，原生 confirm 在
@@ -111,6 +126,28 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
     if (busy) return
     if (!models.length) { toast(t('没有选中的模型'), 'err'); return }
     if (action === 'reasoning') { shared().wbApp?.showPage?.('routing'); onClose(); return }
+    if (action === 'enable') {
+      const selected = new Map<string, string>()
+      for (const model of models) {
+        for (const binding of bindingsOf(model)) {
+          const key = JSON.stringify([(model.provider || '').toLowerCase(), binding.alias.toLowerCase()])
+          const previous = selected.get(key)
+          if (previous && !same(previous, model.id)) {
+            setResult(<span className='text-destructive'>{t('所选模型含同一提供商的同名绑定「{id}」，请分别启用，避免相互关闭', { id: binding.alias })}</span>)
+            return
+          }
+          selected.set(key, model.id)
+        }
+      }
+    }
+    if (action === 'protocol' && customCount === 0) {
+      setResult(<span className='text-destructive'>{t('选中的模型都不是自定义提供商模型，无法按模型设置请求协议')}</span>)
+      return
+    }
+    if (action === 'edit_style' && customImageCount === 0) {
+      setResult(<span className='text-destructive'>{t('选中的模型中没有自定义提供商的 Images 协议模型')}</span>)
+      return
+    }
     if (action === 'delete') {
       if (removableCount === 0) {
         setResult(<span className='text-destructive'>{t('选中的模型都不是手动登记，无法删除（开关映射才是它们的手段）')}</span>)
@@ -131,6 +168,12 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
         if (action === 'delete') {
           if (!isRemovable(model)) { skipped += 1; continue }
           accept(await writeRemoveModel(provider, model.id))
+        } else if (action === 'protocol') {
+          if (!isCustom(provider)) { skipped += 1; continue }
+          accept(await writeModelProtocol(provider, model.id, protocol === '__default__' ? null : protocol))
+        } else if (action === 'edit_style') {
+          if (!isCustom(provider) || model.effectiveProtocol !== 'images') { skipped += 1; continue }
+          accept(await writeModelImagesEditStyle(provider, model.id, editStyle === '__default__' ? null : editStyle))
         } else if (action === 'enable' || action === 'disable') {
           const next = action === 'enable'
           accept(await writeSourceState(provider, model.id, next))
@@ -184,6 +227,66 @@ export function ModelBatchDialog({ models, onClose, onDone }: {
                 </Label>
               ))}
             </RadioGroup>
+            {action === 'protocol' ? (
+              <div className='mt-2.5'>
+                <Field orientation='horizontal' className='field-row'>
+                  <FieldLabel htmlFor='batch-model-protocol'>{t('请求协议')}</FieldLabel>
+                  <Select value={protocol} onValueChange={next => setProtocol(String(next))}>
+                    <SelectTrigger id='batch-model-protocol' className='min-w-[240px]'>
+                      <SelectValue>
+                        {protocol === '__default__'
+                          ? t('跟随提供商默认 / 自动匹配')
+                          : customProtocolLabel(protocol)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='__default__'>{t('跟随提供商默认 / 自动匹配')}</SelectItem>
+                      {CUSTOM_PROTOCOL_OPTIONS.map(option => (
+                        <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <p className='detail mt-1.5'>
+                  {models.length > customCount
+                    ? t('将修改 {n} 个自定义提供商模型的请求协议，其余 {rest} 个内置模型将被跳过。', {
+                      n: customCount,
+                      rest: models.length - customCount,
+                    })
+                    : t('单独指定协议后，转发该模型时会优先使用此协议拼接请求地址并转换报文。')}
+                </p>
+              </div>
+            ) : null}
+            {action === 'edit_style' ? (
+              <div className='mt-2.5'>
+                <Field orientation='horizontal' className='field-row'>
+                  <FieldLabel htmlFor='batch-model-edit-style'>{t('图片编辑格式')}</FieldLabel>
+                  <Select value={editStyle} onValueChange={next => setEditStyle(String(next))}>
+                    <SelectTrigger id='batch-model-edit-style' className='min-w-[240px]'>
+                      <SelectValue>
+                        {editStyle === '__default__'
+                          ? t('跟随提供商默认')
+                          : customImagesEditStyleLabel(editStyle)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='__default__'>{t('跟随提供商默认')}</SelectItem>
+                      {CUSTOM_IMAGES_EDIT_STYLE_OPTIONS.map(option => (
+                        <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <p className='detail mt-1.5'>
+                  {models.length > customImageCount
+                    ? t('将修改 {n} 个自定义 Images 模型的图片编辑格式，其余 {rest} 个模型将被跳过。', {
+                      n: customImageCount,
+                      rest: models.length - customImageCount,
+                    })
+                    : t('设置发送 /v1/images/edits 到上游时的请求格式（传统表单上传或纯 JSON）。')}
+                </p>
+              </div>
+            ) : null}
             {action === 'reasoning' ? (
               <div className='mt-2.5'>
                 <Field orientation='horizontal' className='field-row'>
