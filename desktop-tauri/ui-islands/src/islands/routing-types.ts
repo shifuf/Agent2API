@@ -137,8 +137,16 @@ export type RoutingWorkspace = {
   }
   gateway: { port: number; host: string }
   stickyCount: number
+  snapshotRev?: string
+  unchanged?: false
   updatedAt: number
 }
+export type RoutingWorkspaceUnchanged = {
+  unchanged: true
+  snapshotRev?: string
+  updatedAt: number
+}
+export type RoutingWorkspaceResponse = RoutingWorkspace | RoutingWorkspaceUnchanged
 export type RouteAttempt = {
   errorPolicy?: import('../../../ui-shared/routing-errors-types').ErrorPolicyRecord
   candidateId?: string
@@ -219,6 +227,7 @@ export type RoutingBridge = {
   routingGroupsAction(payload: RoutingGroupsAction): Promise<RouteGroups>
   previewRouting(payload: RoutePreviewInput): Promise<RoutePreview>
   getRoutingWorkspace(model?: string): Promise<RoutingWorkspace>
+  getRoutingWorkspace(model: string | undefined, options: { rev?: string }): Promise<RoutingWorkspaceResponse>
   getRoutingFlow(query: import('./routing-flow-types').FlowQuery): Promise<import('./routing-flow-types').FlowSnapshot & import('./routing-flow-types').FlowDetails>
   saveRoutingProfile(payload: { model: string | null; profile: RouteProfile | null; orderChange?: RouteOrderChange; revision?: string } | { migrateGlobalAccounts: string }): Promise<RoutingWorkspace>
   batchAccounts(payload: BatchAccountsPayload): Promise<BatchAccountsResult | null | undefined>

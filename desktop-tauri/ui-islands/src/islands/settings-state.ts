@@ -8,10 +8,11 @@
 import { loadPricingSettings } from './model-pricing'
 import { shared } from './settings-model'
 import { loadAccount, loadLanExtras, loadSettings } from './settings-state/settings-app-lan'
+import { beginSettingsBootstrap } from './settings-state/settings-bootstrap'
 import { loadRetention, loadStorage, reconnectDbRestore } from './settings-state/settings-data-backup'
 import {
-  loadClineHeaders,
   loadCors,
+  loadClineHeaders,
   loadDebug,
   loadDeveloperRoleCompat,
   loadModelsDev,
@@ -20,7 +21,6 @@ import {
   loadSanitize,
 } from './settings-state/settings-gateway-features'
 import {
-  loadCaptchaPool,
   loadImageCompress,
   loadQueue,
   loadStreamKeepalive,
@@ -49,9 +49,12 @@ export * from './settings-state/settings-prompt-state'
 
 /* ─── 加载入口 ─────────────────────────────── */
 
+let inflightLoad: Promise<void> | null = null
+
 /**
  * 设置页数据入口（app.js 切入该页时调用，upgrade-panel 迁移完成后也调）。
- * 只读取当前分类；同一次进入设置页期间保留其他分类的未保存草稿。
+ * 优先走单次聚合 bootstrap 请求，再分发到各子状态，避免入页时并发 25+ 条小请求；
+ * 若遇到旧版服务端不支持 bootstrap，则自动回退逐项加载。
  */
 let settingsOpened = false
 const categoryLoads = new Map<string, Promise<void>>()
@@ -64,7 +67,7 @@ function loadCategory(category: string, checkUpdate = false): Promise<void> {
   const tasks: Record<string, (() => unknown)[]> = {
     account: [loadAccount],
     general: [loadSettings, () => loadPricingSettings().catch(() => null)],
-    gateway: [loadSettings, loadLanExtras, loadQueue, loadImageCompress, loadCaptchaPool,
+    gateway: [loadSettings, loadLanExtras, loadQueue, loadImageCompress, loadTimeouts, loadStreamKeepalive,
       loadDeveloperRoleCompat, loadReasoningCollapse, loadClineHeaders, loadModelsDev, loadSanitize, loadDebug],
     timeout: [loadTimeouts, loadStreamKeepalive],
     security: [loadCors, loadPrivacy],
@@ -82,17 +85,31 @@ function loadCategory(category: string, checkUpdate = false): Promise<void> {
 }
 
 export async function load({ checkUpdate = false }: { checkUpdate?: boolean } = {}): Promise<void> {
+  if (inflightLoad) {
+    if (checkUpdate) {
+      showCategory('about')
+      await shared().wbUpdatePanel?.check?.()
+    }
+    return inflightLoad
+  }
   settingsOpened = false
   loadedCategories.clear()
   if (checkUpdate) showCategory('about')
   else restoreCategory()
   settingsOpened = true
-  renderUnits()
-  publish({ panelLogin: readPanelLogin() })
-  window.dispatchEvent(new Event('wb:settings-load'))
-  await loadCategory(getSnapshot().category, checkUpdate)
+  const task = (async () => {
+    renderUnits()
+    publish({ panelLogin: readPanelLogin() })
+    window.dispatchEvent(new Event('wb:settings-load'))
+    const category = getSnapshot().category
+    if (category !== 'system' && category !== 'about') await beginSettingsBootstrap()
+    await loadCategory(category, checkUpdate)
+  })().finally(() => {
+    if (inflightLoad === task) inflightLoad = null
+  })
+  inflightLoad = task
+  return task
 }
-
 
 registerLoadHandler(() => load())
 registerCategoryLoadHandler(category => {

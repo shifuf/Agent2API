@@ -108,11 +108,21 @@ try {
   await denied('wire-a', adminKey)
 
   const makeChannel = (name, keyGroups) => ok('/api/custom-providers', { name, baseUrl: upstreamUrl, protocol: 'chat_completions', keyGroups })
-  const a = await makeChannel('Channel A', [
+  const a = await makeChannel('贾克斯公益站', [
     { id: 'a1', name: 'First group', apiKeys: ['key-a-one'], models: ['wire-a'], enabled: true },
     { id: 'a2', name: 'Second group', apiKeys: ['key-a-two'], models: ['wire-b'], enabled: true },
   ])
-  const b = await makeChannel('Channel B', [{ id: 'b1', name: 'Other channel', apiKeys: ['key-b-one'], models: ['wire-z'], enabled: true }])
+  const b = await makeChannel('OmniAi公益站', [{ id: 'b1', name: 'Other channel', apiKeys: ['key-b-one'], models: ['wire-z'], enabled: true }])
+  assert.equal(a.accounts[0].name, 'JKS · -one')
+  assert.equal(a.accounts[1].name, 'JKS · -two')
+  assert.equal(b.accounts[0].name, 'OmniAi · -one')
+  const manual = await ok('/api/accounts', { provider: a.provider.id, apiKey: 'manual-name-test', name: 'claude' })
+  const manualAccount = manual.account || manual
+  assert.equal(manualAccount.name, 'claude', 'Explicit account remarks must survive the default naming rule')
+  const repeated = await ok('/api/accounts', { provider: a.provider.id, apiKey: 'manual-name-test' })
+  assert.equal((repeated.account || repeated).id, manualAccount.id, 'Re-adding a Key must retain the existing account ID')
+  assert.equal((repeated.account || repeated).name, 'claude', 'Re-adding a Key without a remark must retain its explicit name')
+  await ok(`/api/accounts/${manualAccount.id}`, undefined, adminKey, 'DELETE')
   const aid = a.provider.id, bid = b.provider.id
   const disabledGroup = await makeChannel('Disabled group', [{ id: 'disabled', apiKeys: ['key-disabled'], models: ['unavailable-model'], enabled: false }])
   await makeChannel('Empty group', [{ id: 'empty', apiKeys: ['key-empty'], models: [], enabled: true }])

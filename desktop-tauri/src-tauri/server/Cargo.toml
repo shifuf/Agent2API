@@ -1,6 +1,6 @@
 [package]
 name = "agent2api-server"
-version = "3.7.1"
+version = "3.7.2"
 description = "Agent2API 网关本体 — AI 路由网关与 Agent 客户端接管（桌面端与 headless 服务器共用）"
 authors = ["Agent2API"]
 edition = "2021"
@@ -56,6 +56,7 @@ path = "../../../scripts/fixtures/sticky-timing-gateway.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 # 工具参数只在本机校验，不解析网络或文件引用。
 jsonschema = { version = "=0.61.2", default-features = false }
 # rt-multi-thread/macros 起运行时，net 监听端口，sync 传停机信号，

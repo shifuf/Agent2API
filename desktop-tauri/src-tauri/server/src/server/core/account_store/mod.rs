@@ -102,6 +102,7 @@ pub mod codearts_accounts;
 pub mod atomcode_accounts;
 pub mod commandcode_accounts;
 pub mod custom_accounts;
+mod default_names;
 pub(crate) mod credential_version;
 pub(crate) mod desktop_launch;
 mod hidden_accounts;

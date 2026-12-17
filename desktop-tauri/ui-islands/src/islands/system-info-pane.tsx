@@ -423,7 +423,11 @@ function GroupCard({ title, rows }: { title: string; rows: Array<[string, React.
 function SystemInfoPanel() {
   const state = React.useSyncExternalStore(subscribe, getSnapshot)
 
-  // 由 settings-state 在实际访问本分类时加载，隐藏面板挂载不触发重查询。
+  // 面板常驻（root 随应用生命周期），仅在「版本信息」分类激活时拉取
+  React.useEffect(() => {
+    const pane = document.querySelector<HTMLElement>('.settings-pane[data-cat="system"]')
+    if (pane?.classList.contains('active')) void load()
+  }, [])
 
   const info = state.info
   const app = info?.app || {}

@@ -805,6 +805,12 @@ impl AccountStore {
 
         let codearts_limiters = super::codearts_accounts::migrate_limiters(&mut state.accounts);
         let raccoon_cleaned = super::raccoon_accounts::clean_dirty_refresh_tokens(&mut state.accounts);
+        let mut default_names_updated = 0;
+        for record in &mut state.accounts {
+            if super::default_names::normalize(record) {
+                default_names_updated += 1;
+            }
+        }
 
         if provider_added == 0
             && assignments.is_empty()
@@ -815,6 +821,7 @@ impl AccountStore {
             && chatglm_healed == 0
             && codearts_limiters == 0
             && raccoon_cleaned == 0
+            && default_names_updated == 0
         {
             return json!({
                 "providerAdded": 0,
@@ -837,6 +844,9 @@ impl AccountStore {
         }
         if codearts_limiters > 0 {
             logging::log("[Accounts]", &format!("已移除 {codearts_limiters} 个 CodeArts 账号的过期活动 Token 限制；无其他规则时改用总积分保护"));
+        }
+        if default_names_updated > 0 {
+            logging::log("[Accounts]", &format!("已按站名更新 {default_names_updated} 个默认账号名称"));
         }
         if raccoon_cleaned > 0 {
             logging::log("[Accounts]", &format!("🧹 已清理 {raccoon_cleaned} 个小浣熊账号的无效或重复 refreshToken 脏数据"));
@@ -881,6 +891,7 @@ impl AccountStore {
         }
         json!({
             "providerAdded": provider_added,
+            "defaultNamesUpdated": default_names_updated,
             "priorityChanged": !assignments.is_empty(),
             "assignments": assignments
                 .iter()

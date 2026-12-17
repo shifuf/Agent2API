@@ -1,3 +1,4 @@
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { ProviderPricingDialog, type ProviderPricingContext } from './provider-pricing-dialog'
 import { useProviderIcon } from './provider-icon'
 import { ModelBatchDialog } from './models-batch-dialog'

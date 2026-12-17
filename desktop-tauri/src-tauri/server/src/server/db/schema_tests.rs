@@ -37,8 +37,11 @@ fn every_supported_schema_version_can_upgrade_without_losing_accounts() {
         for version in 37..=old.min(51) {
             apply_upstream_version(&conn,version).unwrap();
         }
-        if old == SCHEMA_VERSION {
+        if old >= 52 {
             unify_lineages(&conn, true).unwrap();
+            for version in 53..=old {
+                apply_version(&conn, version, &mut cleaned).unwrap();
+            }
         }
         conn.pragma_update(None, "user_version", old).unwrap();
         let data = r#"{"id":"kept","accessToken":"secret","future":{"keep":true}}"#;
@@ -62,6 +65,27 @@ fn every_supported_schema_version_can_upgrade_without_losing_accounts() {
         migrate(&conn).unwrap();
         assert_eq!(table_names(&conn), tables, "二次升级应为空操作：from={old}");
     }
+}
+
+#[test]
+fn upstream_v52_database_gains_fork_fields_before_v53_indexes() {
+    let conn = Connection::open_in_memory().unwrap();
+    let mut cleaned = 0;
+    for version in 1..=24 {
+        apply_version(&conn, version, &mut cleaned).unwrap();
+    }
+    for version in 25..=51 {
+        apply_upstream_version(&conn, version).unwrap();
+    }
+    conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql")).unwrap();
+    conn.pragma_update(None, "user_version", 52).unwrap();
+    assert!(!has_column(&conn, "requests", "pricing_evidence").unwrap());
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+    assert!(has_column(&conn, "requests", "pricing_evidence").unwrap());
+    assert!(has_column(&conn, "task_plugins", "network_grants_json").unwrap());
+    assert!(has_column(&conn, "task_plugins", "declares_captcha").unwrap());
+    migrate(&conn).unwrap();
 }
 
 #[test]
@@ -594,5 +618,40 @@ fn v50_to_v51_adds_daily_client_ip_stats_and_covers_stats_cleared_and_heatmap_qu
                 "query={query}, plan={plan:?}"
             );
         }
+    }
+}
+
+#[test]
+fn v52_to_v53_covers_log_cleared_request_queries() {
+    let conn = Connection::open_in_memory().unwrap();
+    fork_schema_at(&conn, 52);
+    migrate(&conn).unwrap();
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+
+    let queries = [
+        ("SELECT COUNT(*) FROM requests WHERE log_cleared = 0", "idx_requests_ts"),
+        ("SELECT COUNT(*) FROM requests WHERE log_cleared = 0 AND ts >= 1765400000000", "idx_requests_ts"),
+        ("SELECT COUNT(*) FROM requests WHERE status = 0 AND log_cleared = 0", "idx_requests_status"),
+        ("SELECT model, COUNT(*) FROM requests WHERE log_cleared = 0 AND model <> '' GROUP BY model", "idx_requests_model_ts"),
+        ("SELECT upstream_model, COUNT(*) FROM requests WHERE log_cleared = 0 AND upstream_model <> '' GROUP BY upstream_model", "idx_requests_upstream_model_ts"),
+        ("SELECT provider, COUNT(*) FROM requests WHERE log_cleared = 0 AND provider <> '' GROUP BY provider", "idx_requests_provider_ts"),
+        ("SELECT client, MAX(row_id), COUNT(*) FROM requests WHERE log_cleared = 0 GROUP BY client", "idx_requests_client_ts"),
+        ("SELECT api_key_source, api_key_id, COUNT(*) FROM requests WHERE log_cleared = 0 GROUP BY api_key_source, api_key_id", "idx_requests_api_key_ts"),
+        ("SELECT COUNT(*) FROM requests WHERE log_cleared = 0 AND status >= 200 AND status < 300 AND error IS NULL AND ts >= 1765400000000", "idx_requests_ok_ts"),
+        ("SELECT COUNT(*) FROM requests WHERE log_cleared = 0 AND status <> 0 AND (status < 200 OR status >= 300 OR error IS NOT NULL) AND ts >= 1765400000000", "idx_requests_failed_ts"),
+        ("SELECT COUNT(*) FROM requests WHERE log_cleared = 0 AND is_stream = 0 AND ts >= 1765400000000", "idx_requests_non_stream_ts"),
+    ];
+    for (query, expected_index) in queries {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("USING COVERING INDEX") && step.contains(expected_index)),
+            "query={query}, expected={expected_index}, plan={plan:?}"
+        );
     }
 }

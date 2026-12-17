@@ -313,6 +313,7 @@ impl AccountStore {
                 members.push(record);
             }
             for mut record in members {
+                crate::server::core::account_store::default_names::normalize(&mut record);
                 if !used.insert(record.id().to_string()) { return Err(AccountStoreError::bad_request("同一把 Key 不能重复或属于多个分组")); }
                 let key_models = model_edits.remove(record.id())
                     .or_else(|| record.fields().get("keyGroup").and_then(|value| value.get("keyModels")).cloned());

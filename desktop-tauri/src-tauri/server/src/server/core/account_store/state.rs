@@ -182,7 +182,7 @@ impl StoredAccount {
     }
 
     pub fn name(&self) -> String {
-        as_text(self.fields.get("name"))
+        super::default_names::of(self).unwrap_or_else(|| as_text(self.fields.get("name")))
     }
 
     pub fn uid(&self) -> String {

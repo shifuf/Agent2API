@@ -359,7 +359,9 @@ impl AccountStore {
         );
         fields.insert("updatedAt".to_string(), Value::from(now));
 
-        let saved = StoredAccount::from_map(fields);
+        let mut saved = StoredAccount::from_map(fields);
+        super::default_names::normalize(&mut saved);
+        let record_name = saved.name();
         // 单行落地：`put` = DELETE + INSERT（更新既有记录时它落到列表末尾，
         // 与旧实现 retain + push 的结果一致，见 `sql::put`）
         self.with_conn(&_guard, |conn| sql::put(conn, &saved))?;

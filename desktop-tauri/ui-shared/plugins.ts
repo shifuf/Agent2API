@@ -390,6 +390,7 @@ export type ScriptPluginsState = {
     githubCheckedAt: number
     marketError?: string | null
     githubError?: string | null
+    catalogWarning?: string | null
     marketRetryAt?: number
     githubRetryAt?: number
     githubMissing?: number

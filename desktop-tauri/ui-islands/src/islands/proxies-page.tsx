@@ -119,6 +119,7 @@ import { ProxyGroups } from '../../../ui-shared/proxy-groups'
 import { accountRequest } from './add-account-bridge'
 const proxyGroupsActive = () => !document.hidden && wb().wbApp?.currentPage === 'proxies'
 import { mountOnPage } from '../island-lazy'
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { createRoot } from 'react-dom/client'
 import {
   Button,
@@ -946,9 +947,11 @@ function mount(): void {
   if (!section || section.dataset.mounted === '1') return
   section.dataset.mounted = '1'
   section.replaceChildren()
-  createRoot(section).render(<ProxiesPage />)
-  // 首屏若正停在本页就自拉一次（app.js 启动时的 showPage 早于本岛加载，
-  // 那一次 load() 会丢；与 keys / models 各岛同一处兜底）
+  createRoot(section).render(
+    <IslandErrorBoundary mode='page' scope='ProxiesPage'>
+      <ProxiesPage />
+    </IslandErrorBoundary>,
+  )
   if (wb().wbApp?.currentPage === 'proxies') { void loadPanel(); void loadSection() }
 }
 

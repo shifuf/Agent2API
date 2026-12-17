@@ -1,3 +1,4 @@
+import { IslandErrorBoundary } from '../island-error-boundary'
 import { RoutingParallelPanel } from '../../../ui-shared/routing-parallel-panel'
 import { PARALLEL_POLICY_CHANGED, withTargetOverride, type ParallelOverride, type ParallelPolicyView } from '../../../ui-shared/routing-parallel-types'
 import { routingParallelApi } from './routing-parallel-api'
@@ -277,7 +278,7 @@ function mount() {
   const section = document.querySelector<HTMLElement>(selector)
   if (!section || section.dataset.routingMounted === '1') return
   section.dataset.routingMounted = '1'
-  createRoot(section).render(<RoutingPage />)
+  createRoot(section).render(<IslandErrorBoundary mode="page" scope="RoutingPage"><RoutingPage /></IslandErrorBoundary>)
 }
 declare global { interface Window { wbRoutingPanel?: { load(): Promise<void>; openReplay(row?: ReplayRow | null): Promise<void> } } }
 window.wbRoutingPanel = {

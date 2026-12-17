@@ -398,7 +398,7 @@ pub fn is_reserved(key: &str) -> bool {
 /// 空串表示旧行或没采到。请求日志的「请求 ID」列与详情用它们对账上游。
 // Fork v47/v49 retain their pricing/permissions bridge. Upstream v49-v51 add
 // independent clear flags, client IP, and report indexes. v52 joins both histories.
-pub const SCHEMA_VERSION: i64 = 52;
+pub const SCHEMA_VERSION: i64 = 53;
 
 #[path = "schema_local_direct_v36.rs"]
 mod local_direct_v36;
@@ -1278,6 +1278,12 @@ fn apply_version(
             v49_upgrade_request_clear_flags(conn)?;
             v50_upgrade_request_client_ip(conn)?;
             v51_upgrade_report_perf(conn)
+        },
+        53 => {
+            if !has_column(conn, "requests", "pricing_evidence")? {
+                apply_version(conn, 52, cleaned_raw_rows)?;
+            }
+            conn.execute_batch(include_str!("schema_v52_log_cleared_indexes.sql"))
         },
         _ => Ok(()),
     }
