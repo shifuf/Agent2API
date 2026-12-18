@@ -38,12 +38,13 @@ async function start() {
   throw new Error('isolated server did not become healthy')
 }
 async function stop() {
-  if (child?.exitCode === null) child.kill()
-  if (exited) await Promise.race([exited, delay(8000).then(() => { if (child.exitCode === null) child.kill('SIGKILL') })])
+  const stopping = child
+  if (stopping?.exitCode === null) stopping.kill()
+  if (exited) await Promise.race([exited, delay(8000).then(() => { if (stopping.exitCode === null) stopping.kill('SIGKILL') })])
 }
 async function api(url, method = 'GET', body, expected = 200, headers) {
   const response = await fetch(base + url, { method,
-    headers: { 'content-type': 'application/json', connection: 'close', ...(headers ?? { 'x-panel-token': session.accessToken }) },
+    headers: { 'content-type': 'application/json', ...(headers ?? { 'x-panel-token': session.accessToken }) },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) })
   const json = await response.json()
   assert.equal(response.status, expected, `${method} ${url}: ${JSON.stringify(json)}`)
@@ -144,8 +145,6 @@ try {
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + 'data: [DONE]\n\n')
     }
   }).listen(0, '127.0.0.1')
-  mock.keepAliveTimeout = 60000
-  mock.headersTimeout = 65000
   await once(mock, 'listening')
   try {
     for (const protocol of ['responses', 'chat_completions', 'anthropic']) {
