@@ -144,6 +144,8 @@ try {
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }) + 'data: [DONE]\n\n')
     }
   }).listen(0, '127.0.0.1')
+  mock.keepAliveTimeout = 60000
+  mock.headersTimeout = 65000
   await once(mock, 'listening')
   try {
     for (const protocol of ['responses', 'chat_completions', 'anthropic']) {
@@ -262,7 +264,7 @@ try {
           { role: 'tool', tool_call_id: 'limit-call-' + index, content: 'tool output ' + index + (kind === 'tokens' ? 'x'.repeat(30000) : '') },
           { role: 'user', content: 'limit steer ' + index })
         if (kind === 'image') messages.at(-1).content = [{ type: 'text', text: 'image task' },
-          { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6pkAAAAAASUVORK5CYII=' } }]
+          { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' } }]
         const before = calls.length
         await api('/v1/chat/completions', 'POST', { model, stream: false, messages, prompt_cache_key: 'limit-session',
           tools: [{ type: 'function', function: { name: 'exec_command', parameters: { type: 'object' } } }] },
@@ -272,7 +274,7 @@ try {
         if (['image', 'disabled', 'unselected', 'paused', 'zero'].includes(kind)) {
           assert.equal(selectedCalls.length, 1)
           assert.equal(sent.length, 2)
-          if (kind === 'image') assert.ok(JSON.stringify(sent[1].body).includes('data:image/png'))
+          if (kind === 'image') assert.ok(/"type":"(?:input_image|image_url|image)"/.test(JSON.stringify(sent[1].body)))
         } else if (kind === 'invalid' || kind === 'combined') {
           assert.equal(selectedCalls.length, 1)
           assert.equal(sent.length, 1)

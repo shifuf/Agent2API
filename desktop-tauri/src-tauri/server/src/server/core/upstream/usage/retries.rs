@@ -63,7 +63,7 @@ mod tests {
         let mut protocol = RetryBudget::from_snapshot(policy);
         protocol.bind_usage(telemetry.retry_usage());
         let error = GatewayError::with_status(503, "No available channel for model wire");
-        assert!(protocol.take_protocol_retry("provider", &error).is_none());
+        assert!(protocol.take_protocol_retry("provider", &error, None).is_none());
         assert_eq!(protocol.used(), 1);
         assert_eq!(protocol.remaining, 0);
     }
@@ -109,7 +109,7 @@ impl RequestTelemetry {
         let mut failures = self.protocol_failures.lock().ok()?;
         let attempt = failures.get_mut(&(provider.to_string(), account.to_string(), model.to_string()))?;
         if attempt.protocols.contains(protocol) { return None; }
-        let delay = budget.take_protocol_retry(provider, error)?;
+        let delay = budget.take_protocol_retry(provider, error, None)?;
         attempt.protocols.insert(protocol.to_string());
         Some(delay)
     }

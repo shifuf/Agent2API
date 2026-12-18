@@ -195,7 +195,7 @@ pub(crate) async fn forward(
                         request_native.map(|protocol| protocol.as_str()).unwrap_or("chat"),request_body,&error,telemetry).await?
                 } else { None };
                 let delay = if let Some((recovered, revision)) = recovered {
-                    let Some(delay) = budget.take_protocol_retry(provider_id,&error) else { return Err(error); };
+                    let Some(delay) = budget.take_protocol_retry(provider_id,&error,Some(0)) else { return Err(error); };
                     guard_recovered = true;
                     recovered_body = Some(recovered);
                     recovery_revision = Some(revision);

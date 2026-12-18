@@ -189,13 +189,13 @@ impl RetryBudget {
         self.take_usage(self.total, self.wait_budget_ms, delay_ms)
     }
 
-    pub(crate) fn take_protocol_retry(&mut self, provider: &str, error: &GatewayError) -> Option<u64> {
+    pub(crate) fn take_protocol_retry(&mut self, provider: &str, error: &GatewayError, delay_override: Option<u64>) -> Option<u64> {
         if error.retry_forbidden { return None; }
         let decision = upstream::error_policy::for_error_with(
             &self.policy, provider, &self.model, error, false,
         );
         if decision.hard_stop || !decision.switches() { return None; }
-        let delay = decision.retry_delay(0);
+        let delay = delay_override.unwrap_or_else(|| decision.retry_delay(0));
         self.take_usage(self.limit_for(&decision), self.effective_wait_budget_for(&decision), delay).then_some(delay)
     }
 
