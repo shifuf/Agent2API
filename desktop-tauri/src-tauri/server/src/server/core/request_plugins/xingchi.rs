@@ -17,6 +17,28 @@ pub const SOURCE_REVISION: &str = "30bcbcadda9373ce6117608cc4834d90439ecaed";
 const SCRIPT: &str = include_str!("turn_guard_assets/turn-guard.middleware.js");
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextLimit { Turns, Tokens }
+
+pub(crate) fn context_limit(error: &GatewayError) -> Option<ContextLimit> {
+    if !matches!(error.status_code, 400 | 413)
+        || matches!(error.code.as_deref(), Some("bad_params" | "invalid_prompt" | "web_tools_invalid_request"))
+    { return None; }
+    let message: String = error.message.chars().take(4096).collect::<String>().to_lowercase();
+    if matches!(error.code.as_deref(), Some("conversation_turn_limit_exceeded" | "model_turn_limit_exceeded"))
+        || message.contains("this conversation has reached") && message.contains("model turns")
+        || message.contains("会话") && message.contains("轮")
+            && (message.contains("达到上限") || message.contains("超过上限")) && message.contains("/compact")
+    { return Some(ContextLimit::Turns); }
+    if matches!(error.code.as_deref(), Some("context_length_exceeded" | "context_window_exceeded" | "model_context_window_exceeded"))
+        || message.contains("context window") && (message.contains("exceed") || message.contains("too long"))
+        || message.contains("会话") && message.contains("token")
+            && (message.contains("上限") || message.contains("超过") || message.contains("超出"))
+        || message.contains("上下文") && (message.contains("超过") || message.contains("超出"))
+    { return Some(ContextLimit::Tokens); }
+    None
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
@@ -58,7 +80,7 @@ pub fn current() -> Settings { serde_json::from_value(raw()).unwrap_or_default()
 
 pub fn descriptor() -> Value {
     json!({"id":ID,"name":"星驰会话续接 · 百轮守护",
-        "description":"使用百轮守护原始算法，在发送前按轮数或预估 token 折叠历史，保留近期工具交互。",
+        "description":"使用百轮守护原始算法按轮数和预估 token 折叠历史，会话上限错误可触发压缩恢复重试。",
         "runtime":"host","builtin":true,"enabled":current().enabled,
         "sourceUrl":SOURCE,"sourceRevision":SOURCE_REVISION,"sourceVersion":"1.2.0",
         "protocols":["responses","chat_completions","anthropic"]})
@@ -129,7 +151,43 @@ fn execute(body: Value, context: Value, cancel: Option<Arc<crate::server::core::
             ctx.eval::<(), _>(r#"globalThis.runGuard = function(body, context) {
                 const logs = [];
                 console.log = (...args) => { if (logs.length < 8) logs.push(args.join(' ')); };
-                const updated = onProvider(JSON.parse(body), JSON.parse(context));
+                const original = JSON.parse(body);
+                const scope = JSON.parse(context);
+                let updated;
+                if (scope.recovery) {
+                    const options = resolveOptions(scope.options);
+                    const responses = Array.isArray(original.input);
+                    if (scope.recovery === 'turns') {
+                        const items = responses ? original.input : original.messages;
+                        let turns = 0;
+                        let previousModel = false;
+                        for (const item of items ?? []) {
+                            const model = responses ? isResponsesModelItem(item) : item?.role === 'assistant';
+                            if (model && !previousModel) turns++;
+                            previousModel = model;
+                        }
+                        if (turns >= options.keepRecentTurns + 5) options.maxTurns = turns - 1;
+                        else return JSON.stringify({body: null, logs});
+                    } else {
+                        if (responses) {
+                            options.openMindsTokenBudget = Math.floor(0.65 * Math.min(
+                                options.openMindsTokenBudget, estimateTokens(original)));
+                            updated = compactResponsesBody(original, options, scope, true);
+                        }
+                        options.maxTurns = 0;
+                    }
+                    if (!updated) {
+                        if (responses) updated = compactResponsesBody(original, options, scope, false);
+                        else if (scope.protocol === 'anthropic') updated = compactAnthropicBody(original, options, scope);
+                        else updated = compactChatBody(original, options, scope);
+                    }
+                } else {
+                    const turnScope = { ...scope, options: { ...scope.options, tokenProviders: [] } };
+                    const turns = onProvider(original, turnScope);
+                    const tokens = scope.options.tokenProviders?.length
+                        ? onProvider(turns ?? original, scope) : undefined;
+                    updated = tokens ?? turns;
+                }
                 return JSON.stringify({body: updated ?? null, logs});
             };"#)?;
             let function: Function = ctx.globals().get("runGuard")?;
@@ -144,15 +202,40 @@ fn execute(body: Value, context: Value, cancel: Option<Arc<crate::server::core::
     serde_json::from_str(&raw).map_err(|_| GatewayError::new("百轮守护返回格式异常"))
 }
 
-pub(crate) async fn apply(provider: &str, account: &str, endpoint: &str, protocol: &str,
-    body: &mut Value, telemetry: &Arc<RequestTelemetry>) -> Result<(), GatewayError> {
-    let settings = current();
-    if !settings.enabled || !settings.account_ids.iter().any(|id| id == account)
-        || !["responses", "chat", "chat_completions", "anthropic"].contains(&protocol)
-    { return Ok(()); }
+pub(crate) async fn recover(provider: &str, account: &str, protocol: &str, body: &Value,
+    error: &GatewayError, telemetry: &Arc<RequestTelemetry>) -> Result<Option<(Value, String)>, GatewayError> {
+    let Some(limit) = context_limit(error) else { return Ok(None); };
+    let snapshot = raw();
+    let expected = revision(&snapshot);
+    let settings: Settings = serde_json::from_value(snapshot).unwrap_or_default();
+    if !settings.enabled || settings.mode == "paused" || !settings.account_ids.iter().any(|id| id == account)
+        || limit == ContextLimit::Turns && !settings.turn_guard_enabled
+        || limit == ContextLimit::Tokens && !settings.open_minds_enabled
+        || body.get("previous_response_id").is_some_and(|value| value.as_str().is_some_and(|id| !id.is_empty()))
+    { return Ok(None); }
     if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
-    let context = json!({"provider":{"id":provider,"origin":endpoint},"path":endpoint,
-        "protocol":protocol,"options":options(&settings,provider,account)});
+    let recovery = match limit { ContextLimit::Turns => "turns", ContextLimit::Tokens => "tokens" };
+    let context = json!({"provider":{"id":provider},"protocol":protocol,"recovery":recovery,
+        "options":options(&settings,provider,account)});
+    let result = match execute_bounded(body,context,telemetry).await {
+        Ok(result) => result,
+        Err(error) if !telemetry.is_cancelled() => {
+            logging::log("[百轮守护]",&format!("会话上限压缩恢复失败，继续按路由规则处理：{}",error.message));
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if revision(&raw()) != expected { return Ok(None); }
+    let Some(mut updated) = result.get("body").filter(|value| value.is_object()).cloned() else { return Ok(None); };
+    if updated == *body { return Ok(None); }
+    if settings.rotate_cache_key && (updated.get("input").is_some() || updated.get("prompt_cache_key").is_some()) {
+        let identity = json!([provider,account,body]).to_string();
+        updated["prompt_cache_key"] = format!("xingchi-recovery-{:x}",Sha256::digest(identity.as_bytes())).into();
+    }
+    Ok(Some((updated, expected)))
+}
+
+async fn execute_bounded(body: &Value, context: Value, telemetry: &RequestTelemetry) -> Result<Value, GatewayError> {
     static LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
     let permits = LIMIT.get_or_init(|| Arc::new(Semaphore::new(2))).clone();
     let cancel = telemetry.cancel_token();
@@ -167,9 +250,22 @@ pub(crate) async fn apply(provider: &str, account: &str, endpoint: &str, protoco
     let original = body.clone();
     let result = crate::server::core::blocking::run(move || {
         let _permit = permit;
-        execute(original, context, cancel)
+        execute(original,context,cancel)
     }).await??;
     if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
+    Ok(result)
+}
+
+pub(crate) async fn apply(provider: &str, account: &str, endpoint: &str, protocol: &str,
+    body: &mut Value, telemetry: &Arc<RequestTelemetry>) -> Result<(), GatewayError> {
+    let settings = current();
+    if !settings.enabled || !settings.account_ids.iter().any(|id| id == account)
+        || !["responses", "chat", "chat_completions", "anthropic"].contains(&protocol)
+    { return Ok(()); }
+    if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
+    let context = json!({"provider":{"id":provider,"origin":endpoint},"path":endpoint,
+        "protocol":protocol,"options":options(&settings,provider,account)});
+    let result = execute_bounded(body,context,telemetry).await?;
     if result["body"].is_object() { *body = result["body"].clone(); }
     if let Some(logs) = result["logs"].as_array() {
         for message in logs.iter().filter_map(Value::as_str) { logging::log("[百轮守护]", message); }

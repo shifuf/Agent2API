@@ -101,7 +101,11 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
         kind = ErrorKind::Balance;
     }
     let (resolved, rule_source) = settings.resolve_with(&declared.rules, kind, status, &code_refs, provider, model);
-    let rule = resolved.clone();
+    let mut rule = resolved.clone();
+    let unsupported_image = !local && evidence::image_input_unsupported(status,&code,class);
+    if unsupported_image && !snapshot.configured && rule_source == RuleSource::Global {
+        rule.cooldown = CooldownMode::None;
+    }
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
         // 上游正文最多把影响扩大到账号（见 evidence::scope）；提供商级只由规则自己指定
@@ -126,7 +130,9 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
-    } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto { scope = CooldownScope::Provider; }
+    } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto {
+        scope = if unsupported_image { CooldownScope::Model } else { CooldownScope::Provider };
+    }
     if matches!(kind, ErrorKind::Auth | ErrorKind::Balance) && rule.scope == CooldownScope::Auto && scope != CooldownScope::Provider {
         scope = CooldownScope::Account;
     }

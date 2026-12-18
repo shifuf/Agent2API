@@ -61,6 +61,7 @@ pub(super) fn kind(
     }
     if matches!(class, UpstreamErrorClass::ContentBlocked { .. }) { return ErrorKind::Content; }
     if matches!(class, UpstreamErrorClass::TokenExpired { .. }) { return ErrorKind::Auth; }
+    if image_input_unsupported(status,code,class) { return ErrorKind::Unsupported; }
     let upstream = match class {
         UpstreamErrorClass::QuotaLimited { upstream_code, .. } | UpstreamErrorClass::Fatal { upstream_code, .. } => *upstream_code,
         _ => None,
@@ -90,6 +91,21 @@ pub(super) fn kind(
     if matches!(status, 408 | 500 | 502 | 503 | 504 | 520..=527) { return ErrorKind::Transient; }
     if status == 401 { return ErrorKind::Auth; }
     ErrorKind::Unknown
+}
+
+pub(super) fn image_input_unsupported(status: u16, code: &str, class: &UpstreamErrorClass) -> bool {
+    if !matches!(status,400 | 422) || matches!(code,"invalid_prompt" | "bad_params" | "invalid_image_url" | "invalid_image_format") {
+        return false;
+    }
+    let message = match class {
+        UpstreamErrorClass::Fatal {message,..} => message,
+        _ => return false,
+    };
+    let text: String = message.chars().take(4096).collect::<String>().to_lowercase();
+    ["不支持发送图片","不支持图片输入","不支持图像输入","暂时不能发图片",
+        "does not support image input","image inputs are not supported","images are not supported",
+        "image input is not supported","only supports text input"]
+        .iter().any(|phrase| text.contains(phrase))
 }
 
 /// 识别「429 外壳嵌套 402」或正文明确指出的余额/积分不足信号。
@@ -293,6 +309,22 @@ mod tests {
     };
     use crate::server::core::upstream::error_policy::decide_with_declared;
     use serde_json::json;
+
+    #[test]
+    fn image_capability_rejections_switch_provider_with_model_scope() {
+        for message in ["今日暂不支持发送图片，请用文字描述后重试。","今天暂时不能发图片哦","This model does not support image input"] {
+            let snapshot=ErrorPolicySnapshot::default();
+            let class=UpstreamErrorClass::Fatal {status:400,message:message.into(),upstream_code:None};
+            let decision=decide_with_declared(&snapshot,&DeclaredErrorPolicy::default(),"custom-fixture","wire",&class,400,&json!({"error":{"message":message}}),false,false);
+            assert_eq!(decision.kind,ErrorKind::Unsupported);
+            assert!(decision.switches());
+            assert!(decision.skips_provider());
+            assert_eq!(decision.scope,CooldownScope::Model);
+            assert!(!decision.cooldown() && !decision.deprioritizes());
+        }
+        let class=UpstreamErrorClass::Fatal {status:400,message:"image input is not supported".into(),upstream_code:None};
+        assert!(!image_input_unsupported(400,"invalid_image_format",&class));
+    }
 
     #[test]
     fn nested_402_in_429_is_classified_as_account_balance() {

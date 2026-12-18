@@ -31,6 +31,50 @@ fn original_middleware_is_pinned_with_mit_license() {
 }
 
 #[test]
+fn context_limit_detection_handles_variable_turns_and_token_windows() {
+    for turns in [105,128,200] {
+        let error = GatewayError::with_status(400,format!("This conversation has reached {turns} model turns. Run /compact or /new."));
+        assert_eq!(context_limit(&error),Some(ContextLimit::Turns));
+    }
+    let error = GatewayError::with_status(400,"当前会话模型已回复 105 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续");
+    assert_eq!(context_limit(&error),Some(ContextLimit::Turns));
+    let error = GatewayError::with_status(400,"This conversation exceeds the context window (270k tokens per conversation)");
+    assert_eq!(context_limit(&error),Some(ContextLimit::Tokens));
+    let error = GatewayError::with_status(400,"too long").with_code("context_length_exceeded");
+    assert_eq!(context_limit(&error),Some(ContextLimit::Tokens));
+    let error = GatewayError::with_status(400,"invalid input").with_code("invalid_request_error");
+    assert_eq!(context_limit(&error),None);
+    let error = GatewayError::with_status(400,"This conversation exceeds the context window").with_code("invalid_prompt");
+    assert_eq!(context_limit(&error),None);
+}
+
+#[test]
+fn token_accounts_keep_the_turn_guard_enabled() {
+    let original = history(100);
+    let result = execute(original.clone(),context(&Settings::default(),true,"responses"),None).unwrap();
+    let compacted = &result["body"];
+    assert!(compacted["input"].as_array().unwrap().len()<original["input"].as_array().unwrap().len());
+    assert_eq!(compacted["input"].as_array().unwrap().last(),original["input"].as_array().unwrap().last());
+    assert!(compacted["prompt_cache_key"].as_str().unwrap().ends_with("-ep1"));
+}
+
+#[test]
+fn error_recovery_compacts_histories_below_the_proactive_threshold() {
+    let original = history(40);
+    let mut ctx = context(&Settings::default(),false,"responses");
+    assert!(execute(original.clone(),ctx.clone(),None).unwrap()["body"].is_null());
+    ctx["recovery"] = "turns".into();
+    let compacted = execute(original.clone(),ctx.clone(),None).unwrap()["body"].clone();
+    assert!(compacted["input"].as_array().unwrap().len()<original["input"].as_array().unwrap().len());
+    assert_eq!(compacted["input"].as_array().unwrap().last(),original["input"].as_array().unwrap().last());
+    assert_eq!(compacted["input"][0],original["input"][0]);
+    assert_eq!(compacted["tools"],original["tools"]);
+    assert!(compacted["input"][3]["content"][0]["text"].as_str().unwrap().contains("turn-guard-checkpoint"));
+    assert_eq!(compacted["input"][5]["call_id"],"call-9");
+    assert!(execute(history(12),ctx,None).unwrap()["body"].is_null());
+}
+
+#[test]
 fn old_saved_config_preserves_switch_and_accounts_with_new_defaults() {
     let settings: Settings = serde_json::from_value(json!({"enabled":true,"accountIds":["old"],
         "headerName":"session_id","maxAttempts":1})).unwrap();

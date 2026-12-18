@@ -37,21 +37,23 @@ function RequestPluginDialog({ onClose, onSaved }: { onClose(): void; onSaved():
       <DialogHeader><DialogTitle>{t('星驰会话续接 · 百轮守护')}</DialogTitle></DialogHeader>
       <DialogBody>
         {!draft && !error ? <Spinner /> : null}
-        <p className='text-xs text-subtle'>{t('使用百轮守护原始算法，在发送前按轮数或预估 token 折叠历史，保留近期工具交互。')}</p>
+        <p className='text-xs text-subtle'>{t('发送前按轮数和 token 阈值压缩历史。收到会话上限错误后，可在重试预算内压缩并重试当前账号。')}</p>
         <a className='text-xs underline' href='https://github.com/q80480305/xingchi-turn-guard' target='_blank' rel='noreferrer'>xingchi-turn-guard v1.2.0 · MIT</a>
         <Alert>{t('默认超过 85 轮时生成锚点摘要，保留至少 30 轮近期交互。交接模式默认保留至少 12 轮。压缩只作用于本次发往上游的请求副本。')}</Alert>
         {draft ? <>
           <Label className='flex items-center justify-between gap-3'>{t('启用会话续接')}
             <Switch aria-label={t('启用会话续接')} checked={draft.enabled} disabled={saving} onCheckedChange={enabled => setDraft(current => current ? { ...current, enabled } : current)} />
           </Label>
-          <Label>{t('按轮数压缩账号')}</Label>
-          <MultiSelect value={draft.accountIds.filter(id => !draft.tokenAccountIds.includes(id))} options={options} disabled={saving}
-            aria-label={t('按轮数压缩账号')} placeholder={t('选择现有账号')} searchPlaceholder={t('搜索账号')}
-            onValueChange={ids => setDraft(current => current ? { ...current, accountIds: [...ids, ...current.tokenAccountIds.filter(id => !ids.includes(id))], tokenAccountIds: current.tokenAccountIds.filter(id => !ids.includes(id)) } : current)} />
+          <Label>{t('适用账号')}</Label>
+          <MultiSelect value={draft.accountIds} options={options} disabled={saving}
+            aria-label={t('适用账号')} placeholder={t('选择现有账号')} searchPlaceholder={t('搜索账号')}
+            onValueChange={ids => setDraft(current => current ? { ...current, accountIds: ids,
+              tokenAccountIds: current.tokenAccountIds.filter(id => ids.includes(id)) } : current)} />
           <Label>{t('按 token 压缩账号')}</Label>
           <MultiSelect value={draft.tokenAccountIds} options={options} disabled={saving}
             aria-label={t('按 token 压缩账号')} placeholder={t('选择现有账号')} searchPlaceholder={t('搜索账号')}
-            onValueChange={ids => setDraft(current => current ? { ...current, accountIds: [...current.accountIds.filter(id => !current.tokenAccountIds.includes(id) && !ids.includes(id)), ...ids], tokenAccountIds: ids } : current)} />
+            onValueChange={ids => setDraft(current => current ? { ...current,
+              accountIds: [...new Set([...current.accountIds,...ids])], tokenAccountIds: ids } : current)} />
           {!view?.accounts.length ? <p className='text-xs text-subtle'>{t('请先添加使用 Responses、Chat Completions 或 Anthropic 协议的账号。')}</p> : null}
           <Label>{t('轮数压缩模式')}</Label>
           <Select value={draft.mode} disabled={saving}
@@ -75,7 +77,7 @@ function RequestPluginDialog({ onClose, onSaved }: { onClose(): void; onSaved():
             <Switch aria-label={t(label)} checked={draft[field]} disabled={saving}
               onCheckedChange={value => setDraft(current => current ? { ...current, [field]: value } : current)} />
           </Label>)}
-          <p className='text-xs text-subtle'>{t('同一账号只使用一种策略。token 压缩只处理 Responses 请求。暂停会保留已选账号和参数。')}</p>
+          <p className='text-xs text-subtle'>{t('Responses 请求可以同时按轮数与 token 阈值压缩。收到上限错误时，会对适用账号的完整历史执行恢复压缩。')}</p>
         </> : null}
         {error ? <Alert variant='destructive' role='alert'>{error}</Alert> : null}
       </DialogBody>
@@ -106,7 +108,7 @@ export function RequestPluginsPane({ active, onCount }: { active: boolean; onCou
     {error ? <Alert variant='destructive'>{error}</Alert> : !loaded ? <Spinner /> : plugins.map(plugin => <Card key={plugin.id} data-request-plugin-card={plugin.id}>
       <CardHeader className='flex-row items-center gap-2'><h3>{plugin.id === 'xingchi-session-handoff' ? t('星驰会话续接 · 百轮守护') : plugin.name}</h3><Badge variant='outline'>{t('内置')}</Badge>
         <Badge variant={plugin.enabled ? 'success' : 'secondary'}>{plugin.enabled ? t('已启用') : t('已停用')}</Badge></CardHeader>
-      <CardContent className='space-y-3'><p className='text-xs text-subtle'>{plugin.id === 'xingchi-session-handoff' ? t('使用百轮守护原始算法，在发送前按轮数或预估 token 折叠历史，保留近期工具交互。') : plugin.description}</p>
+      <CardContent className='space-y-3'><p className='text-xs text-subtle'>{plugin.id === 'xingchi-session-handoff' ? t('发送前按轮数和 token 阈值压缩历史。收到会话上限错误后，可在重试预算内压缩并重试当前账号。') : plugin.description}</p>
         <Button variant='outline' onClick={() => setConfigOpen(true)} disabled={plugin.id !== 'xingchi-session-handoff'}>{t('配置')}</Button></CardContent>
     </Card>)}
     {configOpen ? <RequestPluginDialog onClose={() => setConfigOpen(false)} onSaved={() => void refresh()} /> : null}

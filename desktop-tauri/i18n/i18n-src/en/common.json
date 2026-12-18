@@ -1749,5 +1749,7 @@
   "启用轮数压缩": "Enable turn compaction",
   "启用 token 压缩": "Enable token compaction",
   "轮换会话缓存键": "Rotate session cache key",
-  "记录压缩日志": "Log compactions"
+  "记录压缩日志": "Log compactions",
+  "发送前按轮数和 token 阈值压缩历史。收到会话上限错误后，可在重试预算内压缩并重试当前账号。": "Compress history before sending using turn and token thresholds. Conversation limit errors can trigger compaction and retry the same account within the retry budget.",
+  "Responses 请求可以同时按轮数与 token 阈值压缩。收到上限错误时，会对适用账号的完整历史执行恢复压缩。": "Responses requests can use turn and token thresholds together. Limit errors trigger recovery compaction of the full history for selected accounts."
 }

@@ -19,13 +19,14 @@ pub(super) struct Selection {
     protocols: Vec<String>,
     index: usize,
     pub(super) rejected: bool,
+    recovering: bool,
 }
 
 impl Selection {
     #[cfg(test)]
     pub(super) fn manual(protocol: &str) -> Self {
         Self { provider: Value::Null, account: None, credential: None,
-            protocols: vec![protocol.to_string()], index: 0, rejected: false }
+            protocols: vec![protocol.to_string()], index: 0, rejected: false, recovering: false }
     }
 
     pub(super) fn new(provider: Value, store: &AccountStore, account_id: &str, model: &str) -> Self {
@@ -37,7 +38,7 @@ impl Selection {
         {
             protocols.extend(TEXT_PROTOCOLS.iter().filter(|protocol| **protocol != initial).map(|protocol| (*protocol).to_string()));
         }
-        Self { provider, account: store.route_account(account_id), credential: None, protocols, index: 0, rejected: false }
+        Self { provider, account: store.route_account(account_id), credential: None, protocols, index: 0, rejected: false, recovering: false }
     }
 
     pub(super) fn protocol(&self) -> &str { &self.protocols[self.index] }
@@ -46,20 +47,24 @@ impl Selection {
     pub(super) fn has_next(&self) -> bool { self.index + 1 < self.protocols.len() }
     pub(super) fn next_protocol(&self) -> &str { &self.protocols[self.index + 1] }
     pub(super) fn advance(&mut self) { self.index += 1; self.rejected = false; }
+    pub(super) fn recover(&mut self) { self.recovering = true; }
 
     pub(super) fn verify(&self, provider: &Value, store: &AccountStore, account_id: &str) -> Result<(), GatewayError> {
-        if self.protocols.len() > 1 && (provider != &self.provider || store.route_account(account_id) != self.account) {
-            return Err(GatewayError::with_status(409, "渠道或账号配置已改变，未切换协议重发请求")
-                .with_code("auto_protocol_configuration_changed"));
+        if (self.automatic() || self.recovering) && (provider != &self.provider || store.route_account(account_id) != self.account) {
+            let mut error = GatewayError::with_status(409, "渠道或账号配置已改变，未重发请求")
+                .with_code("auto_protocol_configuration_changed");
+            error.retry_forbidden = self.recovering;
+            return Err(error);
         }
         Ok(())
     }
 
     pub(super) fn verify_credential(&mut self, fingerprint: Vec<u8>) -> Result<(), GatewayError> {
-        if self.protocols.len() == 1 { return Ok(()); }
-        if self.credential.as_ref().is_some_and(|previous| previous != &fingerprint) {
-            return Err(GatewayError::with_status(409, "渠道账号凭证或出口已改变，未切换协议重发请求")
-                .with_code("auto_protocol_configuration_changed"));
+        if (self.automatic() || self.recovering) && self.credential.as_ref().is_some_and(|previous| previous != &fingerprint) {
+            let mut error = GatewayError::with_status(409, "渠道账号凭证或出口已改变，未重发请求")
+                .with_code("auto_protocol_configuration_changed");
+            error.retry_forbidden = self.recovering;
+            return Err(error);
         }
         self.credential = Some(fingerprint);
         Ok(())

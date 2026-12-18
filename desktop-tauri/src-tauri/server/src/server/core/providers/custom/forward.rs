@@ -107,6 +107,7 @@ use crate::server::core::upstream::request::{read_upstream_error, TransportReque
 // 用户自配的上游猜。
 use crate::server::core::upstream::sse::{FramePolicy, ModelRewrite};
 use crate::server::core::upstream::usage::RequestTelemetry;
+use sha2::{Digest, Sha256};
 use crate::server::core::upstream::{ForwardOutcome, ForwardStream, InFlightGuard};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
@@ -161,38 +162,65 @@ pub(crate) async fn forward(
                 chat
             })
     });
+    let mut recovered_body = None;
+    let mut recovery_revision = None;
+    let mut guard_recovered = false;
     loop {
         if telemetry.is_cancelled() { return Err(crate::server::core::upstream::cancellation::cancelled_error()); }
         if telemetry.replay_guard().blocked() || telemetry.response_started() {
             return Err(crate::server::core::upstream::replay_guard::blocked_error());
         }
-        if protocols.switched() && crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current()) {
+        if recovery_revision.as_ref().is_some_and(|expected|
+            crate::server::core::request_plugins::xingchi::revision(&crate::server::core::request_plugins::xingchi::raw()) != *expected)
+        {
+            let mut error = GatewayError::with_status(409, "百轮守护配置已变化，未重发请求");
+            error.retry_forbidden = true;
+            return Err(error);
+        }
+        if (protocols.switched() || guard_recovered) && crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current()) {
             return Err(GatewayError::with_status(401, "原始模型 API Key 已失效或不可用").with_code("invalid_api_key"));
         }
         protocols.rejected = false;
-        let request_body = if protocols.switched() { canonical_body.as_ref().unwrap_or(body) } else { body };
+        let request_body = recovered_body.as_ref().unwrap_or_else(|| if protocols.switched() { canonical_body.as_ref().unwrap_or(body) } else { body });
         let request_native = if protocols.switched() { None } else { native_protocol };
         let result = forward_once(store, provider_id, account_id, request_body, request_native, client_headers,
             route_model, source_test, inherit_default_reasoning, proxy.clone(), system_proxy_when_unset, stream, telemetry, slot, connections, &mut protocols).await;
         match result {
             Err(error) => {
-                if protocols.automatic() {
-                    telemetry.record_protocol_error(provider_id, account_id, &model, protocols.protocol(), &error, protocols.rejected);
-                }
-                let protocol_switch = protocols.rejected && protocols.has_next() && !error.retry_forbidden
-                    && !matches!(error.conversation_class.as_ref(), Some(crate::server::core::providers::adapter::UpstreamErrorClass::ContentBlocked { .. }))
-                    && !telemetry.is_cancelled() && !telemetry.response_started() && !telemetry.replay_guard().blocked()
-                    && (native_protocol.is_none() || canonical_body.is_some())
-                    && !crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current());
-                let delay = if protocol_switch {
+                let recovered = if !guard_recovered && !error.retry_forbidden && budget.can_recover(0)
+                    && !telemetry.response_started() && !telemetry.replay_guard().blocked()
+                    && ["responses","chat_completions","anthropic"].contains(&protocols.protocol())
+                {
+                    crate::server::core::request_plugins::xingchi::recover(provider_id,account_id,
+                        request_native.map(|protocol| protocol.as_str()).unwrap_or("chat"),request_body,&error,telemetry).await?
+                } else { None };
+                let delay = if let Some((recovered, revision)) = recovered {
+                    let Some(delay) = budget.take_protocol_retry(provider_id,&error) else { return Err(error); };
+                    guard_recovered = true;
+                    recovered_body = Some(recovered);
+                    recovery_revision = Some(revision);
+                    protocols.recover();
+                    telemetry.note_attempt_retry("百轮守护检测到会话上限，压缩后重试当前账号",Some(i64::from(error.status_code)),delay);
+                    logging::log("[百轮守护]","检测到会话轮数或上下文上限，已压缩历史并按共享重试预算恢复当前请求");
+                    delay
+                } else {
+                    if protocols.automatic() {
+                        telemetry.record_protocol_error(provider_id, account_id, &model, protocols.protocol(), &error, protocols.rejected);
+                    }
+                    let protocol_switch = protocols.rejected && protocols.has_next() && !error.retry_forbidden
+                        && !matches!(error.conversation_class.as_ref(), Some(crate::server::core::providers::adapter::UpstreamErrorClass::ContentBlocked { .. }))
+                        && !telemetry.is_cancelled() && !telemetry.response_started() && !telemetry.replay_guard().blocked()
+                        && (native_protocol.is_none() || canonical_body.is_some())
+                        && !crate::server::config::model_key_source::current().is_some_and(|source| !source.is_current());
+                    if !protocol_switch { return Err(error); }
                     let Some(delay) = telemetry.reserve_protocol_retry(provider_id, account_id, &model, protocols.next_protocol(), &error, budget) else { return Err(error); };
                     let previous = protocols.protocol().to_string();
+                    recovered_body = None;
+                    recovery_revision = None;
                     protocols.advance();
                     telemetry.note_attempt_retry(&format!("上游明确拒绝当前协议 {previous}，切换为 {}", protocols.protocol()),
                         Some(i64::from(error.status_code)), delay);
                     delay
-                } else {
-                    return Err(error);
                 };
                 let wait = tokio::time::sleep(std::time::Duration::from_millis(delay));
                 if let Some(cancel) = telemetry.cancel_token() {
@@ -308,7 +336,11 @@ async fn forward_once(
         if automatic {
             auto_protocol::credential(&credential_store, &credential_id, pinned_proxy)
         } else {
-            credential_store.custom_credential_by_id(&credential_id).map(|credential| (credential, Vec::new()))
+            credential_store.custom_credential_by_id(&credential_id).map(|credential| {
+                let fingerprint = Sha256::digest(serde_json::json!([credential.api_key,credential.base_url_override,
+                    credential.no_auth,credential.user_agent]).to_string().as_bytes()).to_vec();
+                (credential,fingerprint)
+            })
         }
     }).await?.ok_or_else(|| {
         GatewayError::with_status(503, format!("自定义账号不存在或已被删除: {account_id}"))

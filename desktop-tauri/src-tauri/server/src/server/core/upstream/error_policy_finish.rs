@@ -59,8 +59,13 @@ fn protect_default_sticky_bad_request(
     snapshot: &crate::server::config::error_policy::ErrorPolicySnapshot,
     sticky_faults: bool,
     decision: &mut error_policy::ErrorDecision,
+    context_limited: bool,
 ) -> bool {
     use crate::server::config::error_policy::{CooldownMode, ErrorAction, RuleSource};
+    if context_limited && !snapshot.configured && decision.rule_source == RuleSource::Global && decision.kind == ErrorKind::BadRequest {
+        decision.rule.cooldown = CooldownMode::None;
+        return false;
+    }
     if !sticky_faults || snapshot.configured || decision.rule_source != RuleSource::Global
         || decision.kind != ErrorKind::BadRequest { return false; }
     decision.action = ErrorAction::ReturnError;
@@ -78,7 +83,8 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     });
     let settings = &ctx.error_policy.settings;
     let mut decision = error.routing_error.clone().unwrap_or_else(|| error_policy::for_error_with(&ctx.error_policy, &target.provider, &model, error, false));
-    let protected_invalid = protect_default_sticky_bad_request(&ctx.error_policy, ctx.routing.sticky_faults(), &mut decision);
+    let protected_invalid = protect_default_sticky_bad_request(&ctx.error_policy, ctx.routing.sticky_faults(), &mut decision,
+        crate::server::core::request_plugins::xingchi::context_limit(error).is_some());
     error_policy::attach(error, &decision);
     let replay_or_started = ctx.telemetry.replay_guard().blocked() || ctx.telemetry.response_started();
     let blocked_reason = if ctx.telemetry.response_started() {
@@ -221,7 +227,7 @@ mod sticky_default_tests {
             let snapshot = ErrorPolicySnapshot { legacy, ..Default::default() };
             for status in [400, 413, 422] {
                 let mut resolved = decision(&snapshot, &DeclaredErrorPolicy::default(), status);
-                assert!(protect_default_sticky_bad_request(&snapshot, true, &mut resolved));
+                assert!(protect_default_sticky_bad_request(&snapshot, true, &mut resolved, false));
                 assert!(!resolved.switches(), "invalid input must not switch the sticky channel");
                 assert!(!resolved.cooldown());
                 assert!(!resolved.deprioritizes(), "invalid input must not reorder other routing groups");
@@ -252,7 +258,7 @@ mod sticky_default_tests {
         ] {
             let mut resolved = decision(snapshot, &declared, 400);
             assert_eq!(resolved.rule_source, source);
-            assert!(!protect_default_sticky_bad_request(snapshot, true, &mut resolved));
+            assert!(!protect_default_sticky_bad_request(snapshot, true, &mut resolved, false));
             assert_eq!(resolved.action, ErrorAction::SwitchProvider);
             assert!(resolved.switches());
             assert!(resolved.deprioritizes());
@@ -263,11 +269,11 @@ mod sticky_default_tests {
     fn nonsticky_bad_request_and_sticky_service_failures_keep_their_error_policies() {
         let snapshot = ErrorPolicySnapshot::default();
         let mut invalid = decision(&snapshot, &DeclaredErrorPolicy::default(), 400);
-        assert!(!protect_default_sticky_bad_request(&snapshot, false, &mut invalid));
+        assert!(!protect_default_sticky_bad_request(&snapshot, false, &mut invalid, false));
         assert!(invalid.switches());
         assert!(invalid.deprioritizes());
         let mut transient = decision(&snapshot, &DeclaredErrorPolicy::default(), 503);
-        assert!(!protect_default_sticky_bad_request(&snapshot, true, &mut transient));
+        assert!(!protect_default_sticky_bad_request(&snapshot, true, &mut transient, false));
         assert!(transient.retries());
         assert!(transient.cooldown());
     }
@@ -319,7 +325,8 @@ pub(super) fn record_parallel_failure(
         .routing_error
         .clone()
         .unwrap_or_else(|| error_policy::for_error_with(&ctx.error_policy, &target.provider, &model, error, false));
-    let protected_invalid = protect_default_sticky_bad_request(&ctx.error_policy, ctx.routing.sticky_faults(), &mut decision);
+    let protected_invalid = protect_default_sticky_bad_request(&ctx.error_policy, ctx.routing.sticky_faults(), &mut decision,
+        crate::server::core::request_plugins::xingchi::context_limit(error).is_some());
     error_policy::attach(error, &decision);
     let reason = if stop_dispatch { Some("Host replay barrier: no new parallel dispatch") }
         else if protected_invalid { Some("Sticky invalid request: return the original error without account penalty") } else { None };

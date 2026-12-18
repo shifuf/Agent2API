@@ -1749,5 +1749,7 @@
   "启用轮数压缩": "Ativar compactação por turnos",
   "启用 token 压缩": "Ativar compactação por tokens",
   "轮换会话缓存键": "Alternar chave de cache da sessão",
-  "记录压缩日志": "Registrar compactações"
+  "记录压缩日志": "Registrar compactações",
+  "发送前按轮数和 token 阈值压缩历史。收到会话上限错误后，可在重试预算内压缩并重试当前账号。": "Compacta o histórico antes do envio usando limites de turnos e tokens. Erros de limite da conversa podem acionar a compactação e uma nova tentativa na mesma conta dentro do limite de tentativas.",
+  "Responses 请求可以同时按轮数与 token 阈值压缩。收到上限错误时，会对适用账号的完整历史执行恢复压缩。": "Solicitações Responses podem combinar limites de turnos e tokens. Erros de limite acionam a compactação de recuperação do histórico completo das contas selecionadas."
 }
