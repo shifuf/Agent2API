@@ -19,6 +19,7 @@ import { IconButton, RouteIcon } from './routing-ui'
 import { notify, type RouteGroup, type RouteMember } from './routing-types'
 import { RoutingGroupOptions } from './routing-group-options'
 import { RoutingPreviewPanel } from './routing-preview-panel'
+import { accountCanRouteModel } from './routing-group-form'
 import { useRoutingPreviewMembers } from './routing-preview-members'
 
 export function RoutingGroupPanel({ editor, accounts, reserved, baseUrl, sorting, now, onAccount, onSort, parallelSettings, onOpenParallel, onSaveParallel, globalPriority }: {
@@ -104,7 +105,13 @@ export function RoutingGroupPanel({ editor, accounts, reserved, baseUrl, sorting
     open={isOpen(member.id)} locked={locked} query={query} drag={drag}
     onOpen={open => setOpened(current => ({ ...current, [member.id]: open }))} onJoin={on => editMember(member.id, next => { next.included = on })}
     onMove={direction => move(member.id, direction)} onAccounts={() => setAccountMember(member.id)} onMoveAccount={(id, direction) => moveAccount(member, id, direction)}
-    onToggleAccount={id => editMember(member.id, next => { next.accounts = next.accounts.includes(id) ? next.accounts.filter(key => key !== id) : [...next.accounts, id] })}
+    onToggleAccount={id => editMember(member.id, next => {
+      if (next.accountScope === 'all') {
+        next.accounts = accounts.filter(account => account.provider === next.provider && accountCanRouteModel(account, next.model)).map(account => account.id).filter(key => key !== id)
+        next.accountScope = 'selected'
+      } else next.accounts = next.accounts.includes(id) ? next.accounts.filter(key => key !== id) : [...next.accounts, id]
+    })}
+    onRemove={() => update(next => { next.members = next.members.filter(item => item.id !== member.id) })}
     onChange={patch => editMember(member.id, next => Object.assign(next, patch))}
     onAccount={onAccount} sorting={sorting} now={now} onSort={() => onSort(member.provider)} />
   const selectedAccountMember = group.members.find(member => member.id === accountMember)
@@ -206,8 +213,14 @@ export function RoutingGroupPanel({ editor, accounts, reserved, baseUrl, sorting
     {dialog === 'edit' ? <RoutingGroupDialog group={group} reserved={reserved} onSave={group => update(next => Object.assign(next, group))} onClose={() => setDialog(null)} /> : null}
     {dialog === 'add' ? <RoutingMemberDialog choices={editor.data?.catalog || []} members={group.members} accounts={accounts}
       groups={Object.values(editor.drafts).filter(draft => draft.baseline).map(draft => draft.group)} currentId={group.id} routeKind={group.kind || 'chat'}
-      onAdd={members => update(next => { next.members.push(...members) })} onClose={() => setDialog(null)} /> : null}
-    {selectedAccountMember ? <RoutingMemberAccounts member={selectedAccountMember} accounts={accounts} onSave={ids => editMember(selectedAccountMember.id, member => { member.accounts = ids })} onClose={() => setAccountMember(null)} /> : null}
+      onAdd={members => update(next => {
+        for (const member of members) {
+          const previous = next.members.find(item => item.id === member.id)
+          if (previous) Object.assign(previous, member)
+          else next.members.push(member)
+        }
+      })} onClose={() => setDialog(null)} /> : null}
+    {selectedAccountMember ? <RoutingMemberAccounts member={selectedAccountMember} accounts={accounts} onSave={ids => editMember(selectedAccountMember.id, member => { member.accounts = ids; member.accountScope = 'selected' })} onClose={() => setAccountMember(null)} /> : null}
     {dialog === 'example' ? <Dialog open onOpenChange={open => { if (!open) setDialog(null) }}><DialogContent>
       <DialogHeader><DialogTitle>{t('调用示例')}</DialogTitle></DialogHeader><DialogBody><p className='text-sm text-muted-foreground'>{t('保存路由后，在客户端填写此模型 ID。密钥使用你自己的网关 Key。')}</p><pre className='routing-group-code'>{snippet}</pre></DialogBody>
       <DialogFooter><Button variant='outline' onClick={() => setDialog(null)}>{t('关闭')}</Button><Button onClick={() => void copy(snippet)}>{t('复制')}</Button></DialogFooter>

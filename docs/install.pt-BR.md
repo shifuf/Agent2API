@@ -183,6 +183,8 @@ Tanto o administrador quanto a chave de gateway podem ser predefinidos por vari�
 | `AGENT2API_LOG_FILE` | Caminho do arquivo de log; padrão `{diretório de dados}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` ativa o log de debug |
 | `AGENT2API_BUN_PATH` | Caminho absoluto de um executável Bun local (1.2.0+) para plugins de script de terceiros; tem prioridade sobre as configurações da interface |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
 
 **HTTPS**
 
@@ -249,6 +251,8 @@ Variáveis de ambiente (todas opcionais):
 | `AGENT2API_SELF_UPDATE` | Atualização interna: este fork usa `0` por padrão; atualize pelo Compose com sua própria imagem. Configure sua fonte de Release antes de habilitar explicitamente com `1` |
 | `AGENT2API_IMAGE_CACHE_MB` | Limite do cache em memória de download das imagens geradas (MiB, padrão `128`, faixa 8–4096). Valores inválidos ou fora da faixa voltam ao padrão |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Limite do cache em memória do resultado da compactação de imagens de sessão (MiB, padrão `128`, faixa 8–4096, mesmas regras) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Limite do pool de processos ociosos do Antigravity `agy acp` (padrão `4`, faixa 0–64; `0` encerra processos ociosos logo após o uso) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Tempo limite de ociosidade para reciclagem de processos Antigravity `agy acp` (segundos, padrão `180`, faixa 10–3600) |
 
 A imagem e o arquivo Compose do repositório usam `TZ=Asia/Shanghai` por padrão. Altere pelo arquivo `.env` do Compose ou com `docker run -e TZ=UTC`. No Linux, para seguir o fuso do host, monte `/etc/localtime:/etc/localtime:ro` em modo somente leitura e defina `TZ=:/etc/localtime`. Um `TZ` com nome explícito tem prioridade sobre esse mount. Preserve o fuso existente durante a atualização para manter os cortes diários dos relatórios e logs.
 

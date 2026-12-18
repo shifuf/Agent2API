@@ -8,12 +8,13 @@ import { RouteIcon } from './routing-ui'
 import type { RouteModelChoice } from './routing-types'
 import './routing-magpie.css'
 
-export function RoutingModelPicker({ choices, selected, onChange, disabled = false, limit = ROUTING_MEMBER_LIMIT }: {
-  choices: RouteModelChoice[]; selected: string[]; onChange(selected: string[]): void; disabled?: boolean; limit?: number
+export function RoutingModelPicker({ choices, selected, onChange, disabled = false, limit = ROUTING_MEMBER_LIMIT, joined = [] }: {
+  choices: RouteModelChoice[]; selected: string[]; onChange(selected: string[]): void; disabled?: boolean; limit?: number; joined?: string[]
 }) {
   const [provider, setProvider] = React.useState('')
   const [modelSearch, setModelSearch] = React.useState('')
   const picked = new Set(selected)
+  const existing = new Set(joined)
   const available = choices.filter(choice => choice.accountCount > 0)
   const sourceMap = new Map<string, RoutingSource>()
   for (const choice of available) {
@@ -29,7 +30,7 @@ export function RoutingModelPicker({ choices, selected, onChange, disabled = fal
   const byKey = new Map(choices.map(choice => [routeModelKey(choice), choice]))
   const toggle = (choice: RouteModelChoice, on: boolean) => {
     const key = routeModelKey(choice)
-    if (disabled || on && (picked.size >= limit || choice.accountCount <= 0)) return
+    if (disabled || existing.has(key) || on && (picked.size >= limit || choice.accountCount <= 0)) return
     onChange(on ? [...new Set([...selected, key])] : selected.filter(value => value !== key))
   }
   return <div className='routing-model-selection'>
@@ -44,10 +45,11 @@ export function RoutingModelPicker({ choices, selected, onChange, disabled = fal
       {models.map(choice => {
         const key = routeModelKey(choice), checked = picked.has(key)
         return <label key={key} className='routing-group-picker-row routing-choice-row' data-checked={checked ? '' : undefined}>
-          <Checkbox checked={checked} disabled={disabled || !checked && picked.size >= limit} onCheckedChange={on => toggle(choice, on === true)}
+          <Checkbox checked={checked || existing.has(key)} disabled={disabled || existing.has(key) || !checked && picked.size >= limit} onCheckedChange={on => toggle(choice, on === true)}
             aria-label={`${choice.providerLabel} · ${choice.name || choice.model}`} />
           <RoutingChoiceBrand choice={choice} model={choice.model} />
           <div className='routing-choice-copy'><b>{choice.name || choice.model}</b><code>{choice.model}</code>
+            {existing.has(key) ? <Badge variant='secondary' shape='tag'>{t('已在本路由')}</Badge> : null}
             <span className='routing-choice-meta'>
               {choice.capabilities.supportsToolCall === true ? <span>{t('工具调用')}</span> : null}
               {choice.capabilities.supportsImages === true ? <span>{t('图片输入')}</span> : null}

@@ -306,7 +306,7 @@ fn members_from_catalog(group: &RoutingGroup, catalog: &BTreeMap<String, Vec<Val
             if !patterns.iter().any(|pattern| pattern.is_match(&format!("{provider}/{model}"))) { continue; }
             named.insert((provider.to_lowercase(), model.to_lowercase()));
             result.push(RoutingMember {id:dynamic_member_id(provider, &model), provider:provider.clone(), model,
-                included:true, accounts:Vec::new(), group:String::new(), account_scope:config::RoutingAccountScope::All,
+                included:true, frozen:false, accounts:Vec::new(), group:String::new(), account_scope:config::RoutingAccountScope::All,
                 weight:1, effort:String::new(), levels:Vec::new(), fast:false, account_order_mode:None});
             if result.len() >= 4096 { return result; }
         }
@@ -353,6 +353,11 @@ fn resolve_members(group: &RoutingGroup, groups: &BTreeMap<String, RoutingGroup>
             for member in members {
                 if !member.included || group.strategy == "manual" && picked.as_deref() != Some(member.id.as_str()) { continue; }
                 let mut member_path = path.to_vec(); member_path.push(member.id.clone());
+                if member.frozen {
+                    self.blocked.push(json!({"id":member.id,"memberId":member_path[0],"memberPath":member_path,
+                        "provider":member.provider,"model":member.model,"state":"cooldown","reason":"模型已手动冻结，请解除冻结后使用"}));
+                    continue;
+                }
                 let mut policy_path = policies.to_vec();
                 policy_path.push(json!({"groupId":group.id,"memberId":member.id,"strategy":group.strategy,
                     "weight":member.weight,"pick":group.pick,"firstToken":group.first_token,"patience":group.patience,
@@ -832,6 +837,7 @@ mod tests {
             provider: "demo".into(),
             model: "demo-model".into(),
             included: true,
+            frozen: false,
             accounts: vec!["a1".into(), "a2".into(), "missing".into()],
             account_order_mode: None,
             group: String::new(), account_scope: config::RoutingAccountScope::Selected,
@@ -876,6 +882,7 @@ mod tests {
             provider: "demo".into(),
             model: "m-off".into(),
             included: true,
+            frozen: false,
             accounts: vec!["a1".into()],
             account_order_mode: None,
             group: String::new(), account_scope: config::RoutingAccountScope::Selected,

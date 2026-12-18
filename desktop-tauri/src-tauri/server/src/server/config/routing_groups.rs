@@ -67,6 +67,7 @@ pub struct RoutingMember {
     #[serde(default)]
     pub model: String,
     pub included: bool,
+    #[serde(default)] pub frozen: bool,
     #[serde(default)]
     pub accounts: Vec<String>,
     #[serde(default)] pub group: String,
@@ -173,7 +174,7 @@ pub fn preserve_omitted_fields(raw: &mut Value, old: &RoutingGroup) {
     for member in object.get_mut("members").and_then(Value::as_array_mut).into_iter().flatten() {
         let Some(previous) = previous["members"].as_array().and_then(|members| members.iter().find(|old| old["id"] == member["id"])) else { continue; };
         let Some(member) = member.as_object_mut() else { continue; };
-        for key in ["group", "accountScope", "weight", "effort", "levels", "fast"] {
+        for key in ["group", "accountScope", "weight", "effort", "levels", "fast", "frozen"] {
             if !member.contains_key(key) { member.insert(key.into(), previous[key].clone()); }
         }
     }

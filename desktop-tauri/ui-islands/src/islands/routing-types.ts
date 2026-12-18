@@ -21,7 +21,7 @@ export type RouteProfile = {
 export type RoutingRule = { use: string; more?: string[]; useEffort?: string; tokens?: number; images?: boolean; effort?: string;
   agents?: string[]; intent?: string; compact?: boolean; time?: { from: string; to: string; days: string[]; zone: string };
   folders?: string[]; exceptFolders?: string[]; pause?: boolean }
-export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[];
+export type RouteMember = { id: string; provider: string; model: string; included: boolean; accounts: string[]; frozen?: boolean;
   group?: string; accountScope?: RouteProviderScope; accountOrderMode?: RouteAccountOrderMode; weight?: number; effort?: string; levels?: string[]; fast?: boolean }
 export type RouteKind = 'chat' | 'image' | 'embedding' | 'rerank' | 'decision'
 export type RouteModelMatcher = { mode: 'exact' | 'prefix' | 'suffix' | 'contains'; pattern: string }

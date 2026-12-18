@@ -191,6 +191,8 @@ http://<服务器IP>:3065/
 | `AGENT2API_LOG_FILE` | 日志文件路径，默认 `{数据目录}/logs/server.log` |
 | `AGENT2API_VERBOSE` | 置 `1` 打开 debug 日志 |
 | `AGENT2API_BUN_PATH` | 指定本机 Bun 可执行文件绝对路径（需 1.2.0+），用于运行第三方兼容脚本插件，优先级高于界面配置 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
 
 **HTTPS**
 
@@ -261,6 +263,8 @@ services:
 | `AGENT2API_SELF_UPDATE` | 容器内的更新入口：本 fork 默认 `0` 关闭，使用 Compose 拉取自己的镜像升级；显式设为 `1` 前应将更新源配置为自己的 Release |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成图片的内存下载缓存上限（MiB，默认 `128`，范围 8~4096）。写坏 / 越界回落默认值 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 会话图片压缩结果的内存缓存上限（MiB，默认 `128`，范围 8~4096，口径同上） |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 空闲进程池上限（默认 `4`，范围 0~64；设为 `0` 时空闲进程用完即关） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 空闲进程超时回收时间（秒，默认 `180`，范围 10~3600） |
 
 镜像和仓库 Compose 文件默认使用 `TZ=Asia/Shanghai`，可通过 Compose 的 `.env` 文件或 `docker run -e TZ=UTC` 覆盖。Linux 上若需跟随宿主时区，可只读挂载 `/etc/localtime:/etc/localtime:ro`，并设置 `TZ=:/etc/localtime`。显式命名的 `TZ` 优先于该挂载。升级时保持已有时区，可保持报表与日志的按天边界。
 

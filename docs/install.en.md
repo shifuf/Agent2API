@@ -183,6 +183,8 @@ Both the administrator and the gateway key can be preset with environment variab
 | `AGENT2API_LOG_FILE` | Log file path, default `{data directory}/logs/server.log` |
 | `AGENT2API_VERBOSE` | Set to `1` for debug logging |
 | `AGENT2API_BUN_PATH` | Absolute path to a local Bun executable (1.2.0+) for third-party script plugins; takes precedence over UI settings |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Upper bound of the Antigravity `agy acp` idle process pool (default `4`, range 0–64; `0` closes idle processes immediately after use) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Idle timeout before reclaiming Antigravity `agy acp` processes (seconds, default `180`, range 10–3600) |
 
 **HTTPS**
 
@@ -249,6 +251,8 @@ Environment variables (all optional):
 | `AGENT2API_SELF_UPDATE` | In-container update entry: this fork defaults to `0`; update by pulling your own image with Compose. Configure your own Release source before explicitly enabling it with `1` |
 | `AGENT2API_IMAGE_CACHE_MB` | Upper bound of the in-memory download cache for generated images (MiB, default `128`, range 8–4096). Invalid or out-of-range values fall back to the default |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | Upper bound of the in-memory cache for compressed session images (MiB, default `128`, range 8–4096, same rules) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Upper bound of the Antigravity `agy acp` idle process pool (default `4`, range 0–64; `0` closes idle processes immediately after use) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Idle timeout before reclaiming Antigravity `agy acp` processes (seconds, default `180`, range 10–3600) |
 
 The image and repository Compose file default to `TZ=Asia/Shanghai`. Override it through the Compose `.env` file or `docker run -e TZ=UTC`. On Linux, you can follow the host time zone by mounting `/etc/localtime:/etc/localtime:ro` and setting `TZ=:/etc/localtime`. An explicit named `TZ` takes precedence over that mount. Keep the existing time zone when upgrading to preserve report and log day boundaries.
 

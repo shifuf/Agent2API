@@ -10,18 +10,21 @@ import { RoutingAccountRow, RoutingActions, RoutingProviderMark, routingOrderKey
 import { RouteIcon } from './routing-ui'
 import { RoutingMemberOptions } from './routing-group-options'
 import { RoutingModelRate } from './routing-model-source'
+import { accountCanRouteModel } from './routing-group-form'
 
 export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name, credits, index, first, last, open, locked, query, drag, sorting, now,
-  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onAccount, onSort, onChange, onOrderMode }: {
+  onOpen, onJoin, onMove, onAccounts, onToggleAccount, onMoveAccount, onAccount, onSort, onChange, onOrderMode, onRemove }: {
   member: RouteMember; kind?: RouteKind; accounts: AccountRecord[]; label: string; name: string; credits?: string | null; index: number; first: boolean; last: boolean; open: boolean; locked: boolean; query: string
   drag: ReturnType<typeof useRoutingDrag>; onOpen(open: boolean): void; onJoin(on: boolean): void; onMove(direction: number): void
   onAccounts(): void; onToggleAccount(id: string): void; onMoveAccount(id: string, direction: number): void; onAccount(id: string): void
   sorting?: AccountSorting | null; now: number; onSort(): void
   onOrderMode?: (mode: import('./routing-types').RouteAccountOrderMode) => void
   onChange(patch: Partial<RouteMember>): void
+  onRemove(): void
 }) {
   const followGroup = member.accountOrderMode !== 'manual'
-  const available = accounts.filter(account => providerOf(account) === member.provider)
+  const available = accounts.filter(account => providerOf(account) === member.provider
+    && (accountCanRouteModel(account, member.model) || member.accounts.includes(account.id)))
   const order = [...new Set([...(followGroup ? sorting?.accountOrder?.[member.provider] || [] : []), ...member.accounts, ...available.map(account => account.id)])]
   const searchingMember = `${label} ${name} ${member.model}`.toLowerCase().includes(query)
   const orderLocked = locked || Boolean(query)
@@ -46,21 +49,25 @@ export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name
       <RoutingActions label={t('路由成员操作')} actions={[
         { label: t('提高优先级'), icon: 'arrowUp', disabled: orderLocked || !member.included || first, onClick: () => onMove(-1) },
         { label: t('降低优先级'), icon: 'arrowDown', disabled: orderLocked || !member.included || last, onClick: () => onMove(1) },
-        { label: t('参与账号'), icon: 'accounts', disabled: locked || Boolean(member.group) || member.accountScope === 'all', onClick: onAccounts },
+        { label: t('参与账号'), icon: 'accounts', disabled: locked || Boolean(member.group), onClick: onAccounts },
+        { label: member.frozen ? t('解除冻结') : t('冻结模型'), icon: 'lock', disabled: locked, onClick: () => onChange({ frozen: !member.frozen }) },
+        { label: t('移除路由成员'), icon: 'trash', disabled: locked, onClick: onRemove },
       ]} />
     </header>
     {!member.group ? <RoutingConsumptionOrder provider={member.provider} sorting={sorting} independent disabled={locked} orderMode={followGroup ? 'followGroup' : 'manual'} onOrderModeChange={mode => onOrderMode ? onOrderMode(mode) : onChange({ accountOrderMode: mode })} onSettings={onSort} /> : null}
     <CollapsibleContent className='routing-config-accounts'>
       <RoutingMemberOptions kind={kind} member={member} disabled={locked} onChange={onChange} />
       {!member.group ? <>
-      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: member.accounts.length, total: available.length })}</span>
-        <Button variant='link' size='sm' disabled={locked || member.accountScope === 'all'} onClick={onAccounts}>{t('选择账号')}</Button></div>
-      {member.accountScope === 'all' ? <p className='routing-config-note'>{t('自动使用此提供商全部可用账号，包含之后新增的账号。')}</p> : [true, false].map(joined => <div key={String(joined)} data-route-list>
-        {!joined && order.some(id => !member.accounts.includes(id)) ? <p className='routing-account-section'>{t('未参与本路由')}</p> : null}
-        {order.filter(id => member.accounts.includes(id) === joined).filter(id => !query || searchingMember
+      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: member.accountScope === 'all' ? available.length : member.accounts.length, total: available.length })}</span>
+        <Button variant='link' size='sm' disabled={locked} onClick={onAccounts}>{t('选择账号')}</Button></div>
+      {member.frozen ? <p className='routing-config-note'>{t('模型已手动冻结，请解除冻结后使用')}</p> : null}
+      {member.accountScope === 'all' ? <p className='routing-config-note'>{t('自动使用此提供商全部可用账号，包含之后新增的账号。')}</p> : null}
+      {[true, false].map(joined => <div key={String(joined)} data-route-list>
+        {!joined && member.accountScope !== 'all' && order.some(id => !member.accounts.includes(id)) ? <p className='routing-account-section'>{t('未参与本路由')}</p> : null}
+        {order.filter(id => (member.accountScope === 'all' || member.accounts.includes(id)) === joined).filter(id => !query || searchingMember
           || displayNameOf(available.find(account => account.id === id)).toLowerCase().includes(query)).map(id => {
           const account = available.find(item => item.id === id)
-          const rank = member.accounts.indexOf(id)
+          const rank = member.accountScope === 'all' ? order.indexOf(id) : member.accounts.indexOf(id)
           const state = !account ? 'missing' : account.enabled === false ? 'disabled' : account.hasCredentials === false ? 'no-credentials' : 'enabled'
           return <RoutingAccountRow key={id} id={id} account={account} rank={rank + 1} joined={joined} state={state}
             sorting={sorting} now={now} settingsDisabled={locked}

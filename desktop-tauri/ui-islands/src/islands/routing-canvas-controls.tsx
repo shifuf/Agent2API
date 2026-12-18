@@ -63,6 +63,7 @@ export function RoutingAccountRow({ id, account, rank, joined, state, stateText,
     {onAccount ? <Button variant='ghost' size='icon-sm' className='routing-settings-button' disabled={settingsDisabled}
       title={t('账号设置')} aria-label={t('{account} · 账号设置', { account: name })} onClick={onAccount}><RouteIcon name='settings' size={14} /></Button> : null}
     <RoutingActions label={t('账号操作')} actions={[
+      ...(!globalAccounts ? [{ label: joined ? t('移出本路由') : t('加入路由'), icon: 'accounts', disabled: locked || (!account && !joined), onClick: onToggle }] : []),
       { label: t('提高优先级'), icon: 'arrowUp', disabled: orderLocked || !joined || first, onClick: () => onMove(-1) },
       { label: t('降低优先级'), icon: 'arrowDown', disabled: orderLocked || !joined || last, onClick: () => onMove(1) },
     ]} />

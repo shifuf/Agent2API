@@ -37,7 +37,8 @@ export function RoutingMemberDialog({ choices, members, accounts, onAdd, onClose
   const [selected, setSelected] = React.useState<string[]>([])
   const [kind, setKind] = React.useState<'models' | 'groups'>('models')
   const [selectedGroups, setSelectedGroups] = React.useState<string[]>([])
-  const options = choices.filter(choice => (choice.kind || 'chat') === routeKind && choice.accountCount > 0 && !members.some(member => member.provider === choice.provider && member.model.toLowerCase() === choice.model.toLowerCase()))
+  const options = choices.filter(choice => (choice.kind || 'chat') === routeKind && choice.accountCount > 0)
+  const joined = members.filter(member => member.included).map(routeModelKey)
   const byKey = new Map(options.map(choice => [routeModelKey(choice), choice]))
   const picked = selected.flatMap(key => { const choice = byKey.get(key); return choice ? [choice] : [] })
   const containsCurrent = (id: string, seen = new Set<string>()): boolean => {
@@ -48,28 +49,35 @@ export function RoutingMemberDialog({ choices, members, accounts, onAdd, onClose
   }
   const nested = groups.filter(group => (group.kind || 'chat') === routeKind && !containsCurrent(group.id) && !members.some(member => member.group === group.id))
   const count = kind === 'models' ? picked.length : selectedGroups.length
-  const limit = Math.max(0, ROUTING_MEMBER_LIMIT - members.length)
+  const limit = Math.max(0, ROUTING_MEMBER_LIMIT - members.length + members.filter(member => !member.included).length)
+  const addedCount = kind === 'models' ? picked.filter(choice => !members.some(member => routeModelKey(member) === routeModelKey(choice))).length : selectedGroups.length
+  const exceedsLimit = members.length + addedCount > ROUTING_MEMBER_LIMIT
   const add = () => {
-    if (!count || count > limit) return
-    onAdd(kind === 'models' ? createRouteMembers(picked, accounts) : selectedGroups.map(group => ({ id: newRouteId(), provider: '', model: '', accounts: [], group, included: true, weight: 1 })))
+    if (!count || count > limit || exceedsLimit) return
+    onAdd(kind === 'models' ? createRouteMembers(picked, accounts).map(member => {
+      const existing = members.find(item => item.provider === member.provider && item.model.toLowerCase() === member.model.toLowerCase())
+      return existing ? { ...existing, included: true } : member
+    }) : selectedGroups.map(group => ({ id: newRouteId(), provider: '', model: '', accounts: [], group, included: true, weight: 1 })))
     onClose()
   }
-  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className='routing-create-dialog'>
+  return <Dialog open onOpenChange={open => { if (!open) onClose() }}><DialogContent className='routing-create-dialog routing-source-create-dialog'>
     <DialogHeader><DialogTitle>{t('添加参与模型')}</DialogTitle></DialogHeader><DialogBody>
       <p className='routing-config-note'>{t('可以跨提供商、跨模型多选。同一提供商也可以加入不同模型。')}</p>
       <SegmentedControl aria-label={t('成员类型')} value={kind} onValueChange={setKind} options={[{ value: 'models', label: t('上游模型') }, { value: 'groups', label: t('嵌套路由组') }]} />
-      {kind === 'models' ? <RoutingModelPicker choices={options} selected={selected} onChange={setSelected} limit={limit} /> : <div className='routing-magpie-rules'>{nested.map(group => <label key={group.id} className='routing-group-picker-row'>
+      {kind === 'models' ? <RoutingModelPicker choices={options} selected={selected} onChange={setSelected} limit={limit} joined={joined} /> : <div className='routing-magpie-rules'>{nested.map(group => <label key={group.id} className='routing-group-picker-row'>
         <Checkbox checked={selectedGroups.includes(group.id)} disabled={!selectedGroups.includes(group.id) && count >= limit} onCheckedChange={on => setSelectedGroups(current => on ? [...current, group.id] : current.filter(id => id !== group.id))} />
         <div><b>{group.name}</b><small>{group.model}</small></div></label>)}{!nested.length ? <Empty>{t('没有可嵌套的路由组')}</Empty> : null}</div>}
       <p className='routing-config-note'>{t('仅列出与当前路由接口一致的上游模型和路由组。')}</p>
-    </DialogBody><DialogFooter><Button variant='outline' onClick={onClose}>{t('取消')}</Button><Button disabled={!count || count > limit} onClick={add}>{t('添加')} · {count}</Button></DialogFooter>
+    </DialogBody><DialogFooter><Button variant='outline' onClick={onClose}>{t('取消')}</Button><Button disabled={!count || count > limit || exceedsLimit} onClick={add}>{t('添加')} · {count}</Button></DialogFooter>
   </DialogContent></Dialog>
 }
 
 export function RoutingMemberAccounts({ member, accounts, sorting, onSave, onClose }: {
   member: RouteMember; accounts: AccountRecord[]; sorting?: AccountSorting | null; onSave(ids: string[]): void; onClose(): void
 }) {
-  const [selected, setSelected] = React.useState(member.accounts)
+  const [selected, setSelected] = React.useState(() => member.accountScope === 'all'
+    ? accounts.filter(account => providerOf(account) === member.provider && accountCanRouteModel(account, member.model)).map(account => account.id)
+    : member.accounts)
   const followGroup = member.accountOrderMode !== 'manual'
   const eligible = accounts.filter(account => providerOf(account) === member.provider && accountCanRouteModel(account, member.model))
   const selectedRecords = accounts.filter(account => providerOf(account) === member.provider && selected.includes(account.id))

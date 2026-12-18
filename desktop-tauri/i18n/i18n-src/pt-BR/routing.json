@@ -1685,5 +1685,15 @@
   "额外目标成员": "Membros de destino adicionais",
   "首内容超时 0 表示关闭；等待 -1 表示关闭，0 表示 60 秒。已返回内容后不会切换上游。": "Defina o tempo limite do primeiro conteúdo como 0 para desativá-lo. Na espera, -1 desativa e 0 equivale a 60 segundos. O upstream não é trocado após o retorno de conteúdo.",
   "首内容超时（秒）": "Tempo limite do primeiro conteúdo (segundos)",
-  "默认推理等级": "Nível padrão de raciocínio"
+  "默认推理等级": "Nível padrão de raciocínio",
+  "已在本路由": "Já nesta rota",
+  "冻结模型": "Congelar modelo",
+  "手动冻结模型": "Congelar modelo manualmente",
+  "选择路由模型": "Selecionar modelo da rota",
+  "手动冻结": "Congelamento manual",
+  "等待手动解除": "Aguardando liberação manual",
+  "移除路由成员": "Remover membro da rota",
+  "已手动冻结模型，解除后恢复参与资格": "Modelo congelado manualmente. Libere-o para restaurar a participação na rota.",
+  "手动冻结保存在当前路由成员配置中，重启后仍有效，解除前不参与转发。": "O congelamento manual é salvo na configuração do membro e persiste após reiniciar. Libere-o para retomar o encaminhamento.",
+  "模型已手动冻结，请解除冻结后使用": "Este modelo está congelado manualmente. Libere-o para usar."
 }

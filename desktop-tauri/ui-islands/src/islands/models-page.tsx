@@ -18,6 +18,7 @@ import {
 import { TableFooter, useClientPaging } from './table-shell'
 import { CapabilityDialog } from './model-capability-dialog'
 import { ModelTestDialog, type ModelTestTarget } from './model-test-dialog'
+import { ModelsBatchTestDialog, type BatchTestMode } from './models-batch-test-dialog'
 import { ModelCell } from './models-cells'
 import { CustomModelDialog } from './models-dialogs'
 import { ModelConfigDrawer, type ModelDrawerContext, type ModelDrawerTab } from './models/models-drawer'
@@ -162,6 +163,7 @@ function ModelsPage() {
   const [pricingSettings, setPricingSettings] = React.useState<ModelPricingSettings | null>(null)
   const [drawer, setDrawer] = React.useState<ModelDrawerContext | null>(null)
   const [batchOpen, setBatchOpen] = React.useState(false)
+  const [batchTestMode, setBatchTestMode] = React.useState<BatchTestMode | null>(null)
   const [selection, setSelection] = React.useState<ReadonlySet<string>>(new Set())
   const [filterOpen, setFilterOpen] = React.useState(false)
   const customMissing = custom && !isAllCustomView() && directoryReady() && !customSource.record(provider)
@@ -646,6 +648,7 @@ function ModelsPage() {
 
             <ModelsBatchBar
               models={selectedModels}
+              onOpenBatchTest={setBatchTestMode}
               onOpenAdvanced={() => setBatchOpen(true)}
               onClear={() => setSelection(new Set())}
             />
@@ -735,6 +738,13 @@ function ModelsPage() {
       {state.customModel ? <CustomModelDialog initial={state.customModel} onClose={closeCustomModel} /> : null}
       {state.capability ? <CapabilityDialog context={state.capability} onClose={closeCapability} /> : null}
       {testTarget ? <ModelTestDialog target={testTarget} onClose={() => setTestTarget(null)} /> : null}
+      {batchTestMode ? (
+        <ModelsBatchTestDialog
+          mode={batchTestMode}
+          models={selectedModels}
+          onClose={() => setBatchTestMode(null)}
+        />
+      ) : null}
       {batchOpen ? (
         <ModelBatchDialog models={selectedModels} onClose={() => setBatchOpen(false)}
           onDone={() => { setSelection(new Set()); setBatchOpen(false) }} />

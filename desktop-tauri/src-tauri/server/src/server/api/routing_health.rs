@@ -31,6 +31,20 @@ fn identity(entry: &FrozenChannel) -> String {
     format!("{:x}", Sha256::digest(encoded.as_bytes()))
 }
 
+fn manual_identity(group: &config::RoutingGroup, member: &config::RoutingMember) -> String {
+    format!("{:x}", Sha256::digest(json!(["manual", group.id, member.id, config::routing_groups::revision(Some(group))]).to_string().as_bytes()))
+}
+
+fn manual_entries(profiles: &config::RoutingProfiles, model: Option<&str>, scope: Option<&KeyScope>) -> Vec<Value> {
+    profiles.groups.values().filter(|group| model.map_or(true, |model| group.model.eq_ignore_ascii_case(model))
+        && key_scope::allows_model(scope, &group.model)).flat_map(|group| group.members.iter()
+        .filter(|member| member.frozen && key_scope::allows_provider(scope, &member.provider))
+        .map(move |member| json!({"id":manual_identity(group,member),"model":group.model,"groupId":group.id,"groupName":group.name,
+            "memberId":member.id,"memberPath":[member.id],"memberName":format!("{} · {}",providers::label_of(&member.provider),member.model),
+            "provider":member.provider,"providerLabel":providers::label_of(&member.provider),"upstreamModel":member.model,
+            "failures":0,"frozenUntil":0,"manual":true}))).collect()
+}
+
 fn member_projection(entry: &FrozenChannel, profiles: &config::RoutingProfiles, accounts: &[Value]) -> Option<config::RoutingMember> {
     let mut group = profiles.group_for_model(&entry.scope)?;
     let mut path = entry.member.split('/').peekable();
@@ -66,8 +80,9 @@ pub async fn get_health(State(state): State<ServerState>, headers: HeaderMap, Qu
     let now = logging::now_ms();
     let accounts = routing::accounts_of(&state.store().list_visible_accounts());
     let profiles = crate::server::core::routing_discovery::effective_profiles(&config::routing_profiles(), &accounts);
-    let entries: Vec<_> = state.upstream().route_frozen_channels(now).iter()
+    let mut entries: Vec<_> = state.upstream().route_frozen_channels(now).iter()
         .filter_map(|entry| project(entry, &profiles, &accounts, model, scope.as_ref())).collect();
+    entries.extend(manual_entries(&profiles, model, scope.as_ref()));
     ok_json(json!({ "entries": entries, "now": now }))
 }
 
@@ -90,6 +105,22 @@ pub async fn recover_health(State(state): State<ServerState>, headers: HeaderMap
     let now = logging::now_ms();
     let accounts = routing::accounts_of(&state.store().list_visible_accounts());
     let profiles = crate::server::core::routing_discovery::effective_profiles(&config::routing_profiles(), &accounts);
+    if let Some(group) = profiles.groups.values().find(|group| group.model.eq_ignore_ascii_case(recovery.model.trim())
+        && key_scope::allows_model(scope.as_ref(), &group.model)
+        && group.members.iter().any(|member| member.frozen && manual_identity(group,member) == recovery.id
+            && key_scope::allows_provider(scope.as_ref(),&member.provider))) {
+        let revision = config::routing_groups::revision(Some(group));
+        let mut updated = group.clone();
+        for member in &mut updated.members {
+            if manual_identity(group, member) == recovery.id { member.frozen = false; }
+        }
+        if let Err(error) = config::routing_groups::save_with_groups(&updated.id.clone(), Some(updated), &revision, &profiles.groups) {
+            return errors::management_error(409,error);
+        }
+        providers::catalog::invalidate();
+        state.upstream().clear_route_sticky(None,Some(&group.model));
+        return ok_json(json!({"recovered":true,"manual":true,"now":now}));
+    }
     let entries = state.upstream().route_frozen_channels(now);
     let visible: Vec<_> = entries.iter().filter(|entry| project(entry, &profiles, &accounts, Some(recovery.model.trim()), scope.as_ref()).is_some()).collect();
     let Some(entry) = visible.iter().find(|entry| identity(entry) == recovery.id) else {

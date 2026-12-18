@@ -1685,5 +1685,15 @@
   "额外目标成员": "Additional target members",
   "首内容超时 0 表示关闭；等待 -1 表示关闭，0 表示 60 秒。已返回内容后不会切换上游。": "Set first-content timeout to 0 to disable it. Set the wait to -1 to disable it, or 0 for 60 seconds. Upstreams are never switched after content has been returned.",
   "首内容超时（秒）": "First-content timeout (seconds)",
-  "默认推理等级": "Default reasoning level"
+  "默认推理等级": "Default reasoning level",
+  "已在本路由": "Already in this route",
+  "冻结模型": "Freeze model",
+  "手动冻结模型": "Manually freeze a model",
+  "选择路由模型": "Select a route model",
+  "手动冻结": "Manual freeze",
+  "等待手动解除": "Awaiting manual recovery",
+  "移除路由成员": "Remove route member",
+  "已手动冻结模型，解除后恢复参与资格": "Model frozen manually. Unfreeze it to restore routing eligibility.",
+  "手动冻结保存在当前路由成员配置中，重启后仍有效，解除前不参与转发。": "Manual freezes are stored with the route member and survive restarts. Unfreeze the member to resume forwarding.",
+  "模型已手动冻结，请解除冻结后使用": "This model is manually frozen. Unfreeze it to resume routing."
 }

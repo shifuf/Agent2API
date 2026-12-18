@@ -183,6 +183,8 @@ http://<서버IP>:3065/
 | `AGENT2API_LOG_FILE` | 로그 파일 경로, 기본 `{데이터 디렉터리}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1`이면 debug 로그 활성화 |
 | `AGENT2API_BUN_PATH` | 서드파티 호환 스크립트 플러그인용 로컬 Bun 실행 파일 절대 경로(1.2.0 이상). UI 설정보다 우선 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 유휴 프로세스 풀 상한(기본 `4`, 범위 0~64; `0`이면 사용 후 즉시 종료) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 유휴 프로세스 타임아웃 회수 시간(초, 기본 `180`, 범위 10~3600) |
 
 **HTTPS**
 
@@ -249,6 +251,8 @@ services:
 | `AGENT2API_SELF_UPDATE` | 컨테이너 내부 업데이트: 이 fork의 기본값은 `0`이며 Compose로 자신의 이미지를 가져와 업데이트합니다. `1`로 활성화하기 전에 자신의 Release 소스를 설정하세요 |
 | `AGENT2API_IMAGE_CACHE_MB` | 생성 이미지의 다운로드 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096). 잘못된 값 / 범위 밖은 기본값으로 폴백 |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | 세션 이미지 압축 결과의 메모리 캐시 상한(MiB, 기본 `128`, 범위 8~4096, 기준 동일) |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` 유휴 프로세스 풀 상한(기본 `4`, 범위 0~64; `0`이면 사용 후 즉시 종료) |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` 유휴 프로세스 타임아웃 회수 시간(초, 기본 `180`, 범위 10~3600) |
 
 이미지와 저장소의 Compose 파일은 기본으로 `TZ=Asia/Shanghai`를 사용합니다. Compose의 `.env` 파일 또는 `docker run -e TZ=UTC`로 변경할 수 있습니다. Linux에서 호스트 시간대를 따르려면 `/etc/localtime:/etc/localtime:ro`를 읽기 전용으로 마운트하고 `TZ=:/etc/localtime`을 설정하세요. 이름으로 명시한 `TZ`가 이 마운트보다 우선합니다. 업그레이드할 때 기존 시간대를 유지하면 보고서와 로그의 일자 경계를 유지할 수 있습니다.
 

@@ -132,6 +132,8 @@ pub mod state;
 pub mod store;
 mod store_proxy_bindings;
 pub mod store_admin;
+#[cfg(test)]
+mod cline_split_tests;
 pub mod store_batch;
 pub mod store_crud;
 pub mod store_order;

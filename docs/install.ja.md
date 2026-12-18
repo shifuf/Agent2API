@@ -183,6 +183,8 @@ http://<サーバーIP>:3065/
 | `AGENT2API_LOG_FILE` | ログファイルのパス。既定は `{データディレクトリ}/logs/server.log` |
 | `AGENT2API_VERBOSE` | `1` で debug ログを有効化 |
 | `AGENT2API_BUN_PATH` | サードパーティ互換スクリプトプラグイン用のローカル Bun 実行ファイル絶対パス（1.2.0 以上）。UI 設定より優先 |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` アイドルプロセスプールの上限（既定 `4`、範囲 0〜64；`0` で使用後に即終了） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` アイドルプロセスのタイムアウト回収時間（秒、既定 `180`、範囲 10〜3600） |
 
 **HTTPS**
 
@@ -249,6 +251,8 @@ services:
 | `AGENT2API_SELF_UPDATE` | コンテナ内更新：この fork の既定は `0`。Compose で自分のイメージを取得して更新します。`1` で明示的に有効化する前に、自分の Release ソースを設定してください |
 | `AGENT2API_IMAGE_CACHE_MB` | 生成画像のダウンロード用メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096）。不正 / 範囲外は既定値にフォールバック |
 | `AGENT2API_IMAGE_COMPRESS_CACHE_MB` | セッション画像の圧縮結果メモリキャッシュ上限（MiB、既定 `128`、範囲 8〜4096、扱いは同じ） |
+| `AGENT2API_AGY_MAX_POOLED_PROCS` | Antigravity `agy acp` アイドルプロセスプールの上限（既定 `4`、範囲 0〜64；`0` で使用後に即終了） |
+| `AGENT2API_AGY_IDLE_TTL_SECS` | Antigravity `agy acp` アイドルプロセスのタイムアウト回収時間（秒、既定 `180`、範囲 10〜3600） |
 
 イメージとリポジトリの Compose ファイルは `TZ=Asia/Shanghai` を既定にします。Compose の `.env` ファイルまたは `docker run -e TZ=UTC` で変更できます。Linux でホストのタイムゾーンに従うには、`/etc/localtime:/etc/localtime:ro` を読み取り専用でマウントし、`TZ=:/etc/localtime` を設定します。明示的に指定した名前付き `TZ` はこのマウントより優先されます。更新時に既存のタイムゾーンを維持すると、レポートとログの日次境界を維持できます。
 
