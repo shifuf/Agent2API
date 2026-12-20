@@ -60,7 +60,7 @@ export function RoutingPage() {
         <RoutingMemberOptions kind={group.kind} member={item} disabled={locked} onChange={patch => editor.update(next => Object.assign(next.members[index], patch))} />
         <footer><Button size='sm' variant='outline' disabled={locked || index === 0} aria-label={t('提高优先级')} onClick={() => editor.update(next => { [next.members[index - 1], next.members[index]] = [next.members[index], next.members[index - 1]] })}>↑</Button>
           <Button size='sm' variant='outline' disabled={locked || index === group.members.length - 1} aria-label={t('降低优先级')} onClick={() => editor.update(next => { [next.members[index + 1], next.members[index]] = [next.members[index], next.members[index + 1]] })}>↓</Button>
-          {!item.group ? <Button size='sm' variant='outline' disabled={locked || item.accountScope === 'all'} onClick={() => setDialog(item.id)}>{t('参与账号')}</Button> : null}
+          {!item.group ? <Button size='sm' variant='outline' disabled={locked} onClick={() => setDialog(item.id)}>{t('参与账号')}</Button> : null}
           <Button size='sm' variant='ghost' disabled={locked || group.rules?.some(rule => rule.use === item.id || rule.more?.includes(item.id))} onClick={() => editor.update(next => { next.members.splice(index, 1) })}>{t('移除成员')}</Button></footer>
       </article>)}
       {editor.error ? <p className='routing-config-error' role='alert'>{editor.error}</p> : null}
@@ -72,8 +72,17 @@ export function RoutingPage() {
       onCreateGroup={next => { const created = editor.create(next); if (created) open(next.id); return created }} onClose={() => setCreating(false)} /> : null}
     {group && dialog === 'add' ? <RoutingMemberDialog choices={editor.data?.catalog || []} members={group.members} accounts={accounts}
       groups={Object.values(editor.drafts).filter(draft => draft.baseline).map(draft => draft.group)} currentId={group.id} routeKind={group.kind || 'chat'}
-      onAdd={members => editor.update(next => next.members.push(...members))} onClose={() => setDialog(null)} /> : null}
-    {member ? <RoutingMemberAccounts member={member} accounts={accounts} onSave={ids => editor.update(next => { const row = next.members.find(item => item.id === member.id); if (row) row.accounts = ids })} onClose={() => setDialog(null)} /> : null}
+      onAdd={members => editor.update(next => {
+        for (const added of members) {
+          const existing = next.members.find(item => item.id === added.id)
+          if (existing) Object.assign(existing, added)
+          else next.members.push(added)
+        }
+      })} onClose={() => setDialog(null)} /> : null}
+    {member ? <RoutingMemberAccounts member={member} accounts={accounts} sorting={workspace?.sorting} onSave={patch => editor.update(next => {
+      const row = next.members.find(item => item.id === member.id)
+      if (row) Object.assign(row, patch)
+    })} onClose={() => setDialog(null)} /> : null}
     {healthOpen ? <RoutingHealthDialog model={group?.model} onClose={() => { setHealthOpen(false); refresh() }} /> : null}
   </div>
 }

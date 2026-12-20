@@ -69,7 +69,8 @@ pub(super) fn bind(service: &UpstreamService, route: &RequestRouting, conversati
     for (depth, policy) in policies.iter().enumerate().skip(1) {
         let mode = config::StickyMode::from_id(policy.get("sticky").and_then(Value::as_str).unwrap_or("off"));
         service.route.sticky_bind(&layer_key(route, conversation, mode), &layer_model(route, &policies, depth),
-            &routing_groups::attempt_key(account), source, logging::now_ms(), routing::sticky_ttl_ms(mode), generation);
+            &routing_groups::attempt_key(account), source, route.api_key_id.as_deref(), route.api_key_name.as_deref(),
+            logging::now_ms(), routing::sticky_ttl_ms(mode), generation);
     }
 }
 

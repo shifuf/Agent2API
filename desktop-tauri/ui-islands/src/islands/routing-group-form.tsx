@@ -3,7 +3,7 @@ import { Button, Field, FieldLabel, Input, SegmentedControl } from '@ui'
 import { t } from '../i18n'
 import { providerOf } from './accounts-domain'
 import type { AccountRecord } from './accounts-shared'
-import type { RouteGroup, RouteKind, RouteMember, RouteModelChoice, RouteModelMatcher } from './routing-types'
+import type { RouteGroup, RouteKind, RouteMember, RouteMemberAccountScope, RouteModelChoice, RouteModelMatcher } from './routing-types'
 import { RoutingSelect } from './routing-select'
 import { accountCanRouteModel } from '../../../ui-shared/account-model-scope'
 export { accountCanRouteModel } from '../../../ui-shared/account-model-scope'
@@ -52,10 +52,64 @@ export function routeGroupFieldsError(fields: RoutingGroupFields, reserved: Rout
   return ''
 }
 
-export function createRouteMembers(choices: RouteModelChoice[], accounts: AccountRecord[]): RouteMember[] {
-  return choices.map(choice => ({ id: newRouteId(), provider: choice.provider, model: choice.model, included: true,
-    accountScope: 'selected', weight: 1,
-    accounts: accounts.filter(account => providerOf(account) === choice.provider && accountCanRouteModel(account, choice.model)).map(account => account.id) }))
+export const memberAccountScope = (member: Pick<RouteMember, 'accountScope'>): RouteMemberAccountScope =>
+  member.accountScope === 'all' ? 'all' : 'selected'
+
+export function isMemberAccountJoined(
+  member: Pick<RouteMember, 'accountScope' | 'accounts' | 'excludedAccounts'>,
+  accountId: string,
+): boolean {
+  if ((member.excludedAccounts || []).includes(accountId)) return false
+  if (memberAccountScope(member) === 'all') {
+    return true
+  }
+  return member.accounts.includes(accountId)
+}
+
+export function effectiveMemberAccountIds(
+  member: Pick<RouteMember, 'provider' | 'accountScope' | 'accounts' | 'excludedAccounts' | 'accountOrderMode'> & Partial<Pick<RouteMember, 'model'>>,
+  accounts: AccountRecord[],
+  liveOrder?: string[],
+): string[] {
+  const providerAccountIds = accounts
+    .filter(account => providerOf(account) === member.provider
+      && (!member.model || accountCanRouteModel(account, member.model)))
+    .map(account => account.id)
+  const excluded = new Set(member.excludedAccounts || [])
+  if (memberAccountScope(member) !== 'all') {
+    const selected = member.accounts.filter(id => !excluded.has(id))
+    if (member.accountOrderMode !== 'manual' && liveOrder?.length) {
+      const rank = new Map(liveOrder.map((id, i) => [id, i]))
+      return selected.sort((a, b) => (rank.get(a) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b) ?? Number.MAX_SAFE_INTEGER))
+    }
+    return selected
+  }
+  const availableSet = new Set(providerAccountIds)
+  const orderedGroupIds = liveOrder?.length
+    ? [...liveOrder.filter(id => availableSet.has(id)), ...providerAccountIds.filter(id => !liveOrder.includes(id))]
+    : providerAccountIds
+  const allIncluded = orderedGroupIds.filter(id => !excluded.has(id))
+  if (member.accountOrderMode === 'manual' && member.accounts.length) {
+    const includedSet = new Set(allIncluded)
+    const explicit = member.accounts.filter(id => includedSet.has(id))
+    const explicitSet = new Set(explicit)
+    return [...explicit, ...allIncluded.filter(id => !explicitSet.has(id))]
+  }
+  return allIncluded
+}
+
+export function createRouteMembers(choices: RouteModelChoice[], _accounts: AccountRecord[]): RouteMember[] {
+  return choices.map(choice => ({
+    id: newRouteId(),
+    provider: choice.provider,
+    model: choice.model,
+    included: true,
+    accountScope: 'all',
+    weight: 1,
+    accountOrderMode: 'followGroup',
+    accounts: [],
+    excludedAccounts: [],
+  }))
 }
 
 export function RoutingKindSelect({ value, onChange, disabled = false }: { value: RouteKind; onChange(value: RouteKind): void; disabled?: boolean }) {

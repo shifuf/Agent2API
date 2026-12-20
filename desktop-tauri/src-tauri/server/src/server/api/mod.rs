@@ -79,6 +79,7 @@ pub mod auto_checkin;
 // 独立成文件而不是塞进 config_api —— 理由见该模块头。
 pub mod auto_continue;
 pub mod web_tools;
+pub mod safeguards;
 pub mod billing;
 pub mod branding;
 pub mod captcha;

@@ -36,6 +36,8 @@ pub(crate) struct RequestRouting {
     pub strict_vision: bool,
     vision_model: Option<String>,
     image_model: Option<String>,
+    pub api_key_id: Option<String>,
+    pub api_key_name: Option<String>,
 }
 
 impl RequestRouting {
@@ -101,6 +103,7 @@ impl RequestRouting {
         Self { settings: profiles.settings_without_group(model, base), profile: profiles.effective(model).cloned(),
             scope: profiles.scope(model).to_string(), captured_at: now, group: None,
             account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None, image_model: None,
+            api_key_id: None, api_key_name: None,
             group_projection: Default::default(), vision_target: None, source_test: None, profiles: profiles.clone(), excluded: Vec::new(), rule_trace: Vec::new(), turn_id: String::new(),
             account_snapshot: accounts.to_vec(), classifier_stack: Vec::new(), retry_candidate: None, retry_exact: false,
             switches_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)), failed_candidates: Default::default(),
@@ -135,6 +138,8 @@ impl RequestRouting {
             .filter(|ids| !ids.is_empty())
             .map(|ids| ids.into_iter().collect());
         routing.require_account = scope.is_some_and(|scope| scope.requires_account());
+        routing.api_key_id = scope.and_then(|scope| scope.key_id()).map(str::to_string);
+        routing.api_key_name = scope.and_then(|scope| scope.key_name()).map(str::to_string);
         if let Some(id) = &routing.account_id { routing.positions.retain(|account, _| account == id); }
         if images.is_some() && routing.require_account {
             routing.image_model = Some(model.to_owned());
@@ -332,10 +337,16 @@ impl RequestRouting {
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },
             "groupId": self.group.as_ref().map(|group| &group.id), "groupName": self.group.as_ref().map(|group| &group.name),
             "rules": self.rule_trace,
-            "members": self.group.as_ref().map(|group| group.members.iter().map(|member| json!({
-                "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,
-                "accountCount": member.accounts.len(),
-            })).collect::<Vec<_>>()) })
+            "members": self.group.as_ref().map(|group| group.members.iter().map(|member| {
+                let account_count = self.group_projection.accounts.iter()
+                    .filter(|account| account.get("routingMemberId").and_then(Value::as_str) == Some(member.id.as_str()))
+                    .count();
+                json!({
+                    "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,
+                    "accountScope": member.account_scope, "excludedAccounts": member.excluded_accounts,
+                    "accountCount": account_count,
+                })
+            }).collect::<Vec<_>>()) })
     }
 }
 

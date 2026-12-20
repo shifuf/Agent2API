@@ -85,6 +85,7 @@ mod route_state;
 mod route_context;
 mod conversation_ids;
 mod route_sticky;
+pub use route_sticky::StickyEntryInfo;
 pub mod sse;
 pub mod stall;
 pub mod translate;
@@ -443,6 +444,21 @@ impl UpstreamService {
 
     pub(crate) fn recover_route_channel(&self, entry: &FrozenChannel, now: i64) -> bool {
         self.route.channel_recover(entry, now)
+    }
+
+    pub fn route_sticky_entry(&self, id: &str, now: i64) -> Option<route_sticky::StickyEntryInfo> {
+        self.route.sticky_get(id, now)
+    }
+
+    pub fn rebind_route_sticky(&self, id: &str, candidate_id: &str, now: i64,
+        expected_profiles: &Arc<crate::server::config::RoutingProfiles>,
+        expected_settings: crate::server::config::RoutingSettings, expected_account_revision: Option<u64>,
+    ) -> Option<route_sticky::StickyEntryInfo> {
+        crate::server::config::with_routing_snapshot(|profiles, settings| {
+            if !Arc::ptr_eq(profiles, expected_profiles) || settings != expected_settings
+                || self.store.database().map(|db| db.account_revision()) != expected_account_revision { return None; }
+            self.route.sticky_rebind(id, candidate_id, now, profiles, settings)
+        }).flatten()
     }
 
     /// 账号级活跃连接计数句柄（`api::accounts` 的 `/api/accounts/connections` 读它）。

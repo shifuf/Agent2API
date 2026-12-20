@@ -4,7 +4,8 @@ import { t } from '../i18n'
 import { displayNameOf, providerOf } from './accounts-domain'
 import type { AccountRecord, AccountSorting } from './accounts-shared'
 import { RoutingConsumptionOrder } from './routing-account-order'
-import type { RouteKind, RouteMember } from './routing-types'
+import type { RouteAccountOrderMode, RouteKind, RouteMember } from './routing-types'
+import { effectiveMemberAccountIds, memberAccountScope } from './routing-group-form'
 import type { useRoutingDrag } from './routing-drag'
 import { RoutingAccountRow, RoutingActions, RoutingProviderMark, routingOrderKey } from './routing-canvas-controls'
 import { RouteIcon } from './routing-ui'
@@ -18,14 +19,34 @@ export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name
   drag: ReturnType<typeof useRoutingDrag>; onOpen(open: boolean): void; onJoin(on: boolean): void; onMove(direction: number): void
   onAccounts(): void; onToggleAccount(id: string): void; onMoveAccount(id: string, direction: number): void; onAccount(id: string): void
   sorting?: AccountSorting | null; now: number; onSort(): void
-  onOrderMode?: (mode: import('./routing-types').RouteAccountOrderMode) => void
+  onOrderMode?: (mode: RouteAccountOrderMode) => void
   onChange(patch: Partial<RouteMember>): void
   onRemove(): void
 }) {
-  const followGroup = member.accountOrderMode !== 'manual'
-  const available = accounts.filter(account => providerOf(account) === member.provider
-    && (accountCanRouteModel(account, member.model) || member.accounts.includes(account.id)))
-  const order = [...new Set([...(followGroup ? sorting?.accountOrder?.[member.provider] || [] : []), ...member.accounts, ...available.map(account => account.id)])]
+  const available = React.useMemo(
+    () => accounts.filter(account => providerOf(account) === member.provider
+      && (accountCanRouteModel(account, member.model) || member.accounts.includes(account.id) || (member.excludedAccounts || []).includes(account.id))),
+    [accounts, member],
+  )
+  const availableById = React.useMemo(
+    () => new Map(available.map(account => [account.id, account])),
+    [available],
+  )
+  const isAllScope = memberAccountScope(member) === 'all'
+  const orderMode: RouteAccountOrderMode = member.accountOrderMode === 'manual' ? 'manual' : 'followGroup'
+  const followGroup = orderMode === 'followGroup'
+  const liveOrder = followGroup ? sorting?.accountOrder?.[member.provider] : undefined
+  const joinedOrder = React.useMemo(
+    () => effectiveMemberAccountIds(member, available, liveOrder),
+    [member, available, liveOrder],
+  )
+  const memberAccountSet = React.useMemo(() => new Set(joinedOrder), [joinedOrder])
+  const joinedRank = React.useMemo(() => new Map(joinedOrder.map((id, idx) => [id, idx])), [joinedOrder])
+  const order = React.useMemo(
+    () => [...new Set([...joinedOrder, ...(liveOrder || []), ...available.map(account => account.id)])]
+      .filter(id => memberAccountSet.has(id) || availableById.has(id)),
+    [joinedOrder, liveOrder, available, memberAccountSet, availableById],
+  )
   const searchingMember = `${label} ${name} ${member.model}`.toLowerCase().includes(query)
   const orderLocked = locked || Boolean(query)
   const accountDrag = drag.state?.kind === 'account' && drag.state.provider === member.id ? drag.state : null
@@ -58,21 +79,21 @@ export function RoutingMemberCard({ member, kind = 'chat', accounts, label, name
     <CollapsibleContent className='routing-config-accounts'>
       <RoutingMemberOptions kind={kind} member={member} disabled={locked} onChange={onChange} />
       {!member.group ? <>
-      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: member.accountScope === 'all' ? available.length : member.accounts.length, total: available.length })}</span>
+      <div className='routing-member-summary'><span>{t('{selected} / {total} 个账号参与', { selected: joinedOrder.length, total: available.length })}{isAllScope ? ` · ${t('自动跟随新增')}` : ''}</span>
         <Button variant='link' size='sm' disabled={locked} onClick={onAccounts}>{t('选择账号')}</Button></div>
       {member.frozen ? <p className='routing-config-note'>{t('模型已手动冻结，请解除冻结后使用')}</p> : null}
       {member.accountScope === 'all' ? <p className='routing-config-note'>{t('自动使用此提供商全部可用账号，包含之后新增的账号。')}</p> : null}
       {[true, false].map(joined => <div key={String(joined)} data-route-list>
-        {!joined && member.accountScope !== 'all' && order.some(id => !member.accounts.includes(id)) ? <p className='routing-account-section'>{t('未参与本路由')}</p> : null}
-        {order.filter(id => (member.accountScope === 'all' || member.accounts.includes(id)) === joined).filter(id => !query || searchingMember
-          || displayNameOf(available.find(account => account.id === id)).toLowerCase().includes(query)).map(id => {
-          const account = available.find(item => item.id === id)
-          const rank = member.accountScope === 'all' ? order.indexOf(id) : member.accounts.indexOf(id)
+        {!joined && order.some(id => !memberAccountSet.has(id)) ? <p className='routing-account-section'>{t('未参与本路由')}</p> : null}
+        {order.filter(id => memberAccountSet.has(id) === joined).filter(id => !query || searchingMember
+          || displayNameOf(availableById.get(id)).toLowerCase().includes(query)).map(id => {
+          const account = availableById.get(id)
+          const rank = joinedRank.get(id) ?? -1
           const state = !account ? 'missing' : account.enabled === false ? 'disabled' : account.hasCredentials === false ? 'no-credentials' : 'enabled'
           return <RoutingAccountRow key={id} id={id} account={account} rank={rank + 1} joined={joined} state={state}
             sorting={sorting} now={now} settingsDisabled={locked}
             note={joined ? t('参与本路由') : t('未参与本路由')} locked={locked || !member.included} orderLocked={orderLocked || !member.included}
-            first={rank === 0} last={rank === member.accounts.length - 1} dragging={accountDrag?.id === id}
+            first={rank === 0} last={rank === joinedOrder.length - 1} dragging={accountDrag?.id === id}
             drop={accountDrag?.target === id ? accountDrag.after ? 'after' : 'before' : undefined}
             onDrag={event => drag.start(event, 'account', member.id, id)} onMove={direction => onMoveAccount(id, direction)}
             onToggle={() => onToggleAccount(id)} onAccount={account ? () => onAccount(id) : undefined} />

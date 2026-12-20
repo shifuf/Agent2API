@@ -25,8 +25,9 @@ fn history(count: usize) -> Value {
 
 #[test]
 fn original_middleware_is_pinned_with_mit_license() {
-    assert_eq!(format!("{:x}", Sha256::digest(SCRIPT.as_bytes())),
-        "717e625d5c617fa577d72c47cca6d4d5a9508ec66b8bd6a2855053174f49af5e");
+    let canonical = SCRIPT.replace("\r\n", "\n");
+    assert_eq!(format!("{:x}", Sha256::digest(canonical.as_bytes())),
+        "09de68d877822059bf52fd7434e96d7a7eb771e8fcd552e14cd3dbb7b6907d08");
     assert!(include_str!("../turn_guard_assets/LICENSE").contains("Copyright (c) 2026 Contributors"));
 }
 

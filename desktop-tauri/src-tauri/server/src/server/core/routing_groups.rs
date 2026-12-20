@@ -200,6 +200,66 @@ fn order_member_accounts(member: &config::RoutingMember, sorting: &super::accoun
     ordered
 }
 
+fn resolve_member_account_ids(
+    member: &config::RoutingMember,
+    accounts: &[Value],
+    sorting: &super::account_order::AccountSorting,
+) -> Vec<String> {
+    let excluded: HashSet<&str> = member.excluded_accounts.iter().map(String::as_str).collect();
+    if member.account_scope == config::RoutingAccountScope::Selected {
+        let mut ids = order_member_accounts(member, sorting);
+        ids.retain(|id| !excluded.contains(id.as_str()));
+        return ids;
+    }
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for account in accounts {
+        if routing::provider_of(account) != member.provider {
+            continue;
+        }
+        let Some(id) = routing::account_id(account) else {
+            continue;
+        };
+        if excluded.contains(id) || !seen.insert(id) {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    let group_positions: HashMap<&str, usize> = sorting
+        .account_order
+        .get(&member.provider)
+        .map(|order| order.iter().enumerate().map(|(index, id)| (id.as_str(), index)).collect())
+        .unwrap_or_default();
+    let original: HashMap<String, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (id.clone(), index))
+        .collect();
+    if member.order_mode() == config::AccountOrderMode::Manual {
+        let manual_positions: HashMap<&str, usize> = member
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        ids.sort_by_key(|id| {
+            (
+                manual_positions.get(id.as_str()).copied().unwrap_or(usize::MAX),
+                group_positions.get(id.as_str()).copied().unwrap_or(usize::MAX),
+                original.get(id.as_str()).copied().unwrap_or(usize::MAX),
+            )
+        });
+    } else {
+        ids.sort_by_key(|id| {
+            (
+                group_positions.get(id.as_str()).copied().unwrap_or(usize::MAX),
+                original.get(id.as_str()).copied().unwrap_or(usize::MAX),
+            )
+        });
+    }
+    ids
+}
+
 fn custom_model_enabled(owner: &Value, model: &str) -> bool {
     owner
         .get("models")
@@ -306,7 +366,7 @@ fn members_from_catalog(group: &RoutingGroup, catalog: &BTreeMap<String, Vec<Val
             if !patterns.iter().any(|pattern| pattern.is_match(&format!("{provider}/{model}"))) { continue; }
             named.insert((provider.to_lowercase(), model.to_lowercase()));
             result.push(RoutingMember {id:dynamic_member_id(provider, &model), provider:provider.clone(), model,
-                included:true, frozen:false, accounts:Vec::new(), group:String::new(), account_scope:config::RoutingAccountScope::All,
+                included:true, frozen:false, accounts:Vec::new(), excluded_accounts:Vec::new(), group:String::new(), account_scope:config::RoutingAccountScope::All,
                 weight:1, effort:String::new(), levels:Vec::new(), fast:false, account_order_mode:None});
             if result.len() >= 4096 { return result; }
         }
@@ -419,7 +479,6 @@ fn project_catalog_with_vision(group: &RoutingGroup, groups: &BTreeMap<String, R
     let account_refs: Vec<&Value> = accounts.iter().collect();
     let sorting = super::account_order::sorting_for_routing(&account_refs, crate::server::logging::now_ms());
     let by_id: HashMap<_, _> = accounts.iter().filter_map(|account| routing::account_id(account).map(|id| (id, account))).collect();
-    let ordered_accounts = super::account_order::ordered_accounts(accounts, &sorting);
     for resolved in resolve_members(group, groups, manifests, &mut result.blocked) {
         let member = &resolved.member;
         let outer = &resolved.path[0];
@@ -443,15 +502,13 @@ fn project_catalog_with_vision(group: &RoutingGroup, groups: &BTreeMap<String, R
                 "providerLabel": providers::label_of(&member.provider), "model": actual, "name": actual, "state": "unavailable", "reason": reason }));
             continue;
         }
-        let ordered_member_ids = order_member_accounts(member, &sorting);
-        let selected: Vec<&str> = if member.account_scope == config::RoutingAccountScope::All {
-            ordered_accounts.iter().filter(|account| routing::provider_of(account) == member.provider).filter_map(routing::account_id).collect()
-        } else { ordered_member_ids.iter().map(String::as_str).collect() };
+        let selected = resolve_member_account_ids(member, accounts, &sorting);
         if selected.is_empty() {
             result.blocked.push(json!({ "id": member.id, "memberId": outer, "memberPath": resolved.path, "provider": member.provider, "model": actual,
                 "name": actual, "state": "excluded", "reason": "该成员没有参与账号" }));
         }
-        for id in selected {
+        for id in &selected {
+            let id = id.as_str();
             if !key_scope::allows_account(scope, id) {
                 result.blocked.push(json!({"id":id,"memberId":outer,"memberPath":resolved.path,"provider":member.provider,"model":actual,"state":"unavailable","reason":"网关 Key 不允许此账号"}));
                 continue;
@@ -500,17 +557,38 @@ pub fn validate_members(group: &RoutingGroup, old: Option<&RoutingGroup>, accoun
                 if routing::provider_of(account) != member.provider { return Err("参与账号不属于所选提供商".into()); }
             } else if !previous.is_some_and(|item| item.accounts.contains(id)) { return Err("参与账号不存在，请刷新后重试".into()); }
         }
+        for id in &member.excluded_accounts {
+            if let Some(account) = accounts.iter().find(|account| routing::account_id(account) == Some(id)) {
+                if routing::provider_of(account) != member.provider { return Err("排除账号不属于所选提供商".into()); }
+            } else if !previous.is_some_and(|item| item.excluded_accounts.contains(id)) { return Err("排除账号不存在，请刷新后重试".into()); }
+        }
     }
     Ok(())
 }
 
-/// Shared by the public catalog and gateway-key choices. An explicitly selected
-/// member is available only when at least one of its own accounts can use it.
+fn member_has_enabled_account<A: std::borrow::Borrow<Value>>(
+    member: &RoutingMember,
+    accounts: &[A],
+    scope: Option<&KeyScope>,
+) -> bool {
+    accounts.iter().any(|entry| {
+        let account = entry.borrow();
+        routing::provider_of(account) == member.provider
+            && routing::account_id(account).is_some_and(|id| {
+                !member.excluded_accounts.iter().any(|excluded| excluded == id)
+                    && (member.account_scope == config::RoutingAccountScope::All
+                        || member.accounts.iter().any(|selected| selected == id))
+                    && key_scope::allows_account(scope, id)
+            })
+            && member_account_unavailable(account, &member.model).is_none()
+    })
+}
+
+/// Shared by the public catalog and gateway-key choices. A member is available
+/// only when an eligible account can use its exact upstream model.
 pub fn available_member_model(member: &RoutingMember, accounts: &[std::sync::Arc<Value>], scope: Option<&KeyScope>) -> Option<Value> {
-    if !member.group.is_empty() || !member.included || !key_scope::allows_provider(scope, &member.provider) || !provider_active(&member.provider)
-        || !accounts.iter().any(|account| routing::provider_of(account) == member.provider
-            && (member.account_scope == config::RoutingAccountScope::All || routing::account_id(account).is_some_and(|id| member.accounts.iter().any(|selected| selected == id)))
-            && member_account_unavailable(account, &member.model).is_none()) {
+    if !member.group.is_empty() || !member.included || member.frozen || !key_scope::allows_provider(scope, &member.provider) || !provider_active(&member.provider)
+        || !member_has_enabled_account(member, accounts, scope) {
         return None;
     }
     catalog_model(&member.provider, &member.model).filter(|item| item.get("enabled") != Some(&Value::Bool(false)))
@@ -839,6 +917,7 @@ mod tests {
             included: true,
             frozen: false,
             accounts: vec!["a1".into(), "a2".into(), "missing".into()],
+            excluded_accounts: Vec::new(),
             account_order_mode: None,
             group: String::new(), account_scope: config::RoutingAccountScope::Selected,
             weight: 1, effort: String::new(), levels: Vec::new(), fast: false,
@@ -884,6 +963,7 @@ mod tests {
             included: true,
             frozen: false,
             accounts: vec!["a1".into()],
+            excluded_accounts: Vec::new(),
             account_order_mode: None,
             group: String::new(), account_scope: config::RoutingAccountScope::Selected,
             weight: 1, effort: String::new(), levels: Vec::new(), fast: false,
@@ -922,5 +1002,87 @@ mod tests {
         assert!(!scope_acct.allows_account("acct-2"));
         assert!(!scope_acct.allows_account(""));
         assert!(scope_acct.allows_model("gpt-4o"));
+    }
+
+    #[test]
+    fn member_all_scope_auto_includes_new_accounts_and_respects_exclusions_and_order() {
+        let accounts = vec![
+            json!({ "id": "a2", "provider": "demo", "priority": 100, "enabled": true }),
+            json!({ "id": "a3", "provider": "demo", "priority": 200, "enabled": true }),
+            json!({ "id": "a1", "provider": "demo", "priority": 300, "enabled": true }),
+            json!({ "id": "a4", "provider": "demo", "priority": 400, "enabled": true }),
+            json!({ "id": "other-1", "provider": "other", "priority": 50, "enabled": true }),
+        ];
+        let sorting = super::super::account_order::sorting(&accounts, 1_700_000_000_000);
+        let all_follow = config::RoutingMember {
+            id: "m-all".into(),
+            provider: "demo".into(),
+            model: "demo-model".into(),
+            included: true,
+            accounts: Vec::new(),
+            account_scope: config::RoutingAccountScope::All,
+            excluded_accounts: vec!["a3".into()],
+            account_order_mode: None,
+            frozen: false, group: String::new(), weight: 1,
+            effort: String::new(), levels: Vec::new(), fast: false,
+        };
+        assert_eq!(
+            resolve_member_account_ids(&all_follow, &accounts, &sorting),
+            vec!["a2", "a1", "a4"]
+        );
+
+        let all_manual = config::RoutingMember {
+            accounts: vec!["a1".into(), "a2".into()],
+            account_order_mode: Some(config::AccountOrderMode::Manual),
+            ..all_follow.clone()
+        };
+        assert_eq!(
+            resolve_member_account_ids(&all_manual, &accounts, &sorting),
+            vec!["a1", "a2", "a4"]
+        );
+        let selected = config::RoutingMember {
+            account_scope: config::RoutingAccountScope::Selected,
+            accounts: vec!["a1".into(), "a2".into(), "a3".into()],
+            ..all_follow.clone()
+        };
+        assert_eq!(resolve_member_account_ids(&selected, &accounts, &sorting), vec!["a2", "a1"]);
+
+        // Enabled check for public catalog respects excluded_accounts and enabled flag
+        let disabled_only = vec![
+            json!({ "id": "a1", "provider": "demo", "enabled": false, "hasCredentials": true }),
+            json!({ "id": "a3", "provider": "demo", "enabled": true, "hasCredentials": true }),
+        ];
+        assert!(!member_has_enabled_account(&all_follow, &disabled_only, None));
+        let with_new_enabled = vec![
+            json!({ "id": "a1", "provider": "demo", "enabled": false, "hasCredentials": true }),
+            json!({ "id": "a3", "provider": "demo", "enabled": true, "hasCredentials": true }),
+            json!({ "id": "a5", "provider": "demo", "enabled": true, "hasCredentials": true }),
+        ];
+        assert!(member_has_enabled_account(&all_follow, &with_new_enabled, None));
+        let excluded_key = KeyScope::from_allowlists_full(&[], &["a3".into()], &[], &[]);
+        assert!(!member_has_enabled_account(&all_follow, &with_new_enabled, Some(&excluded_key)));
+    }
+
+    #[test]
+    fn member_legacy_none_scope_defaults_to_selected_list() {
+        let accounts = vec![
+            json!({ "id": "a1", "provider": "demo", "priority": 100, "enabled": true }),
+            json!({ "id": "a2", "provider": "demo", "priority": 200, "enabled": true }),
+        ];
+        let sorting = super::super::account_order::sorting(&accounts, 1_700_000_000_000);
+        let legacy = config::RoutingMember {
+            id: "m-legacy".into(),
+            provider: "demo".into(),
+            model: "demo-model".into(),
+            included: true,
+            accounts: vec!["a1".into()],
+            account_scope: config::RoutingAccountScope::Selected,
+            excluded_accounts: Vec::new(),
+            account_order_mode: None,
+            frozen: false, group: String::new(), weight: 1,
+            effort: String::new(), levels: Vec::new(), fast: false,
+        };
+        assert_eq!(legacy.account_scope, config::RoutingAccountScope::Selected);
+        assert_eq!(resolve_member_account_ids(&legacy, &accounts, &sorting), vec!["a1"]);
     }
 }

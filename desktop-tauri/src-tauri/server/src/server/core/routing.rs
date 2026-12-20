@@ -519,8 +519,12 @@ pub struct PlanMeta<'a> {
     pub resting: &'a HashMap<String, i64>,
     /// 熔断打开的账号
     pub open: &'a std::collections::HashSet<String>,
-    /// 被限制器软跳过的账号（余额不足 / Token 限额，调用方判好传入）
+    /// 被限制器软跳过的账号（余额不足 / Token 限额 / 周期时段，调用方判好传入）
     pub limiter_blocked: &'a std::collections::HashSet<String>,
+    /// 被限制器软跳过账号的可读原因与恢复时间戳（可选，缺省使用通用文案）
+    pub limiter_reasons: Option<&'a HashMap<String, (String, i64)>>,
+    /// 被限制器降到最低顺位的账号（兜底模式）→ (原因, 恢复时间戳)
+    pub limiter_deprioritized: Option<&'a HashMap<String, (String, i64)>>,
     /// 轮转**计数**（`None` = 不轮转 —— 顺序优先策略）。取模由 `base_order` 做，
     /// 用的是过滤后的长度（理由见 `RouteState::rotate_take`）。
     pub cursor: Option<usize>,
@@ -801,10 +805,17 @@ pub fn plan_route(
             continue;
         }
         if !strict && meta.limiter_blocked.contains(&candidate_id) {
-            blocked.push(entry(
-                "limiter",
-                "被限制器拦下（余额不足或 Token 周期用量到顶），自动恢复后回来".to_string(),
-            ));
+            let (reason, reset_at) = meta.limiter_reasons
+                .and_then(|reasons| reasons.get(&candidate_id))
+                .filter(|(reason, _)| !reason.is_empty())
+                .cloned()
+                .unwrap_or_else(|| (
+                    "被限制器拦下（余额不足或 Token 周期用量到顶），自动恢复后回来".to_string(),
+                    0,
+                ));
+            let mut blocked_entry = entry("limiter", reason);
+            if reset_at > 0 { blocked_entry.reset_at = reset_at; }
+            blocked.push(blocked_entry);
             continue;
         }
         let reset_at = rate_limit_reset_at(account, keys, now);
@@ -912,6 +923,13 @@ pub fn plan_route(
             .map(|id| meta.open.contains(id))
             .unwrap_or(false)
     });
+    // 周期兜底最后分组，避免其它状态排序把降级账号重新提到常规候选前。
+    if let Some(deprioritized) = meta.limiter_deprioritized {
+        arranged.sort_by_key(|account| {
+            account.get("routingStrict").and_then(Value::as_bool) != Some(true)
+                && deprioritized.contains_key(&super::routing_groups::attempt_key(account))
+        });
+    }
 
     // 每个位次「前面出现过的家是不是全是它自己家」—— `Provider` 策略的原因句
     // 要用：排在第 2 位的若是**同一家的下一个账号**（家 A = a1/a2、家 B = b1），
@@ -989,6 +1007,21 @@ pub fn plan_route(
             if let Some(until) = meta.resting.get(&id) {
                 reason.push_str(&format!("；转发失败休息至 {}", clock_text(*until, now)));
             }
+            let deprioritized_info = meta
+                .limiter_deprioritized
+                .and_then(|map| map.get(&super::routing_groups::attempt_key(&account)))
+                .filter(|_| account.get("routingStrict").and_then(Value::as_bool) != Some(true));
+            let mut entry_reset_at = 0;
+            if let Some((dep_reason, dep_reset)) = deprioritized_info {
+                if !dep_reason.is_empty() {
+                    reason.push_str(&format!("；命中限制器降级（{dep_reason}），已降至最低顺位兜底"));
+                } else {
+                    reason.push_str("；命中限制器降级，已降至最低顺位兜底");
+                }
+                if *dep_reset > 0 {
+                    entry_reset_at = *dep_reset;
+                }
+            }
             if meta.open.contains(id.as_str()) {
                 reason.push_str("；熔断打开中（连续失败到阈值），到点放行试一次");
             }
@@ -999,7 +1032,7 @@ pub fn plan_route(
                 id,
                 state: "usable",
                 reason,
-                reset_at: 0,
+                reset_at: entry_reset_at,
             }
         })
         .collect();
@@ -1064,6 +1097,8 @@ mod tests {
             resting: empty_numbers,
             open: empty_ids,
             limiter_blocked: empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: Some(cursors),
             sticky_account: None,
@@ -1270,6 +1305,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a3"),
@@ -1308,6 +1345,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: Some("b1"),
@@ -1338,6 +1377,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
@@ -1388,6 +1429,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: None,
@@ -1425,6 +1468,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
@@ -1463,6 +1508,8 @@ mod tests {
             resting: &empty_numbers,
             open: &open,
             limiter_blocked: &limiter_blocked,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
@@ -1497,6 +1544,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
@@ -1538,6 +1587,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
@@ -1551,6 +1602,52 @@ mod tests {
         assert_eq!(plan.ordered[1].state, "rate-limit");
         assert!(plan.ordered[1].reason.contains("2/2"));
     }
-}
 
+    #[test]
+    fn limiter_deprioritized_sorts_to_tail_and_custom_block_reason_propagates() {
+        let a1 = account("a1", "A", 100);
+        let a2 = account("a2", "A", 110);
+        let a3 = account("a3", "A", 120);
+        let accounts = vec![a1, a2, a3];
+        let keys = CooldownKeys::new("test-model");
+        let counts: HashMap<String, usize> = HashMap::new();
+        let empty_numbers: HashMap<String, i64> = HashMap::new();
+        let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let blocked_ids: std::collections::HashSet<String> = std::collections::HashSet::from(["a3".to_string()]);
+        let limiter_reasons: HashMap<String, (String, i64)> = HashMap::from([
+            ("a3".to_string(), ("当前处于限制时段（12:00 恢复）".to_string(), 1_700_003_600_000)),
+        ]);
+        let limiter_deprioritized: HashMap<String, (String, i64)> = HashMap::from([
+            ("a1".to_string(), ("当前处于限制时段（18:00 恢复）".to_string(), 1_700_007_200_000)),
+        ]);
+        let meta = PlanMeta {
+            strategy: RouteStrategy::Order,
+            sunk: &empty_numbers,
+            resting: &empty_numbers,
+            open: &empty_ids,
+            limiter_blocked: &blocked_ids,
+            limiter_reasons: Some(&limiter_reasons),
+            limiter_deprioritized: Some(&limiter_deprioritized),
+            cursor: None,
+            provider_cursors: None,
+            sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
+        };
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        // a1 has higher priority (100) than a2 (110), but is deprioritized so it sorts after a2
+        assert_eq!(order, vec!["a2", "a1"]);
+        assert_eq!(plan.ordered[1].state, "usable");
+        assert!(plan.ordered[1].reason.contains("限制器降级"), "{}", plan.ordered[1].reason);
+        assert_eq!(plan.ordered[1].reset_at, 1_700_007_200_000);
+
+        // a3 is blocked with custom reason and reset_at
+        assert_eq!(plan.blocked.len(), 1);
+        assert_eq!(plan.blocked[0].id, "a3");
+        assert_eq!(plan.blocked[0].state, "limiter");
+        assert!(plan.blocked[0].reason.contains("限制时段"), "{}", plan.blocked[0].reason);
+        assert_eq!(plan.blocked[0].reset_at, 1_700_003_600_000);
+    }
+}
 

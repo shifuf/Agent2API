@@ -76,6 +76,8 @@ pub struct RoutingMember {
     #[serde(default)] pub effort: String,
     #[serde(default)] pub levels: Vec<String>,
     #[serde(default)] pub fast: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_accounts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_order_mode: Option<super::AccountOrderMode>,
 }
@@ -177,6 +179,11 @@ pub fn preserve_omitted_fields(raw: &mut Value, old: &RoutingGroup) {
         for key in ["group", "accountScope", "weight", "effort", "levels", "fast", "frozen"] {
             if !member.contains_key(key) { member.insert(key.into(), previous[key].clone()); }
         }
+        if !member.contains_key("excludedAccounts") {
+            if let Some(excluded) = previous.get("excludedAccounts") {
+                member.insert("excludedAccounts".into(), excluded.clone());
+            }
+        }
     }
 }
 
@@ -253,7 +260,7 @@ pub fn validate(group: &RoutingGroup) -> Result<(), String> {
         }
         if !member.group.is_empty() {
             if !identifier(&member.group) || !member.provider.is_empty() || !member.model.is_empty() || !member.accounts.is_empty()
-                || !member.effort.is_empty() || !member.levels.is_empty() || member.fast {
+                || !member.excluded_accounts.is_empty() || !member.effort.is_empty() || !member.levels.is_empty() || member.fast {
                 return Err("嵌套路由组只填写组标识，不可混用提供商、账号或模型参数".into());
             }
         } else if member.provider.is_empty() || member.provider.len() > 256 || member.provider.trim() != member.provider
@@ -270,7 +277,13 @@ pub fn validate(group: &RoutingGroup) -> Result<(), String> {
         if unique.len() != member.accounts.len() || member.accounts.iter().any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control)) {
             return Err("成员的参与账号为空、重复或格式不正确".into());
         }
-        count += member.accounts.len();
+        let unique_excluded: HashSet<_> = member.excluded_accounts.iter().collect();
+        if unique_excluded.len() != member.excluded_accounts.len()
+            || member.excluded_accounts.iter().any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+        {
+            return Err("成员的排除账号为空、重复或格式不正确".into());
+        }
+        count += member.accounts.len() + member.excluded_accounts.len();
     }
     if count > super::routing_profiles::MAX_ROUTING_ACCOUNTS { return Err("路由组的账号候选数量过多".into()); }
     if !group.pick.is_empty() && !group.members.iter().any(|member| member.id == group.pick)
@@ -552,6 +565,7 @@ mod contract_tests {
         old.enabled = false; old.context = 42_000; old.patience = 12;
         old.members[0].weight = 5;
         old.members[0].account_scope = RoutingAccountScope::All;
+        old.members[0].excluded_accounts = vec!["excluded-account".into()];
         let mut raw = legacy();
         raw["context"] = 0.into();
         raw["members"][0]["weight"] = 1.into();
@@ -562,6 +576,12 @@ mod contract_tests {
         assert_eq!(saved.context, 0);
         assert_eq!(saved.members[0].weight, 1);
         assert_eq!(saved.members[0].account_scope, RoutingAccountScope::All);
+        assert_eq!(saved.members[0].excluded_accounts, ["excluded-account"]);
+        let mut reset = legacy();
+        reset["members"][0]["excludedAccounts"] = json!([]);
+        preserve_omitted_fields(&mut reset, &old);
+        let reset: RoutingGroup = serde_json::from_value(reset).unwrap();
+        assert!(reset.members[0].excluded_accounts.is_empty());
     }
 
     #[test]
@@ -658,5 +678,63 @@ mod model_match_tests {
         let original_revision = revision(Some(&legacy));
         raw["matchers"] = json!([]);
         assert_eq!(revision(Some(&serde_json::from_value(raw).unwrap())), original_revision);
+    }
+
+    #[test]
+    fn member_account_scope_and_excluded_accounts_roundtrip_and_validate() {
+        let valid: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": [],
+                "accountScope": "all",
+                "excludedAccounts": ["a1", "a2"]
+            }]
+        })).unwrap();
+        assert_eq!(valid.members[0].account_scope, RoutingAccountScope::All);
+        assert!(validate(&valid).is_ok());
+
+        let dup_excluded: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": [],
+                "accountScope": "all",
+                "excludedAccounts": ["a1", "a1"]
+            }]
+        })).unwrap();
+        assert!(validate(&dup_excluded).is_err());
+
+        let legacy: RoutingGroup = serde_json::from_value(json!({
+            "id": "flash",
+            "name": "Flash",
+            "model": "flash-auto",
+            "strategy": "order",
+            "sticky": "auto",
+            "members": [{
+                "id": "m1",
+                "provider": "demo",
+                "model": "demo-model",
+                "included": true,
+                "accounts": ["a1"]
+            }]
+        })).unwrap();
+        assert_eq!(legacy.members[0].account_scope, RoutingAccountScope::Selected);
+        assert!(legacy.members[0].excluded_accounts.is_empty());
+        assert!(validate(&legacy).is_ok());
     }
 }

@@ -115,7 +115,7 @@ export function PluginsPage(): React.ReactElement {
   const [collectorSource, setCollectorSource] = React.useState<PluginSourceBucket>('all')
   const [search, setSearch] = React.useState('')
   const deferredSearch = React.useDeferredValue(search)
-  const [sortBy, setSortBy] = React.useState<PluginSortKey>('downloads')
+  const [sortBy, setSortBy] = React.useState<PluginSortKey>('updated')
   const [viewMode, setViewModeState] = React.useState<PluginViewMode>(readStoredViewMode)
   const [diagnosticsOpen, setDiagnosticsOpen] = React.useState(false)
   const [startupId, setStartupId] = React.useState<string | null>(null)

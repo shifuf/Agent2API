@@ -93,6 +93,7 @@ impl RouteCompletion {
                 self.service.route.sink_clear_scoped(&self.account_id, provider, model);
             } else { self.service.route.sink_clear(&self.account_id); }
             self.service.route.sticky_bind(&self.conversation, &self.model, &self.candidate_id, self.source,
+                self.routing.api_key_id.as_deref(), self.routing.api_key_name.as_deref(),
                 now, self.routing.sticky_ttl(), self.sticky_generation);
             if let Some(candidate) = &self.candidate {
                 super::route_affinity::bind(&self.service, &self.routing, &self.conversation, candidate, self.source, self.sticky_generation);

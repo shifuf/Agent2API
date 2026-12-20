@@ -338,11 +338,39 @@ impl RouteState {
         self.sticky.generation()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sticky_bind(
         &self, key: &str, model: &str, account_id: &str, source: &str,
+        api_key_id: Option<&str>, api_key_name: Option<&str>,
         now: i64, ttl_ms: i64, generation: u64,
     ) {
-        self.sticky.bind(key, model, account_id, source, now, ttl_ms, generation);
+        self.sticky.bind(key, model, account_id, source, api_key_id, api_key_name, now, ttl_ms, generation);
+    }
+
+    pub(super) fn sticky_get(&self, id: &str, now: i64) -> Option<super::route_sticky::StickyEntryInfo> {
+        let (profiles, base) = crate::server::config::routing_snapshot();
+        self.sticky.get(id, now, |name| Self::sticky_ttl_for_model(name, &profiles, base))
+    }
+
+    pub(super) fn sticky_rebind(
+        &self, id: &str, candidate_id: &str, now: i64,
+        profiles: &crate::server::config::RoutingProfiles, base: crate::server::config::RoutingSettings,
+    ) -> Option<super::route_sticky::StickyEntryInfo> {
+        let entry = self.sticky.get(id, now, |name| Self::sticky_ttl_for_model(name, profiles, base))?;
+        let scope = entry.model.split('\0').next().unwrap_or(&entry.model);
+        let lease = self.health.begin(scope, candidate_id, now).ok()?;
+        self.health.with_current_lease(&lease, || {
+            self.sticky.rebind(id, candidate_id, now, |name| Self::sticky_ttl_for_model(name, profiles, base))
+        }).flatten()
+    }
+
+    fn sticky_ttl_for_model(name: &str, profiles: &crate::server::config::RoutingProfiles,
+        base: crate::server::config::RoutingSettings) -> i64 {
+        let mode = if let Some((_, path)) = name.split_once('\0') {
+            let Some(group) = path.rsplit('/').next().and_then(|id| profiles.groups.get(id)) else { return 0; };
+            crate::server::config::StickyMode::from_id(&group.sticky)
+        } else { profiles.settings_for(name, base).sticky };
+        crate::server::core::routing::sticky_ttl_ms(mode)
     }
 
     pub(super) fn sticky_forget(&self, key: &str, model: &str, candidate: &str, generation: u64) {
@@ -351,12 +379,7 @@ impl RouteState {
 
     pub(super) fn sticky_list(&self, model: Option<&str>, now: i64) -> Vec<serde_json::Value> {
         let (profiles, base) = crate::server::config::routing_snapshot();
-        self.sticky.list(model, now, |name| {
-            let mode = name.split_once('\0').and_then(|(_, path)| path.rsplit('/').next())
-                .and_then(|id| profiles.groups.get(id)).map(|group| crate::server::config::StickyMode::from_id(&group.sticky))
-                .unwrap_or_else(|| profiles.settings_for(name, base).sticky);
-            crate::server::core::routing::sticky_ttl_ms(mode)
-        })
+        self.sticky.list(model, now, |name| Self::sticky_ttl_for_model(name, &profiles, base))
     }
 
     pub(super) fn sticky_clear(&self, id: Option<&str>, model: Option<&str>) -> usize {
@@ -939,6 +962,7 @@ mod tests {
             let empty = HashMap::new(); let ids = std::collections::HashSet::new();
             let plan = routing::plan_route(accounts, &routing::CooldownKeys::new("nested-test"), &empty,
                 tried, 0, &routing::PlanMeta {strategy: RouteStrategy::Rotate, sunk: &HashMap::new(),
+                    limiter_reasons: None, limiter_deprioritized: None,
                     resting: &HashMap::new(), open: &ids, limiter_blocked: &ids, cursor: None,
                     provider_cursors: Some(cursors), sticky_account: sticky,sticky_beats_order:true,rpm_used:None});
             let selected = &plan.ordered[0];
@@ -1019,5 +1043,47 @@ mod tests {
         state.sink_clear("a1");
         let snap = state.snapshot("", now, 0);
         assert!(!snap.sunk.contains_key("a1"), "成功后应当立刻解除垫底");
+    }
+
+    #[test]
+    fn deleted_nested_group_expires_sticky_queries_and_lists() {
+        let state = RouteState::new();
+        let mut profiles = crate::server::config::RoutingProfiles::default();
+        let group = serde_json::from_value(serde_json::json!({
+            "id": "child", "name": "Child", "model": "child-model",
+            "strategy": "order", "sticky": "auto", "members": []
+        })).unwrap();
+        profiles.groups.insert("child".to_string(), group);
+        let base = crate::server::config::RoutingSettings {
+            sticky: crate::server::config::StickyMode::Auto,
+            ..crate::server::config::RoutingSettings::default()
+        };
+        state.sticky.bind("conversation", "public\0parent/child", "member\0account",
+            "fixture", None, None, 1_000, 100_000, state.sticky_generation());
+        let entries = state.sticky.list(None, 1_001, |model| RouteState::sticky_ttl_for_model(model, &profiles, base));
+        let id = entries[0]["id"].as_str().unwrap();
+        profiles.groups.remove("child");
+        assert!(state.sticky.get(id, 1_002, |model| RouteState::sticky_ttl_for_model(model, &profiles, base)).is_none());
+        assert!(state.sticky.list(None, 1_002, |model| RouteState::sticky_ttl_for_model(model, &profiles, base)).is_empty());
+    }
+
+    #[test]
+    fn manual_sticky_rebind_rejects_a_frozen_target_and_preserves_binding() {
+        let state = RouteState::new();
+        let profiles = crate::server::config::RoutingProfiles::default();
+        let base = crate::server::config::RoutingSettings {
+            sticky: crate::server::config::StickyMode::Auto,
+            ..crate::server::config::RoutingSettings::default()
+        };
+        state.sticky.bind("conversation", "public", "one\0account-one",
+            "fixture", None, None, 1_000, 100_000, state.sticky_generation());
+        let entries = state.sticky.list(None, 1_001, |_| 100_000);
+        let id = entries[0]["id"].as_str().unwrap();
+        let first = state.health.begin("public", "two\0account-two", 1_001).unwrap();
+        state.channel_failure(&first, 60, 1_002);
+        let second = state.health.begin("public", "two\0account-two", 1_003).unwrap();
+        state.channel_failure(&second, 60, 1_004);
+        assert!(state.sticky_rebind(id, "two\0account-two", 1_005, &profiles, base).is_none());
+        assert_eq!(state.sticky.lookup("conversation", "public", 1_005, 100_000), Some("one\0account-one".to_string()));
     }
 }

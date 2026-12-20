@@ -156,7 +156,7 @@ fn sticky_strict_failed_binding_does_not_select_a_cooled_sibling() {
     let bound = crate::server::core::routing_groups::attempt_key(&accounts[0]);
     let id = accounts[0]["id"].as_str().unwrap();
     let sibling = accounts[1]["id"].as_str().unwrap();
-    service.route.sticky_bind("session", model, &bound, "fixture", logging::now_ms(), route.sticky_ttl(), service.route.sticky_generation());
+    service.route.sticky_bind("session", model, &bound, "fixture", None, None, logging::now_ms(), route.sticky_ttl(), service.route.sticky_generation());
     service.store.cooldown_upstream_account(id, logging::now_ms() + 60_000, "fixture").unwrap();
     service.store.cooldown_upstream_account(sibling, logging::now_ms() + 60_000, "fixture").unwrap();
     let keys = rotate::CooldownKeys::new(model);

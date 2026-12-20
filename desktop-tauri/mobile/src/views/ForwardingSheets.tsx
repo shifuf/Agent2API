@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   createKey,
   fetchKeys,
@@ -23,6 +23,7 @@ import {
 } from './ModelTestImageView'
 import { formatDuration, providerDisplayName } from '../core/format'
 import { store, useStore } from '../core/store'
+import { serverIdentity } from '../core/servers'
 import {
   BottomSheet,
   CommonCard,
@@ -541,6 +542,49 @@ export function ModelMappingSheet({ onClose }: { onClose: () => void }) {
 
 /* ─── 3. 网关 API Key 编辑 / 新建抽屉 ───────────────────── */
 
+type KeyAccountOption = {
+  id: string
+  name?: string
+  provider: string
+  providerLabel?: string
+  enabled?: boolean
+}
+
+function filterAccountsByProviders(
+  list: KeyAccountOption[],
+  allowedProviders: string[],
+  allowedAccounts: string[],
+): KeyAccountOption[] {
+  return list.filter(a => {
+    if (allowedProviders.length === 0 || allowedAccounts.includes(a.id)) return true
+    return allowedProviders.includes(a.provider)
+  })
+}
+
+function computeInitialExpandedProviders(
+  list: KeyAccountOption[],
+  allowedProviders: string[],
+  allowedAccounts: string[],
+): Set<string> {
+  const initial = new Set<string>()
+  const selectedSet = new Set(allowedAccounts)
+  const filtered = filterAccountsByProviders(
+    list,
+    allowedProviders,
+    allowedAccounts,
+  )
+  const distinctProviders = new Set<string>()
+  for (const acc of filtered) {
+    const providerKey = acc.provider || 'unknown'
+    distinctProviders.add(providerKey)
+    if (selectedSet.has(acc.id)) initial.add(providerKey)
+  }
+  if (distinctProviders.size === 1 || filtered.length <= 6) {
+    for (const providerKey of distinctProviders) initial.add(providerKey)
+  }
+  return initial
+}
+
 export function KeyEditorSheet({
   item,
   onClose,
@@ -565,24 +609,163 @@ export function KeyEditorSheet({
     item?.maxConcurrent && item.maxConcurrent > 0 ? String(item.maxConcurrent) : '',
   )
   const [usageDraft, setUsageDraft] = useState(() => mobileDraftFromLimit(item?.usageLimit))
-  const [providers, setProviders] = useState<ProviderSummary[]>([])
   const [allowedModels, setAllowedModels] = useState<string[]>(() => item?.allowedModels || [])
-  const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({})
-  const [accounts, setAccounts] = useState<Array<{ id: string; name?: string; provider: string; providerLabel?: string; enabled?: boolean }>>([])
-  const [routingGroups, setRoutingGroups] = useState<Array<{ id: string; name: string; model: string }>>([])
+  const cachedKeys = store.getState().keysData
+  const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>(() => cachedKeys?.modelsByProvider || {})
+  const [providers, setProviders] = useState<ProviderSummary[]>(() => cachedKeys?.providers || [])
+  const [accounts, setAccounts] = useState<KeyAccountOption[]>(
+    () => cachedKeys?.accounts || [],
+  )
+  const [routingGroups, setRoutingGroups] = useState<Array<{ id: string; name: string; model: string }>>(
+    () => cachedKeys?.routingGroups || [],
+  )
+  const [optionsLoading, setOptionsLoading] = useState(() => !cachedKeys)
+  const [accountKeyword, setAccountKeyword] = useState('')
+  const [expandedProviders, setExpandedProviders] = useState<Set<string>>(() =>
+    computeInitialExpandedProviders(
+      cachedKeys?.accounts || [],
+      item?.allowedProviders || [],
+      item?.allowedAccounts || [],
+    ),
+  )
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const mountAbortRef = useRef<AbortController | null>(null)
+  const mountSeqRef = useRef(0)
+  const expandedInitializedRef = useRef(Boolean(cachedKeys?.accounts?.length))
+  const userToggledExpandedRef = useRef(false)
+
+  const invalidateMountFetch = () => {
+    mountSeqRef.current += 1
+    mountAbortRef.current?.abort()
+    mountAbortRef.current = null
+    setOptionsLoading(false)
+  }
 
   useEffect(() => {
-    fetchKeys()
+    const ac = new AbortController()
+    mountAbortRef.current = ac
+    const seq = ++mountSeqRef.current
+    const startMutationSeq = store.getKeysMutationSeq()
+    const identity = serverIdentity()
+    fetchKeys(ac.signal)
       .then(res => {
+        if (
+          ac.signal.aborted
+          || seq !== mountSeqRef.current
+          || startMutationSeq !== store.getKeysMutationSeq()
+          || serverIdentity() !== identity
+        ) return
+        const nextAccounts = res.accounts || []
         setProviders(res.providers || [])
-        setAccounts(res.accounts || [])
+        setAccounts(nextAccounts)
         setRoutingGroups(res.routingGroups || [])
         setModelsByProvider(res.modelsByProvider || {})
+        store.setKeysData(res, { expectedSeq: startMutationSeq })
+        if (!userToggledExpandedRef.current) {
+          if (!expandedInitializedRef.current) {
+            setExpandedProviders(
+              computeInitialExpandedProviders(
+                nextAccounts,
+                item?.allowedProviders || [],
+                item?.allowedAccounts || [],
+              ),
+            )
+            if (nextAccounts.length > 0) expandedInitializedRef.current = true
+          } else if (item?.allowedAccounts?.length) {
+            const selectedSet = new Set(item.allowedAccounts)
+            setExpandedProviders(prev => {
+              let changed = false
+              const next = new Set(prev)
+              for (const acc of nextAccounts) {
+                const providerKey = acc.provider || 'unknown'
+                if (selectedSet.has(acc.id) && !next.has(providerKey)) {
+                  next.add(providerKey)
+                  changed = true
+                }
+              }
+              return changed ? next : prev
+            })
+          }
+        }
       })
       .catch(() => {})
+      .finally(() => {
+        if (mountAbortRef.current === ac) mountAbortRef.current = null
+        if (seq === mountSeqRef.current && !ac.signal.aborted && serverIdentity() === identity) {
+          setOptionsLoading(false)
+        }
+      })
+    return () => {
+      mountSeqRef.current += 1
+      ac.abort()
+      if (mountAbortRef.current === ac) mountAbortRef.current = null
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  const providerFilteredAccounts = useMemo(
+    () =>
+      filterAccountsByProviders(
+        accounts,
+        allowedProviders,
+        allowedAccounts,
+      ),
+    [accounts, allowedAccounts, allowedProviders],
+  )
+
+  const accountGroups = useMemo(() => {
+    const q = accountKeyword.trim().toLowerCase()
+    const map = new Map<
+      string,
+      {
+        provider: string
+        label: string
+        items: KeyAccountOption[]
+      }
+    >()
+    for (const acc of providerFilteredAccounts) {
+      const providerKey = acc.provider || 'unknown'
+      const label = providerDisplayName(providerKey, acc.providerLabel)
+      if (q) {
+        const hay = `${acc.name || ''} ${acc.id} ${label} ${providerKey}`.toLowerCase()
+        if (!hay.includes(q)) continue
+      }
+      let group = map.get(providerKey)
+      if (!group) {
+        group = { provider: providerKey, label, items: [] }
+        map.set(providerKey, group)
+      }
+      group.items.push(acc)
+    }
+    return [...map.values()]
+  }, [providerFilteredAccounts, accountKeyword])
+
+  const allGroupsExpanded =
+    accountGroups.length > 0 && accountGroups.every(g => expandedProviders.has(g.provider))
+
+  const toggleAccountGroup = (provider: string) => {
+    userToggledExpandedRef.current = true
+    setExpandedProviders(prev => {
+      const next = new Set(prev)
+      if (next.has(provider)) next.delete(provider)
+      else next.add(provider)
+      return next
+    })
+  }
+
+  const toggleGroupAccounts = (groupAccountIds: string[]) => {
+    const allSelected = groupAccountIds.every(id => allowedAccounts.includes(id))
+    setAllowedAccounts(prev => {
+      if (allSelected) {
+        const drop = new Set(groupAccountIds)
+        return prev.filter(id => !drop.has(id))
+      }
+      const next = new Set(prev)
+      for (const id of groupAccountIds) next.add(id)
+      return [...next]
+    })
+  }
 
   const toggleProvider = (id: string) => {
     setAllowedProviders(prev =>
@@ -604,13 +787,31 @@ export function KeyEditorSheet({
 
   const handleResetUsage = async () => {
     if (!item?.id || busy || resetting) return
+    const identity = serverIdentity()
     setResetting(true)
     try {
       const updated = await resetKeyUsage(item.id)
+      if (serverIdentity() !== identity) return
+      invalidateMountFetch()
+      if (updated.providers) setProviders(updated.providers)
+      if (updated.accounts) {
+        setAccounts(updated.accounts)
+        if (!userToggledExpandedRef.current && !expandedInitializedRef.current && updated.accounts.length > 0) {
+          setExpandedProviders(
+            computeInitialExpandedProviders(
+              updated.accounts,
+              item.allowedProviders || [],
+              item.allowedAccounts || [],
+            ),
+          )
+          expandedInitializedRef.current = true
+        }
+      }
+      if (updated.routingGroups) setRoutingGroups(updated.routingGroups)
+      store.setKeysData(updated, { mutation: true })
       const latest = updated.keys?.find(k => k.id === item.id)
       if (latest) setCurrentItem(latest)
       store.toast('已清零 API Key 用量', 'success')
-      void store.refresh(true)
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '清零失败', 'danger')
     } finally {
@@ -639,10 +840,11 @@ export function KeyEditorSheet({
       store.toast(parsedUsage.error, 'danger')
       return
     }
+    const identity = serverIdentity()
     setBusy(true)
     try {
       if (isEdit && item?.id) {
-        await updateKey(item.id, {
+        const updated = await updateKey(item.id, {
           name: name.trim(),
           allowedProviders,
           allowedModels,
@@ -651,9 +853,12 @@ export function KeyEditorSheet({
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
         })
+        if (serverIdentity() !== identity) return
+        invalidateMountFetch()
+        store.setKeysData(updated, { mutation: true })
         store.toast('已更新 API Key', 'success')
       } else {
-        await createKey({
+        const created = await createKey({
           name: name.trim(),
           key: customKey.trim() || undefined,
           allowedProviders,
@@ -663,9 +868,11 @@ export function KeyEditorSheet({
           maxConcurrent: parsedConcurrent,
           usageLimit: parsedUsage.value,
         })
+        if (serverIdentity() !== identity) return
+        invalidateMountFetch()
+        store.setKeysData(created, { mutation: true })
         store.toast('已创建 API Key', 'success')
       }
-      void store.refresh(true)
       onClose()
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
@@ -797,10 +1004,25 @@ export function KeyEditorSheet({
         </CommonCard>
       ) : null}
 
-      {accounts.length > 0 || allowedAccounts.length > 0 ? (
+      {optionsLoading && accounts.length === 0 ? (
         <CommonCard>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: 13, fontWeight: 700 }}>指定账号</span>
+          <div className='fc-inline-loading' style={{ padding: '10px 0' }}>
+            <span className='fc-inline-spinner' aria-hidden='true' />
+            <span>正在加载账号与范围选项…</span>
+          </div>
+        </CommonCard>
+      ) : accounts.length > 0 || allowedAccounts.length > 0 ? (
+        <CommonCard>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 700 }}>账号</span>
+              {allowedAccounts.length > 0 ? (
+                <TonalChip tone='primary'>
+                  已选 {allowedAccounts.length}
+                </TonalChip>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {allowedAccounts.length > 0 ? (
               <button
                 type='button'
@@ -819,25 +1041,174 @@ export function KeyEditorSheet({
             ) : (
               <TonalChip tone='success'>不限</TonalChip>
             )}
+            </div>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {accounts
-              .filter(a => allowedProviders.length === 0 || allowedProviders.includes(a.provider) || allowedAccounts.includes(a.id))
-              .map(a => {
-                const active = allowedAccounts.includes(a.id)
-                const label = `${providerDisplayName(a.provider, a.providerLabel)} · ${a.name || a.id}`
+
+          {providerFilteredAccounts.length > 6 ? (
+            <SearchField
+              inSheet
+              value={accountKeyword}
+              onChange={setAccountKeyword}
+              placeholder='搜索账号名称或提供商…'
+            />
+          ) : null}
+
+          {accountGroups.length > 1 && !accountKeyword.trim() ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                fontSize: 12,
+                color: 'var(--fc-text-secondary)',
+              }}
+            >
+              <span>
+                共 {accountGroups.length} 个提供商 · {providerFilteredAccounts.length} 个账号
+              </span>
+              <button
+                type='button'
+                className='fc-btn is-sm is-pill'
+                onClick={() => {
+                  userToggledExpandedRef.current = true
+                  setExpandedProviders(
+                    allGroupsExpanded ? new Set() : new Set(accountGroups.map(g => g.provider)),
+                  )
+                }}
+              >
+                {allGroupsExpanded ? '全部折叠' : '全部展开'}
+              </button>
+            </div>
+          ) : null}
+
+          {accountGroups.length === 0 ? (
+            <div
+              style={{
+                textAlign: 'center',
+                padding: '12px 0',
+                fontSize: 12.5,
+                color: 'var(--fc-text-secondary)',
+              }}
+            >
+              没有匹配的账号
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {accountGroups.map(group => {
+                const isSingleGroup = accountGroups.length === 1
+                const isExpanded =
+                  Boolean(accountKeyword.trim()) ||
+                  isSingleGroup ||
+                  expandedProviders.has(group.provider)
+                const groupIds = group.items.map(a => a.id)
+                const selectedInGroup = groupIds.filter(id => allowedAccounts.includes(id)).length
+                const allInGroupSelected =
+                  groupIds.length > 0 && selectedInGroup === groupIds.length
+
                 return (
-                  <button
-                    key={a.id}
-                    type='button'
-                    className={`fc-btn is-sm is-pill ${active ? 'is-primary' : ''}`}
-                    onClick={() => toggleAccount(a.id)}
+                  <div
+                    key={group.provider}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                      borderRadius: 12,
+                      background: 'var(--fc-block)',
+                      padding: 8,
+                    }}
                   >
-                    {label}
-                  </button>
+                    <button
+                      type='button'
+                      className='fc-group-header-btn'
+                      style={{ background: 'transparent', padding: '4px 4px' }}
+                      aria-expanded={isExpanded}
+                      onClick={() => {
+                        if (!isSingleGroup) toggleAccountGroup(group.provider)
+                      }}
+                    >
+                      <span
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        <GlyphIcon
+                          name={isExpanded ? 'chevron-down' : 'chevron-right'}
+                          size={15}
+                        />
+                        <ProviderAvatar provider={group.provider} size={20} />
+                        <span
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 700,
+                            color: 'var(--fc-text)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {group.label}
+                        </span>
+                      </span>
+                      <span
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexShrink: 0,
+                        }}
+                      >
+                        {selectedInGroup > 0 ? (
+                          <TonalChip tone='primary'>
+                            已选 {selectedInGroup}
+                          </TonalChip>
+                        ) : null}
+                        <span style={{ fontSize: 12, color: 'var(--fc-text-tertiary)' }}>
+                          {group.items.length} 个
+                        </span>
+                      </span>
+                    </button>
+
+                    {isExpanded ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 2 }}>
+                        {group.items.length >= 2 ? (
+                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                            <button
+                              type='button'
+                              className='fc-btn is-sm is-pill'
+                              onClick={() => toggleGroupAccounts(groupIds)}
+                            >
+                              {allInGroupSelected ? '清空本组' : '全选本组'}
+                            </button>
+                          </div>
+                        ) : null}
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                          {group.items.map(a => {
+                            const active = allowedAccounts.includes(a.id)
+                            const activeClass = active ? 'is-primary' : ''
+                            return (
+                              <button
+                                key={a.id}
+                                type='button'
+                                className={`fc-btn is-sm is-pill ${activeClass}`}
+                                onClick={() => toggleAccount(a.id)}
+                              >
+                                {a.name || a.id}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
                 )
               })}
-          </div>
+            </div>
+          )}
         </CommonCard>
       ) : null}
 

@@ -21,6 +21,7 @@ use crate::server::logging;
 
 use super::cancellation::{self, CancelToken};
 use super::connections::ConnectionGuard;
+#[cfg(test)]
 use super::error_policy_finish::StickyContext;
 use super::payload::{send_body, ProviderContext, SendBody};
 use super::provider_loop::{
@@ -769,12 +770,7 @@ async fn execute_single_target_inner(
         ParallelGate::Live(response)
     };
 
-    let mut response_policy = frame_policy_of(adapter, &model);
-    if ctx.routing.group.is_some() {
-        response_policy.rewrite = Some(super::sse::ModelRewrite {
-            requested: model.clone(),
-        });
-    }
+    let mut response_policy = frame_policy_of(adapter, &model, &wire_model, ctx.routing.group.is_some());
     response_policy.native_tools = native_tools;
 
     let adapter_supports_refresh = adapter.supports_refresh();
