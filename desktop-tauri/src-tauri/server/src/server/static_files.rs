@@ -66,6 +66,11 @@ pub async fn serve(request: Request<Body>, ui_dir: PathBuf) -> AxumResponse {
     if is_api_path(&path) {
         return not_found(request).await;
     }
+    if path == "/" {
+        return public_home_response();
+    }
+    let request = rewrite_admin_request(request);
+    let path = request.uri().path().to_string();
     let if_none_match = extract_if_none_match(&request);
     let Some(file_path) = resolve_file(&ui_dir, &path) else {
         return not_found(request).await;
@@ -82,6 +87,11 @@ pub async fn serve_embedded(
     if is_api_path(&path) {
         return not_found(request).await;
     }
+    if path == "/" {
+        return public_home_response();
+    }
+    let request = rewrite_admin_request(request);
+    let path = request.uri().path().to_string();
     let if_none_match = extract_if_none_match(&request);
     let Some((key, etag)) = resolve_embedded_key(&*assets, &path) else {
         return not_found(request).await;
@@ -101,6 +111,39 @@ pub async fn serve_embedded(
     let mime = mime_of(key_path);
     let cache_control = cache_control_for(entrypoint);
     build_ok_response(body, cache_control, &mime, &etag)
+}
+
+const PUBLIC_HOME_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent2API 服务器网关</title>
+<style>html{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1115;color:#f5f7fb;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}.card{width:min(620px,calc(100% - 40px));padding:42px;border:1px solid #2a3040;border-radius:18px;background:#171b24;box-shadow:0 18px 60px #0006}h1{margin:0 0 12px;font-size:32px}p{margin:8px 0;color:#b8c0d4}.button{display:inline-block;margin-top:24px;padding:11px 18px;border-radius:10px;background:#6ea8fe;color:#09111f;text-decoration:none;font-weight:700}</style></head>
+<body><main class="card"><h1>Agent2API</h1><p>面向服务器部署的多提供商 AI 网关。</p><p>通过统一接口管理账号、模型、路由组和渠道状态。</p><a class="button" href="/shifufadmin">进入管理后台</a></main></body></html>"#;
+
+fn public_home_response() -> AxumResponse {
+    build_ok_response(
+        PUBLIC_HOME_HTML.as_bytes().to_vec(),
+        CACHE_CONTROL_ENTRYPOINT,
+        "text/html; charset=utf-8",
+        "W/\"agent2api-public-home-v1\"",
+    )
+}
+
+fn rewrite_admin_request(mut request: Request<Body>) -> Request<Body> {
+    let path = request.uri().path();
+    if path == "/shifufadmin" || path == "/shifufadmin/" {
+        let mut parts = request.uri().clone().into_parts();
+        let query = request
+            .uri()
+            .query()
+            .map(|value| format!("?{value}"))
+            .unwrap_or_default();
+        parts.path_and_query = Some(
+            format!("/index.html{query}")
+                .parse()
+                .expect("static admin path"),
+        );
+        *request.uri_mut() = axum::http::Uri::from_parts(parts).expect("static admin URI");
+    }
+    request
 }
 
 fn extract_if_none_match(request: &Request<Body>) -> Option<String> {
@@ -858,5 +901,42 @@ mod tests {
             assets,
         ).await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn root_is_public_home_and_shifufadmin_serves_panel() {
+        let dir = std::env::temp_dir().join(format!("a2a_admin_route_test_{}", std::process::id()));
+        let _guard = TempDirGuard(dir.clone());
+        write_fixture(&dir, "index.html", "<html><body>management panel</body></html>");
+
+        let home = serve(
+            Request::builder().uri("/").body(Body::empty()).unwrap(),
+            dir.clone(),
+        )
+        .await;
+        assert_eq!(home.status(), StatusCode::OK);
+        let home_html = read_text(home).await;
+        assert!(home_html.contains("Agent2API"));
+        assert!(home_html.contains("/shifufadmin"));
+        assert!(!home_html.contains("management panel"));
+
+        let admin = serve(
+            Request::builder().uri("/shifufadmin").body(Body::empty()).unwrap(),
+            dir,
+        )
+        .await;
+        assert_eq!(admin.status(), StatusCode::OK);
+        assert!(read_text(admin).await.contains("management panel"));
+
+        let admin_from_login = serve(
+            Request::builder()
+                .uri("/shifufadmin?from=login")
+                .body(Body::empty())
+                .unwrap(),
+            std::env::temp_dir().join(format!("a2a_admin_route_test_{}", std::process::id())),
+        )
+        .await;
+        assert_eq!(admin_from_login.status(), StatusCode::OK);
+        assert!(read_text(admin_from_login).await.contains("management panel"));
     }
 }

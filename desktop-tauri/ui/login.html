@@ -258,16 +258,17 @@
       // 不带这个标记的话，登录成功后的这一跳会被判成未登录、又弹回本页，
       // 本页再判「已登录」跳回 `/`，形成无限循环。
       // ── 登录成功后回哪一页 ──────────────────────────────────
-      // 手机端（`/m`）被踢回登录页时会带 `?next=/m`：它要回的是手机面板，
-      // 不是桌面面板。白名单校验，只认 `/` 与 `/m` 两个站内路径 ——
+      // 手机端（`/m`）或服务器管理端（`/shifufadmin`）被踢回登录页时会带 `next`，
+      // 登录后回到原入口。白名单校验只认站内管理入口 ——
       // 拿 `next` 做开放重定向是登录页最典型的漏洞，这里不给自己留口子。
       function postLoginTarget() {
         var next = '';
         try { next = new URLSearchParams(window.location.search).get('next') || ''; } catch (e) { /* 老浏览器 */ }
         if (next === '/m') return '/m?from=login';
+        if (next === '/shifufadmin') return '/shifufadmin?from=login';
         // 桌面壳内：回到应用自己的界面（tauri://localhost/index.html）
         if (desktop) return '/index.html';
-        return '/?from=login';
+        return '/shifufadmin?from=login';
       }
 
       // 已登录探测：先检查 OAuth 回调参数，再探桌面壳 / 会话。
@@ -539,6 +540,7 @@
           var startUrl = '/api/panel/oauth/start?provider=' + encodeURIComponent(provider)
             + '&origin=' + encodeURIComponent(window.location.origin);
           if (next === '/m') startUrl += '&next=%2Fm';
+          if (next === '/shifufadmin') startUrl += '&next=%2Fshifufadmin';
           window.location.href = startUrl;
           return;
         }

@@ -1569,7 +1569,8 @@ fn panel_boot_login_location(request: &Request) -> Option<&'static str> {
     // 所以这里放行后不会再有第二次顶层跳转。
     let path = request.uri().path();
     let is_mobile = path == "/m" || path == "/m.html";
-    if path != "/" && path != "/index.html" && !is_mobile {
+    let is_admin = path == "/shifufadmin" || path == "/shifufadmin/";
+    if path != "/" && path != "/index.html" && !is_mobile && !is_admin {
         return None;
     }
     // 只拦浏览器的页面导航：GET/HEAD。脚本化的探测（curl、健康检查）不在此列。
@@ -1597,7 +1598,13 @@ fn panel_boot_login_location(request: &Request) -> Option<&'static str> {
     // 302（不是 301）：浏览器不缓存这次判定 —— 登录之后同一个地址必须立刻能进面板。
     // 手机端带上 `next=/m`，登录页据此回到手机面板而不是桌面面板
     // （白名单校验在 login.html 的 postLoginTarget 里）。
-    Some(if is_mobile { "/login?next=%2Fm" } else { "/login" })
+    Some(if is_mobile {
+        "/login?next=%2Fm"
+    } else if is_admin {
+        "/login?next=%2Fshifufadmin"
+    } else {
+        "/login"
+    })
 }
 
 // The administrator record shares SQLite's connection with background writers.
