@@ -159,9 +159,11 @@ Launch at boot, automatic restart after a crash (`Restart=always`) and graceful 
 http://<server-ip>:3065/shifufadmin
 ```
 
-1. The first visit walks you through **registering the admin account** (it can also be preset with an environment variable, see below)
-2. Once logged in, create an API key on the "Gateway Keys" page
-3. Point your client's `base_url` at `http://<server-ip>:3065/v1` and use the key you just created as `api_key`
+1. Sign in with the administrator account if one exists. With a configured gateway key and no administrator, the default is a Key form that accepts a valid unrestricted key for browser access. With neither configured, the registration form appears.
+2. Once logged in, create a client API key on the "Gateway Keys" page or use an existing key
+3. Point your client's `base_url` at `http://<server-ip>:3065/v1` and use the selected gateway key as `api_key`
+
+While no administrator exists, including after a reset, use the registration link or open `/shifufadmin?setup=1` directly. The public `POST /api/panel/setup` endpoint keeps its existing registration checks and requires no prior gateway-key validation.
 
 > ⚠️ **`/v1/*` refuses service until a key exists** (fail-closed). That is deliberate: the server form binds `0.0.0.0`, and exposing upstream quota to the whole network without a key is not acceptable.
 
@@ -172,7 +174,7 @@ Both the administrator and the gateway key can be preset with environment variab
 | Variable | Description |
 | --- | --- |
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Preset the administrator (password in plain text, converted to bcrypt at startup); `AGENT2API_ADMIN_PASSWORD_HASH` takes a ready-made hash instead |
-| `AGENT2API_PROXY_API_KEY` | Preset one gateway key, skipping "create the first one in the panel" |
+| `AGENT2API_PROXY_API_KEY` | Preset a gateway key, skipping "create the first one in the panel". With no administrator, the Key sign-in form appears by default |
 | `AGENT2API_PROXY_HOME` | Data directory |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Paths to the PEM certificate chain and unencrypted private key. Set both to serve the gateway and panel over HTTPS on their existing ports. Leave both empty for HTTP. A missing half or a load error prevents startup. |
@@ -219,7 +221,7 @@ docker run -d --name agent2api --restart unless-stopped \
   ghcr.io/shifuf/agent2api:latest
 ```
 
-Open `http://<host>:3065/shifufadmin` in a browser — the first visit walks you through **registering the admin account**; log in and create an API key in the "Gateway Keys" page for your clients — `http://<host>:3065/v1` is the OpenAI-compatible endpoint (it refuses to forward until the first key exists). All state (SQLite database / config / logs) lives in the `./data` volume.
+Open `http://<host>:3065/shifufadmin` and follow the administrator, Key or registration mode described above. Once signed in, manage client keys on the "Gateway Keys" page. `http://<host>:3065/v1` is the OpenAI-compatible endpoint (it refuses to forward until the first key exists). All state (SQLite database / config / logs) lives in the `./data` volume.
 
 Compose users (images are published for amd64 and arm64):
 
@@ -239,7 +241,7 @@ Environment variables (all optional):
 
 | Variable | Description |
 | --- | --- |
-| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Preset the admin account & password (password in plain text, hashed automatically at startup). Leave unset to register in the panel |
+| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Preset the admin account and password (password in plain text, hashed at startup). With no administrator, use the registration link or `/shifufadmin?setup=1` |
 | `AGENT2API_PANEL_PORT` | Serve the panel (UI + `/api/*`) on its own port; map only the main port publicly to keep the management plane internal (bind the panel port as `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Listen address (default `0.0.0.0`) / port (default `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Paths to the PEM certificate chain and unencrypted private key. Set both to serve the gateway and panel over HTTPS on their existing ports. Leave both empty for HTTP. A missing half or a load error prevents startup. |
@@ -469,7 +471,7 @@ Both require a restart to take effect.
 
 On desktop, that is the address shown in the settings pane above (for example `192.168.1.23`) — replace the trailing `/v1` with `/m`. For Docker / server use the host machine's LAN IP and the mapped port.
 
-The first visit redirects to the login page; sign in with the panel administrator and it returns you to the mobile UI automatically. If no administrator exists yet, the login page asks you to create one.
+Without a session, you are redirected to `/shifufadmin?next=%2Fm` and return to the mobile UI after signing in. Use the password if an administrator exists. With a configured key and no administrator, the default Key form accepts a valid unrestricted key. With neither, the registration form appears. To create an administrator, use the registration link or `/shifufadmin?setup=1&next=%2Fm`.
 
 ### Install the APK (Android)
 

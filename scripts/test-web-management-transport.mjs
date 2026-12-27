@@ -3,13 +3,14 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 
 const source = await readFile(new URL('../desktop-tauri/src-tauri/server/src/web_shim.rs', import.meta.url), 'utf8')
-const start = source.indexOf('  async function httpCall(')
+const start = source.indexOf('  function emitNetworkStatus(')
 const end = source.indexOf('\n  function call(', start)
 assert.ok(start >= 0 && end > start)
 const context = vm.createContext({
-  Error, URL, currentFlow: null, managementGeneration: 1, apiKey: '',
+  Error, URL, currentFlow: null, managementGeneration: 1, apiKey: '', desktop: null,
   window: { location: { href: 'https://panel.example.test/' } },
   ensureFreshSession: async () => {}, storedPanelToken: () => '', asError: value => new Error(String(value)),
+  emitNetworkStatus: () => {}, clearPanelAuth: () => {},
 })
 vm.runInContext(source.slice(start, end), context)
 for (const text of ['', '<html><title>524 A timeout occurred</title></html>']) {
@@ -24,5 +25,38 @@ for (const text of ['', '<html><title>524 A timeout occurred</title></html>']) {
   })
 }
 context.fetch = async () => ({ status: 502, text: async () => '' })
-await assert.rejects(context.httpCall('GET', '/api/logs', null), /网关或中转返回了空响应.*HTTP 502.*\/api\/logs/)
-console.log('PASS: empty/HTML 524 identifies intermediary timeout and management path; empty 502 retains status')
+await assert.rejects(context.httpCall('GET', '/api/logs', null), /网关服务暂不可用（HTTP 502）/)
+console.log('PASS: empty/HTML 524 is identified as an intermediary timeout and empty 502 retains its HTTP status')
+
+const keyStart = source.indexOf('  function storeKey(')
+const keyEnd = source.indexOf('\n  // ── 面板双令牌', keyStart)
+const logoutStart = source.indexOf('    panelLogout: async function () {')
+const logoutEnd = source.indexOf('\n    },', logoutStart)
+assert.ok(keyStart >= 0 && keyEnd > keyStart && logoutStart >= 0 && logoutEnd > logoutStart)
+const stored = new Map([['agent2api.webKey', 'fixture-management-key']])
+const calls = []
+let tokensCleared = false
+const logoutContext = vm.createContext({
+  apiKey: 'fixture-management-key',
+  KEY_STORAGE: 'agent2api.webKey',
+  localStorage: {
+    setItem: (name, value) => stored.set(name, value),
+    removeItem: name => stored.delete(name),
+  },
+  notifyManagementSessionChanged: () => {},
+  clearPanelAuth: () => { tokensCleared = true },
+  call: async (method, path) => { calls.push([method, path]); throw new Error('fixture logout failed') },
+})
+vm.runInContext(source.slice(keyStart, keyEnd), logoutContext)
+vm.runInContext('var panel = ({' + source.slice(logoutStart, logoutEnd) + '\n    }});', logoutContext)
+await assert.rejects(logoutContext.panel.panelLogout(), /fixture logout failed/)
+assert.equal(stored.get('agent2api.webKey'), 'fixture-management-key')
+assert.equal(logoutContext.apiKey, 'fixture-management-key')
+assert.equal(tokensCleared, false)
+logoutContext.call = async (method, path) => { calls.push([method, path]) }
+await logoutContext.panel.panelLogout()
+assert.deepEqual(calls, [['POST', '/api/panel/logout'], ['POST', '/api/panel/logout']])
+assert.equal(stored.has('agent2api.webKey'), false)
+assert.equal(logoutContext.apiKey, '')
+assert.equal(tokensCleared, true)
+console.log('PASS: successful explicit logout clears browser management Key and tokens; failed logout preserves credentials')

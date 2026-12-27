@@ -65,9 +65,9 @@ fn is_api_path(path: &str) -> bool {
 async fn panel_page(uri: &Uri, headers: &HeaderMap) -> Result<&'static str, AxumResponse> {
     let mobile = uri.path() != "/shifufadmin";
     let query = uri.query().unwrap_or_default();
-    // OAuth 回调可能已设置 Cookie，仍需由登录页消费一次性票据或显示错误。
+    // 显式注册和 OAuth 回调都需要登录页，优先于会话及免认证的管理页直出。
     if !mobile && query.split('&').any(|pair| {
-        pair.starts_with("oauth_ticket=") || pair.starts_with("oauth_error=")
+        pair == "setup=1" || pair.starts_with("oauth_ticket=") || pair.starts_with("oauth_error=")
     }) {
         return Ok("/login.html");
     }
@@ -1010,6 +1010,69 @@ mod tests {
         .await;
         assert_eq!(admin_from_login.status(), StatusCode::OK);
         assert!(read_text(admin_from_login).await.contains("management panel"));
+    }
+
+    #[test]
+    fn explicit_setup_works_in_an_unregistered_no_key_deployment() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::explicit_setup_works_in_an_unregistered_no_key_deployment"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    use crate::server::{access, config};
+
+                    let database = crate::server::db::Db::open(
+                        &crate::test_support::config_dir().join("agent2api.db"),
+                    ).unwrap();
+                    config::init(Some(database));
+                    assert!(config::replace_api_keys(serde_json::json!([])));
+                    access::set_panel_gate(false);
+                    assert!(!access::admin_registered());
+                    assert!(config::current().active_api_keys().is_empty());
+
+                    let directory = tempfile::tempdir().unwrap();
+                    write_fixture(directory.path(), "index.html", "management-fixture");
+                    write_fixture(directory.path(), "login.html", "registration-fixture");
+                    let assets: Arc<dyn EmbeddedUiAssets> = Arc::new(MockEmbeddedAssets(HashMap::from([
+                        ("/index.html", ("index-etag", b"management-fixture".as_slice())),
+                        ("/login.html", ("login-etag", b"registration-fixture".as_slice())),
+                    ])));
+                    let session = access::IssuedSession::new_session();
+                    let cookie = session.session_cookie.split(';').next().unwrap();
+                    for (dir, embedded) in [
+                        (Some(directory.path().to_path_buf()), None),
+                        (None, Some(assets)),
+                    ] {
+                        let response = serve(
+                            Request::builder().uri("/shifufadmin").body(Body::empty()).unwrap(),
+                            dir.clone(), embedded.clone(),
+                        ).await;
+                        assert_eq!(response.status(), StatusCode::OK);
+                        assert!(read_text(response).await.contains("management-fixture"));
+                        for path in [
+                            "/shifufadmin?setup=1",
+                            "/shifufadmin?setup=1&from=login",
+                            "/shifufadmin?next=%2Fm&setup=1",
+                        ] {
+                            for method in [Method::GET, Method::HEAD] {
+                                let response = serve(
+                                    Request::builder().method(method.clone()).uri(path)
+                                        .header(header::COOKIE, cookie).body(Body::empty()).unwrap(),
+                                    dir.clone(), embedded.clone(),
+                                ).await;
+                                assert_eq!(response.status(), StatusCode::OK);
+                                assert_eq!(response.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
+                                let body = read_text(response).await;
+                                if method == Method::HEAD {
+                                    assert!(body.is_empty());
+                                } else {
+                                    assert!(body.contains("registration-fixture"));
+                                }
+                            }
+                        }
+                    }
+                });
+            },
+        );
     }
 
     #[test]

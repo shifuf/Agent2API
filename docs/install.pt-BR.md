@@ -159,9 +159,11 @@ Início no boot, reinício automático após travamento (`Restart=always`) e des
 http://<IP do servidor>:3065/shifufadmin
 ```
 
-1. A primeira visita guia o **cadastro do administrador** (também pode ser predefinido por variável de ambiente, veja abaixo)
-2. Depois de entrar, crie uma API key na página "Gateway Keys"
-3. Aponte o `base_url` do cliente para `http://<IP do servidor>:3065/v1` e use a chave criada como `api_key`
+1. Se já houver administrador, entre com a conta e a senha. Se não houver administrador e uma chave de gateway estiver configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões no navegador. Se nenhum dos dois estiver configurado, aparece o formulário de cadastro.
+2. Depois de entrar, crie uma API key para o cliente na página "Gateway Keys" ou use uma chave existente
+3. Aponte o `base_url` do cliente para `http://<IP do servidor>:3065/v1` e use a chave de gateway escolhida como `api_key`
+
+Enquanto não houver administrador, inclusive após uma redefinição, use o link de cadastro ou abra `/shifufadmin?setup=1` diretamente. O endpoint público `POST /api/panel/setup` mantém as verificações de cadastro existentes e dispensa a validação prévia da chave de gateway.
 
 > ⚠️ **`/v1/*` recusa o serviço enquanto não existir uma chave** (fail-closed). Isso é proposital: a forma servidor escuta em `0.0.0.0`, e expor a cota do upstream para a rede inteira sem chave não é aceitável.
 
@@ -172,7 +174,7 @@ Tanto o administrador quanto a chave de gateway podem ser predefinidos por vari�
 | Variável | Descrição |
 | --- | --- |
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Predefine o administrador (senha em texto puro, convertida para bcrypt na inicialização); `AGENT2API_ADMIN_PASSWORD_HASH` aceita um hash pronto |
-| `AGENT2API_PROXY_API_KEY` | Predefine uma chave de gateway e dispensa "criar a primeira no painel" |
+| `AGENT2API_PROXY_API_KEY` | Predefine uma chave de gateway e dispensa "criar a primeira no painel". Sem administrador, mostra por padrão o formulário de login por chave |
 | `AGENT2API_PROXY_HOME` | Diretório de dados |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
@@ -219,7 +221,7 @@ docker run -d --name agent2api --restart unless-stopped \
   ghcr.io/shifuf/agent2api:latest
 ```
 
-Abra `http://<host>:3065/shifufadmin` no navegador: a primeira visita guia o **cadastro do administrador**; depois de entrar, crie uma API key na página "Gateway Keys" para os clientes — `http://<host>:3065/v1` é o endpoint compatível com OpenAI (sem nenhuma chave ele recusa o encaminhamento). Todo o estado (banco SQLite / configuração / logs) fica em um único volume `./data`.
+Abra `http://<host>:3065/shifufadmin` e siga o modo de administrador, chave ou cadastro descrito acima. Após entrar, gerencie as chaves dos clientes na página "Gateway Keys". `http://<host>:3065/v1` é o endpoint compatível com OpenAI (sem nenhuma chave ele recusa o encaminhamento). Todo o estado (banco SQLite / configuração / logs) fica em um único volume `./data`.
 
 Para quem usa compose (há imagens amd64 e arm64):
 
@@ -239,7 +241,7 @@ Variáveis de ambiente (todas opcionais):
 
 | Variável | Descrição |
 | --- | --- |
-| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Predefine o administrador e a senha (a senha vai em texto puro e é transformada em hash na inicialização). Sem isso, use o cadastro no painel |
+| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | Predefine o administrador e a senha (em texto puro, convertida em hash na inicialização). Sem administrador, use o link de cadastro ou `/shifufadmin?setup=1` |
 | `AGENT2API_PANEL_PORT` | Painel em porta separada: ao definir, o painel (interface + `/api/*`) escuta só nessa porta e basta mapear a porta principal publicamente para manter o plano de gerenciamento interno (vincule a porta do painel ao loopback, como `127.0.0.1:3066:3066`) |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | Endereço de escuta (padrão `0.0.0.0`) / porta (padrão `3065`) |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | Caminhos da cadeia de certificados PEM e da chave privada sem senha. Defina ambos para usar HTTPS no gateway e no painel sem mudar as portas. Deixe ambos vazios para usar HTTP. Se faltar um ou a leitura falhar, o servidor não inicia. |
@@ -469,7 +471,7 @@ Ambas exigem reinício para valer.
 
 No desktop, é o endereço mostrado no painel de configurações acima (por exemplo `192.168.1.23`) — troque o `/v1` final por `/m`. Para Docker / servidor use o IP da rede local do host e a porta mapeada.
 
-A primeira visita redireciona para a página de login; entre com o administrador do painel e ela volta automaticamente para a interface móvel. Se ainda não houver administrador, a página de login pede para criar um.
+Sem uma sessão, você será redirecionado para `/shifufadmin?next=%2Fm` e voltará à interface móvel após entrar. Se houver administrador, use a senha. Sem administrador e com uma chave configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões. Sem ambos, aparece o formulário de cadastro. Para criar um administrador, use o link de cadastro ou `/shifufadmin?setup=1&next=%2Fm`.
 
 ### Instalar o APK (Android)
 

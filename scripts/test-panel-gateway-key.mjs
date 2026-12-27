@@ -13,6 +13,7 @@ import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 
 const executable = resolve(process.argv[2])
 const split = process.argv.includes('--split')
+const allowNoKey = process.argv.includes('--allow-no-key')
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright')
 const reservations = Array.from({ length: split ? 2 : 1 }, () => createServer().listen(0, '127.0.0.1'))
 await Promise.all(reservations.map(reservation => once(reservation, 'listening')))
@@ -40,8 +41,12 @@ const env = {
   AGENT2API_SELF_UPDATE: '0',
   AGENT2API_WINDOWS_UPDATE: '0',
 }
-for (const name of ['AGENT2API_PANEL_PORT', 'AGENT2API_ALLOW_NO_KEY', 'AGENT2API_ADMIN_USER', 'AGENT2API_ADMIN_PASSWORD', 'AGENT2API_ADMIN_PASSWORD_HASH']) delete env[name]
+for (const name of ['AGENT2API_PANEL_PORT', 'AGENT2API_ALLOW_NO_KEY', 'WORKBUDDY_PROXY_API_KEY', 'AGENT2API_ADMIN_USER', 'AGENT2API_ADMIN_PASSWORD', 'AGENT2API_ADMIN_PASSWORD_HASH']) delete env[name]
 if (split) env.AGENT2API_PANEL_PORT = String(panelPort)
+if (allowNoKey) {
+  delete env.AGENT2API_PROXY_API_KEY
+  env.AGENT2API_ALLOW_NO_KEY = '1'
+}
 
 let server, exited, browser
 async function startGateway() {
@@ -107,20 +112,21 @@ async function resetAdmin() {
   }
 }
 
-try {
-  await startGateway()
-  if (split) {
-    assert.equal((await fetch(gateway + '/v1/models')).status, 200)
-    for (const path of ['/shifufadmin', '/m', '/api/panel/key/verify']) {
-      const response = await fetch(gateway + path, { headers: gatewayHeader, redirect: 'manual' })
-      assert.equal(response.status, 404, `${path} must be absent from the gateway port`)
-    }
-    assert.equal((await fetch(base + '/v1/models', { redirect: 'manual' })).status, 404)
-  }
-  browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE })
-  const context = await browser.newContext()
-  await completeFixtureOnboarding(context, base)
-  const page = await context.newPage()
+async function checkPublicSetup(page) {
+  const status = await fetch(base + '/api/panel/status')
+  const { registered, keyLoginRequired } = (await status.json()).data
+  assert.equal(registered, false)
+  assert.equal(keyLoginRequired, false)
+  await page.goto(admin)
+  await page.locator('.nav-item[data-page="settings"]').waitFor()
+  await page.goto(admin + '?setup=1')
+  await register(page)
+  assert.equal((await fetch(base + '/api/session')).status, 401)
+  console.log(`PASS ${split ? 'split' : 'combined'} ports: explicit setup and administrator registration with AGENT2API_ALLOW_NO_KEY=1`)
+}
+
+async function checkGatewayKey(page) {
+  const context = page.context()
   const keyForm = page.locator('#gateway-key-form')
 
   assert.equal((await page.goto(base + '/')).status(), 200)
@@ -154,6 +160,22 @@ try {
   await page.reload()
   await page.locator('.nav-item[data-page="settings"]').waitFor()
 
+  assert.equal(await page.evaluate(() => localStorage.getItem('agent2api.webKey')), gatewayKey)
+  await page.locator('.nav-item[data-page="settings"]').click()
+  await page.locator('#settings-nav [data-cat="account"]').click()
+  const logout = page.waitForResponse(response => response.url() === base + '/api/panel/logout' && response.request().method() === 'POST')
+  await page.locator('#btn-panel-logout').click()
+  assert.equal((await logout).status(), 200)
+  await keyForm.waitFor()
+  assert.equal(page.url(), admin)
+  assert.equal(await page.evaluate(() => localStorage.getItem('agent2api.webKey')), null)
+  await page.reload()
+  await keyForm.waitFor()
+  assert.equal(await page.locator('.nav-item[data-page="settings"]').count(), 0)
+  assert.equal(await page.locator('#gateway-key').inputValue(), '')
+  assert.equal((await submitKey(page, gatewayKey)).status(), 200)
+  await page.locator('.nav-item[data-page="settings"]').waitFor()
+
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
   const mobilePage = await mobile.newPage()
   await mobilePage.goto(base + '/m')
@@ -182,7 +204,25 @@ try {
   await startGateway()
   await page.goto(admin + '?setup=1')
   await register(page)
-  console.log(`PASS ${split ? 'split' : 'combined'} ports: public home, missing/invalid/restricted Keys, valid Key sign-in and reload, mobile redirect, administrator registration and reset with a retained Key`)
+  console.log(`PASS ${split ? 'split' : 'combined'} ports: public home, missing/invalid/restricted Keys, Key sign-in, logout, reload and sign-in again, mobile redirect, administrator registration and reset with a retained Key`)
+}
+
+try {
+  await startGateway()
+  if (split) {
+    assert.equal((await fetch(gateway + '/v1/models')).status, 200)
+    for (const path of ['/shifufadmin', '/m', '/api/panel/key/verify']) {
+      const response = await fetch(gateway + path, { headers: gatewayHeader, redirect: 'manual' })
+      assert.equal(response.status, 404, `${path} must be absent from the gateway port`)
+    }
+    assert.equal((await fetch(base + '/v1/models', { redirect: 'manual' })).status, 404)
+  }
+  browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE })
+  const context = await browser.newContext()
+  await completeFixtureOnboarding(context, base)
+  const page = await context.newPage()
+  if (allowNoKey) await checkPublicSetup(page)
+  else await checkGatewayKey(page)
 } finally {
   await browser?.close()
   await stopGateway()

@@ -166,9 +166,11 @@ journalctl -u agent2api -f
 http://<服务器IP>:3065/shifufadmin
 ```
 
-1. 首次进入会引导**注册管理员账号**（也可以用环境变量预置，见下）
-2. 登录后在「网关 Key」页创建一把 API Key
-3. 客户端 `base_url` 填 `http://<服务器IP>:3065/v1`，`api_key` 填刚建的那把
+1. 已有管理员时用账号密码登录。尚无管理员但已配置网关 Key 时，默认显示 Key 表单，浏览器接受有效且无权限限制的 Key。管理员与 Key 均未配置时显示注册表单。
+2. 登录后在「网关 Key」页创建客户端所需的 API Key，或使用已配置的 Key
+3. 客户端 `base_url` 填 `http://<服务器IP>:3065/v1`，`api_key` 填选用的网关 Key
+
+管理员尚未创建时，包括重置管理员后，可点击注册链接或直接打开 `/shifufadmin?setup=1` 进入注册表单。公开的 `POST /api/panel/setup` 继续按原有注册规则处理，无需先验证网关 Key。
 
 > ⚠️ **建 Key 之前 `/v1/*` 会拒绝服务**（fail-closed）。这是刻意的：服务端形态
 > 绑 `0.0.0.0`，没配 Key 就把上游额度对全网开放是不可接受的。
@@ -180,7 +182,7 @@ http://<服务器IP>:3065/shifufadmin
 | 变量 | 说明 |
 | --- | --- |
 | `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 预置管理员（密码明文填，启动时自动转 bcrypt）；也可用 `AGENT2API_ADMIN_PASSWORD_HASH` 直接给哈希 |
-| `AGENT2API_PROXY_API_KEY` | 预置一把网关 Key，跳过「面板里建第一把」 |
+| `AGENT2API_PROXY_API_KEY` | 预置一把网关 Key，跳过「面板里建第一把」。尚无管理员时默认显示 Key 登录表单 |
 | `AGENT2API_PROXY_HOME` | 数据目录 |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
@@ -231,7 +233,7 @@ docker run -d --name agent2api --restart unless-stopped \
   ghcr.io/shifuf/agent2api:latest
 ```
 
-浏览器打开 `http://<主机>:3065/shifufadmin`，首次进入会引导**注册管理员账号**；登录后在「网关 Key」页建一把 API Key 给客户端用 —— `http://<主机>:3065/v1` 即 OpenAI 兼容端点（未建 Key 前拒绝转发）。状态（SQLite 库 / 配置 / 日志）都在 `./data` 一个卷里。
+浏览器打开 `http://<主机>:3065/shifufadmin`，按上文的管理员、Key 或注册模式进入。登录后在「网关 Key」页管理客户端 Key。`http://<主机>:3065/v1` 是 OpenAI 兼容端点（未建 Key 前拒绝转发）。状态（SQLite 库 / 配置 / 日志）都在 `./data` 一个卷里。
 
 compose 用户（amd64 / arm64 都有镜像）：
 
@@ -251,7 +253,7 @@ services:
 
 | 变量 | 说明 |
 | --- | --- |
-| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 预置管理员账号密码（密码明文填，启动时自动转哈希）；不填走面板注册 |
+| `AGENT2API_ADMIN_USER` + `AGENT2API_ADMIN_PASSWORD` | 预置管理员账号密码（密码明文填，启动时自动转哈希）。尚无管理员时可经注册链接或 `/shifufadmin?setup=1` 注册 |
 | `AGENT2API_PANEL_PORT` | 面板分端口：设后面板（界面 + `/api/*`）单独监听该端口，公网只映射主端口即可把管理面留在内网（面板端口绑回环，写 `127.0.0.1:3066:3066`） |
 | `AGENT2API_HOST` / `AGENT2API_PROXY_PORT` | 监听地址（默认 `0.0.0.0`）/ 端口（默认 `3065`） |
 | `AGENT2API_TLS_CERT` / `AGENT2API_TLS_KEY` | PEM 证书链和未加密私钥路径。同时设置后网关和面板都用 HTTPS，端口不变。两项均留空时仍用 HTTP，缺一项或加载失败时拒绝启动。 |
@@ -481,7 +483,7 @@ location = /api/panel/events {
 
 桌面端就是上一步界面给出的那个地址（形如 `192.168.1.23`），把端口后面的 `/v1` 换成 `/m`。Docker / 服务端用宿主机的局域网 IP 与映射出去的端口。
 
-首次打开会跳到登录页，用面板管理员账号登录后自动回到手机端。没注册过管理员时，登录页会先让你创建一个。
+未登录时会跳到 `/shifufadmin?next=%2Fm`，登录后自动回到手机端。已有管理员时用密码登录。尚无管理员但已配置 Key 时默认显示 Key 表单，接受有效且无权限限制的 Key，二者均无时显示注册表单。需要创建管理员时可点击注册链接，也可打开 `/shifufadmin?setup=1&next=%2Fm`。
 
 ### 安装 APK（Android）
 

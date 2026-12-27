@@ -2694,7 +2694,8 @@ pub fn shim_js() -> &'static str {
     // ── 面板登录（headless 托管面板才有「登录面板」的概念）──
     panelLogout: async function () {
       await call('POST', '/api/panel/logout', {});
-      // 服务端已撤销会话链；本地保管的双令牌一并清掉。
+      // 主动退出成功后清掉本浏览器的管理凭证，避免 Key-only 模式自动重新登录。
+      storeKey('');
       clearPanelAuth();
     },
 
