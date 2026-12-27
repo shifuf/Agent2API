@@ -225,7 +225,7 @@ fn spawn_prepared(prepared: packages::PreparedPack) -> Result<(Operation, tokio:
     let guard = claim_operation(&id, InstallPolicy::Manual)?;
     let operation = Operation {
         id: id.clone(), operation_id: operation_id(), action: "install".to_string(), stage: "waiting".to_string(), active: true,
-        version: prepared.record(&super::PackRegistry::load()).version,
+        version: prepared.version().to_owned(),
         updated_at: logging::now_ms(), ..Default::default()
     };
     tasks().lock().map_err(|_| "插件任务状态不可用".to_string())?.insert(id.clone(), operation.clone());

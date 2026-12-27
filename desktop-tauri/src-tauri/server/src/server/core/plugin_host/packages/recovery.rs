@@ -28,6 +28,8 @@ struct Journal {
     version: String,
     sha256: String,
     previous: Option<InstalledPack>,
+    #[serde(default)]
+    target: Option<InstalledPack>,
     ordinal: usize,
     target_existed: bool,
     backup: String,
@@ -75,13 +77,14 @@ impl PendingInstall {
             if journal.phase == Phase::Pending {
                 return Err("该插件有尚未恢复的安装事务，请重启网关完成恢复后重试".into());
             }
-            cleanup_committed(&paths).map_err(|error| format!("上次安装已提交，清理旧备份后才能再次安装：{error}"))?;
+            cleanup_committed(&journal, &paths).map_err(|error| format!("上次安装已提交，清理旧备份后才能再次安装：{error}"))?;
         }
         let ordinal = registry.packs.iter().position(|pack| pack.id == record.id).unwrap_or(registry.packs.len());
         let staging = staging.file_name().and_then(|name| name.to_str()).ok_or("插件暂存目录无效")?;
         let mut journal = Journal {
-            schema: 1, phase: Phase::Pending, id: record.id.clone(), version: record.version.clone(),
+            schema: 2, phase: Phase::Pending, id: record.id.clone(), version: record.version.clone(),
             sha256: record.sha256.clone(), previous: registry.packs.get(ordinal).cloned(), ordinal,
+            target: Some(record.clone()),
             target_existed: false, staging: staging.to_owned(),
             backup: format!(".previous-{}-{}", crate::server::logging::now_ms(), super::SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
         };
@@ -111,12 +114,18 @@ impl PendingInstall {
     }
 
     pub(super) fn mark_committed(&mut self) -> Result<(), String> {
+        let registry = checked_registry(&self.journal)?;
+        let target = self.journal.target.as_ref().ok_or("安装日志缺少完整目标登记，未提交事务")?;
+        let current = registry.packs.iter().find(|pack| pack.id == self.journal.id);
+        if !same_record(current, Some(target))? {
+            return Err("当前插件登记与本次安装的完整目标不同，未提交事务并保留现场".into());
+        }
         self.journal.phase = Phase::Committed;
         // 若 rename 后的目录同步报错，磁盘可能已经是 committed。调用方必须按磁盘阶段恢复。
         self.journal.save(&self.paths.journal, false)
     }
 
-    pub(super) fn cleanup(self) -> Result<(), String> { cleanup_committed(&self.paths) }
+    pub(super) fn cleanup(self) -> Result<(), String> { cleanup_committed(&self.journal, &self.paths) }
 
     pub(super) fn version_dir(&self) -> &Path { &self.paths.version }
 
@@ -127,7 +136,7 @@ impl PendingInstall {
 
 impl Journal {
     fn paths(&self, root: &Path) -> Result<Paths, String> {
-        if self.schema != 1 || !valid_id(&self.id) || !valid_version(&self.version)
+        if !matches!(self.schema, 1 | 2) || !valid_id(&self.id) || !valid_version(&self.version)
             || self.sha256.len() != 64 || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
             || !numbered_name(&self.backup, ".previous-", 2) || !numbered_name(&self.staging, "pack-", 3)
             || self.ordinal > 65536
@@ -137,6 +146,13 @@ impl Journal {
                 return Err("插件安装恢复日志的原登记无效，已保留现场".into());
             }
             super::provenance::validate_entry_path(&previous.entry)?;
+        }
+        match (self.schema, self.target.as_ref()) {
+            (1, None) => {}
+            (2, Some(target)) if target.id == self.id && target.version == self.version && target.sha256 == self.sha256 => {
+                super::provenance::validate_entry_path(&target.entry)?;
+            }
+            _ => return Err("插件安装恢复日志的目标登记无效，已保留现场".into()),
         }
         let pack = root.join(&self.id);
         let paths = Paths {
@@ -237,12 +253,46 @@ fn restore_files(journal: &Journal, paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn restore_registry(journal: &Journal) -> Result<(), String> {
+fn checked_registry(journal: &Journal) -> Result<PackRegistry, String> {
     let path = install::registry_path();
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        if !metadata.is_file() || metadata.file_type().is_symlink() { return Err("插件登记不是普通文件，已拒绝覆盖".into()); }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+            return Err("插件登记不是普通文件，已拒绝恢复并保留现场".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("读取插件登记失败，已保留现场：{error}")),
     }
-    let mut registry = PackRegistry::load_checked()?;
+    let registry = PackRegistry::load_checked()?;
+    let mut records = registry.packs.iter().filter(|pack| pack.id == journal.id);
+    let current = records.next();
+    if records.next().is_some() { return Err("同一插件有重复登记，已拒绝恢复并保留现场".into()); }
+    let target_matches = match journal.target.as_ref() {
+        Some(target) => same_record(current, Some(target))?,
+        None => false,
+    };
+    if target_matches { return Ok(registry); }
+    if journal.phase == Phase::Pending && same_record(current, journal.previous.as_ref())? { return Ok(registry); }
+    // schema 1 只记录了新版本与归档 SHA，无法证明整个登记仍属于本次安装。
+    // pending 且旧登记相同时仍可恢复；候选或 committed 状态不完整时保留现场。
+    if journal.schema == 1 {
+        return Err("旧格式插件安装日志缺少完整目标登记，无法确认当前登记属于可恢复阶段；已保留现场，请核对登记与备份后恢复".into());
+    }
+    if journal.phase == Phase::Committed {
+        return Err("已提交插件日志的当前登记与完整安装目标不同；已拒绝清理并保留现场".into());
+    }
+    Err("插件登记已被后续变更，既非原登记也非本次安装目标；已拒绝恢复并保留现场".into())
+}
+
+fn same_record(left: Option<&InstalledPack>, right: Option<&InstalledPack>) -> Result<bool, String> {
+    let left = serde_json::to_value(left).map_err(|error| format!("比较插件登记失败：{error}"))?;
+    let right = serde_json::to_value(right).map_err(|error| format!("比较插件登记失败：{error}"))?;
+    Ok(left == right)
+}
+
+fn restore_registry(journal: &Journal) -> Result<(), String> {
+    // 再读一次以保留文件恢复期间其他插件的登记变更，并复核目标身份。
+    let mut registry = checked_registry(journal)?;
     let ordinal = registry.packs.iter().position(|pack| pack.id == journal.id).unwrap_or(journal.ordinal);
     registry.packs.retain(|pack| pack.id != journal.id);
     if let Some(previous) = &journal.previous {
@@ -256,7 +306,8 @@ fn remove_journal(paths: &Paths) -> Result<(), String> {
     sync_directory(&paths.root)
 }
 
-fn cleanup_committed(paths: &Paths) -> Result<(), String> {
+fn cleanup_committed(journal: &Journal, paths: &Paths) -> Result<(), String> {
+    checked_registry(journal)?;
     remove_directory(&paths.backup, &paths.root)?;
     remove_directory(&paths.staging, &paths.root)?;
     remove_journal(paths)
@@ -264,12 +315,14 @@ fn cleanup_committed(paths: &Paths) -> Result<(), String> {
 
 fn recover_file(root: &Path, path: &Path) -> Result<(), String> {
     let (journal, paths) = read_journal(root, path)?;
+    // 任何目录变更前先确认登记可读且仍属于本事务，过期日志不能回滚后来的同 ID 安装。
+    checked_registry(&journal)?;
     // 包 JSON、摘要和日志都不能恢复进程内可信见证。
     super::provenance::begin_change(&journal.id);
     if journal.phase == Phase::Committed {
         // 上次提交可能在目录 sync 时返回错误；先补同步，再安全清理备份。
         sync_directory(&paths.root)?;
-        return cleanup_committed(&paths);
+        return cleanup_committed(&journal, &paths);
     }
     restore_files(&journal, &paths)?;
     restore_registry(&journal)?;

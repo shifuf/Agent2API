@@ -145,8 +145,8 @@ pub(super) fn configure_scripts(registry: &super::script::storage::Registry) {
     state().lock().unwrap_or_else(|error| error.into_inner()).error = None;
 }
 
-pub(super) fn initialize() {
-    configure_packs(&PackRegistry::load());
+pub(super) fn initialize_with_registry(registry: &PackRegistry) {
+    configure_packs(registry);
     let scripts = super::script::storage::read();
     if let Ok(registry) = &scripts { configure_scripts(registry); }
     let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
@@ -163,6 +163,10 @@ pub(super) fn initialize() {
     state.error = scripts.err();
     state.initialized = true;
     state.booting = true;
+}
+
+pub(super) fn initialize_empty() {
+    initialize_with_registry(&PackRegistry::default());
 }
 
 pub(crate) fn booting() -> bool {

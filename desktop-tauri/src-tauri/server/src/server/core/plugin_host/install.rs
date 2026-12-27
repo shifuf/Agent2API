@@ -640,7 +640,7 @@ fn explain_dir_error(error: std::io::Error, subject: &Path) -> std::io::Error {
 /// 占用时删不掉，那种情况返回明确错误（「请先停用插件再卸载」）。
 pub fn uninstall(id: &str) -> Result<(), String> {
     super::packages::recovery::check_mutation(id)?;
-    let mut registry = PackRegistry::load();
+    let mut registry = PackRegistry::load_checked()?;
     let Some(index) = registry.packs.iter().position(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
     };
@@ -669,7 +669,7 @@ pub fn uninstall(id: &str) -> Result<(), String> {
 /// 启用 / 停用整个包。
 pub fn set_pack_enabled(id: &str, enabled: bool) -> Result<(), String> {
     super::packages::recovery::check_mutation(id)?;
-    let mut registry = PackRegistry::load();
+    let mut registry = PackRegistry::load_checked()?;
     let Some(pack) = registry.packs.iter_mut().find(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
     };
@@ -691,7 +691,7 @@ pub fn set_pack_enabled(id: &str, enabled: bool) -> Result<(), String> {
 /// 启用 / 停用包内的某一家 provider。
 pub fn set_provider_enabled(id: &str, provider: &str, enabled: bool) -> Result<(), String> {
     super::packages::recovery::check_mutation(id)?;
-    let mut registry = PackRegistry::load();
+    let mut registry = PackRegistry::load_checked()?;
     let Some(pack) = registry.packs.iter_mut().find(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
     };

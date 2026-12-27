@@ -18,7 +18,7 @@ pub(super) async fn install(
         let mutation = tokio::time::timeout_at(deadline, mutation_guard()).await
             .map_err(|_| "另一个插件正在安装或切换，等待超时；未替换原插件，请稍后重试".to_string())?;
         if let Some((policy, asset)) = &policy { policy.validate(&id, asset)?; }
-        let before = PackRegistry::load();
+        let before = PackRegistry::load_checked()?;
         let record = prepared.record(&before);
         let mut after = before.clone();
         match after.packs.iter_mut().find(|pack| pack.id == id) {
@@ -61,7 +61,7 @@ pub(super) async fn install(
         };
         set_stage(&id, "loading");
         let source = transaction.take_start_source();
-        let started = scope.start_install(&store, source).await;
+        let started = scope.start_install(&store, transaction.record(), source).await;
         if let Err(error) = &started {
             set_stage(&id, "restoring");
             if let Err(stop) = scope.stop().await {

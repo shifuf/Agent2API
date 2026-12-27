@@ -401,14 +401,20 @@ fn plugin_settings_key(provider: &str, key: &str) -> String {
 /// 没装任何插件包是**正常状态**（内置家仍然工作）。返回 `None` 时调用方
 /// 什么都不用做。
 pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
-    let mutation = super::operations::mutation_guard().await;
+    // 启动快照中的排队任务也属于本轮变更，登记完成前不能让启停或更新越过它。
+    let _mutation = super::operations::mutation_guard().await;
     if let Err(error) = super::packages::recovery::recover_all() {
         logging::log("[Plugin]", &format!("插件安装事务恢复未完成：{error}"));
     }
-    let registry_file = PackRegistry::load();
+    let registry_file = match PackRegistry::load_checked() {
+        Ok(registry) => registry,
+        Err(error) => {
+            logging::log("[Plugin]", &format!("插件登记不可读，本轮未启动提供商插件：{error}"));
+            PackRegistry::default()
+        }
+    };
+    super::startup::initialize_with_registry(&registry_file);
     for pack in &registry_file.packs { super::ownership::record_start(pack, true); }
-    super::startup::configure_packs(&registry_file);
-    drop(mutation);
     let packs = async {
         let mut first: Option<(usize, Arc<Host>)> = None;
         for wasm in [true, false] {
@@ -419,7 +425,11 @@ pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
                 pack.enabled && pack.entry.ends_with(".wasm") == wasm) {
                 let store = store.clone();
                 let selected = &selected;
-                jobs.push(Box::pin(async move { (index, start_pack_tracked(store, pack, selected, None).await) }));
+                jobs.push(Box::pin(async move {
+                    #[cfg(test)]
+                    tests::before_start(pack).await;
+                    (index, start_pack_tracked(store, pack, selected, None).await)
+                }));
             }
             let mut loading = stream::iter(jobs).buffer_unordered(4);
             while let Some((index, result)) = loading.next().await {
@@ -458,7 +468,6 @@ pub(super) async fn start_pack_with_source(
     owners: &std::collections::BTreeMap<String, String>,
     source: Option<super::packages::provenance::StartSource>,
 ) -> Option<(Arc<Host>, Option<super::packages::provenance::StartReceipt>)> {
-    super::startup::configure_packs(&PackRegistry::load());
     Box::pin(start_pack_tracked(store, pack, owners, source)).await
 }
 
@@ -649,7 +658,13 @@ async fn start_pack_inner(
 /// 只重载空闲的插件包；正在使用旧执行体的请求不能被管理操作回收。
 pub async fn reload(store: AccountStore) -> Option<Arc<Host>> {
     let _mutation = super::operations::mutation_guard().await;
-    let registry = PackRegistry::load();
+    let registry = match PackRegistry::load_checked() {
+        Ok(registry) => registry,
+        Err(error) => {
+            logging::log("[Plugin]", &format!("插件登记不可读，保留当前运行实例：{error}"));
+            return super::runtime::current();
+        }
+    };
     let mut ids = super::runtime::loaded_ids();
     ids.extend(registry.packs.iter().map(|pack| pack.id.clone()));
     ids.sort();
@@ -715,7 +730,7 @@ fn plugin_kind(id: &str) -> ProviderKind {
 /// 而它后面还有一串「日志库初始化」之类的启动动作 —— 让它们等一个可选
 /// 组件是没道理的。
 pub fn spawn(store: AccountStore) {
-    super::startup::initialize();
+    super::startup::initialize_empty();
     crate::spawn_task(async move {
         let _ = start(store.clone()).await;
         super::startup::finish_boot();
@@ -723,3 +738,6 @@ pub fn spawn(store: AccountStore) {
         super::catalog::spawn();
     });
 }
+
+#[cfg(test)]
+mod tests;

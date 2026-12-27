@@ -26,7 +26,7 @@ async fn apply(id: &str, change: PackChange) -> Result<Value, GatewayError> {
     }
     let store = plugin_accounts::shared()
         .ok_or_else(|| GatewayError::with_status(503, "账号存储尚未就绪，未变更插件"))?;
-    let before = PackRegistry::load();
+    let before = PackRegistry::load_checked().map_err(GatewayError::bad_request)?;
     let mut after = before.clone();
     let pack = after.packs.iter_mut().find(|pack| pack.id == id)
         .ok_or_else(|| GatewayError::with_status(404, "没有安装这个插件包"))?;

@@ -26,6 +26,7 @@ CATALOG_URL = "https://cdn.agent2api.dev/agent2api/feeds/plugins/catalog.json"
 PACK_ID = "agent2api-wasm-kuku"
 OLD_VERSION = "0.1.2-beta.1"
 NEW_VERSION = "0.1.5"
+DEFAULT_PENDING_MARKER = ".pending-" + PACK_ID + ".json"
 
 
 def emit(event, **details):
@@ -60,7 +61,17 @@ def official_packages():
 
 def record_summary(record):
     return {name: record.get(name) for name in
-            ["id", "version", "sha256", "enabled", "providers", "installed_at"]}
+            ["id", "version", "sha256", "signed", "enabled", "providers", "installed_at"]}
+
+
+def assert_official_record(record, version, package):
+    expected = {"id": PACK_ID, "version": version, "sha256": package["sha256"],
+                "signed": True, "enabled": True}
+    actual = {name: record.get(name) for name in expected}
+    if actual != expected:
+        raise AssertionError(f"Installed registry does not match the official package: {actual}")
+    if not record.get("manifest_providers"):
+        raise AssertionError("Official package registry has no declared providers")
 
 
 def files_digest(directory):
@@ -117,6 +128,8 @@ class Gateway:
             connection.close()
 
     def start(self):
+        if self.process is not None and self.process.poll() is None:
+            raise AssertionError("A disposable gateway is already running")
         self.process = subprocess.Popen(
             [str(self.binary)], cwd=self.directory, env=self.env,
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT,
@@ -159,15 +172,57 @@ class Gateway:
                            "expected_sha256": package["sha256"]})
         return self.request("POST", "/api/plugins/install?" + query, package["payload"])
 
-    def ready_pack(self):
+    def ready_pack(self, expected):
         deadline = time.monotonic() + self.timeout
+        last = None
+        expected_providers = {item["id"]: expected["providers"].get(item["id"], True)
+                              for item in expected["manifest_providers"]}
         while time.monotonic() < deadline:
             snapshot = self.request("GET", "/api/plugins?scope=installed")
             pack = next((item for item in snapshot["packs"] if item["id"] == PACK_ID), None)
-            if pack and pack["enabled"] and (snapshot.get("host") or {}).get("ready"):
+            last = pack
+            host = (pack or {}).get("host") or {}
+            providers = {item["id"]: item for item in (pack or {}).get("providers", [])}
+            target_ready = host.get("running") is True and host.get("ready") is True
+            providers_ready = set(providers) == set(expected_providers) and all(
+                providers[provider].get("enabled") is enabled
+                and providers[provider].get("loaded") is enabled
+                and providers[provider].get("overriddenBy") is None
+                for provider, enabled in expected_providers.items()
+            )
+            if target_ready and providers_ready:
+                expected_api = {"id": expected["id"], "version": expected["version"],
+                                "signed": True, "enabled": expected["enabled"],
+                                "installedAt": expected["installed_at"]}
+                actual_api = {name: pack.get(name) for name in expected_api}
+                if actual_api != expected_api:
+                    raise AssertionError(f"Ready target pack differs from the expected install: {actual_api}")
+                actual_record = self.record()
+                if actual_record != expected:
+                    raise AssertionError(f"Ready pack registry differs from expected: {record_summary(actual_record)}")
+                enabled_providers = {provider for provider, enabled in expected_providers.items() if enabled}
+                if not enabled_providers.issubset(host.get("providers", [])):
+                    raise AssertionError("Ready target host does not report its enabled providers")
                 return pack
             time.sleep(0.05)
-        raise AssertionError("Installed Kuku host did not become ready")
+        state = {name: (last or {}).get(name) for name in
+                 ["id", "version", "enabled", "signed", "host", "providers", "startup"]}
+        raise AssertionError(f"Target Kuku host/providers did not become ready: {state}")
+
+
+def pending_journal(path, version, package, previous, current):
+    journal = json.loads(path.read_bytes())
+    expected = {"phase": "pending", "id": PACK_ID, "version": version,
+                "sha256": package["sha256"], "previous": previous}
+    actual = {name: journal.get(name) for name in expected}
+    if journal.get("schema") not in {1, 2} or actual != expected:
+        raise AssertionError("Install no longer has the expected pending transaction journal")
+    target = journal.get("target")
+    if journal["schema"] == 2 and target is None:
+        raise AssertionError("Schema 2 pending transaction is missing its target record")
+    if target is not None and target != current:
+        raise AssertionError("Pending transaction target differs from the frozen registry record")
+    return journal
 
 
 def crash_during_install(gateway, version, package, previous, pending_marker):
@@ -180,6 +235,10 @@ def crash_during_install(gateway, version, package, previous, pending_marker):
             outcome["response"] = "completed"
         except Exception as error:
             outcome["error"] = type(error).__name__
+            outcome["disconnected"] = (
+                isinstance(error, (OSError, http.client.HTTPException))
+                and not isinstance(error, TimeoutError)
+            )
         finally:
             completed.set()
 
@@ -187,38 +246,49 @@ def crash_during_install(gateway, version, package, previous, pending_marker):
     worker.start()
     deadline = time.monotonic() + gateway.timeout
     while time.monotonic() < deadline:
+        if gateway.process.poll() is not None:
+            raise AssertionError("Gateway exited before the requested crash boundary")
         try:
             current = gateway.record()
         except (OSError, ValueError, StopIteration):
+            time.sleep(0.0005)
             continue
         if current == previous:
             if completed.is_set():
                 raise AssertionError(f"Install ended before writing its pending registry: {outcome}")
             time.sleep(0.0005)
             continue
+        assert_official_record(current, version, package)
         # Freeze only the child created above to inspect the exact crash boundary.
         os.kill(gateway.process.pid, signal.SIGSTOP)
-        os.waitpid(gateway.process.pid, os.WUNTRACED)
-        if completed.is_set():
-            os.kill(gateway.process.pid, signal.SIGCONT)
-            raise AssertionError(f"Install HTTP response preceded the crash boundary: {outcome}")
-        journal_path = gateway.directory / "plugins" / pending_marker if pending_marker else None
-        journal = json.loads(journal_path.read_bytes()) if journal_path else None
-        if journal is not None and (journal["phase"] != "pending"
-                                    or journal["id"] != PACK_ID
-                                    or journal["version"] != version
-                                    or journal["sha256"] != package["sha256"]
-                                    or journal["previous"] != previous):
-            os.kill(gateway.process.pid, signal.SIGCONT)
-            raise AssertionError("Install no longer has the expected pending transaction journal")
-        emit("crash-boundary", pid=gateway.process.pid, record=record_summary(current),
-             httpReturned=False, pendingMarker=bool(pending_marker))
-        gateway.process.kill()
+        stopped = True
+        try:
+            _, status = os.waitpid(gateway.process.pid, os.WUNTRACED)
+            if not os.WIFSTOPPED(status) or os.WSTOPSIG(status) != signal.SIGSTOP:
+                raise AssertionError("Gateway did not stop at the requested crash boundary")
+            if completed.is_set():
+                raise AssertionError(f"Install HTTP response preceded the crash boundary: {outcome}")
+            current = gateway.record()
+            assert_official_record(current, version, package)
+            if current == previous:
+                raise AssertionError("Registry changed back before the gateway stopped")
+            journal_path = gateway.directory / "plugins" / pending_marker if pending_marker else None
+            journal = pending_journal(journal_path, version, package, previous, current) if journal_path else None
+            emit("crash-boundary", pid=gateway.process.pid, record=record_summary(current),
+                 httpReturned=False, pendingVerified=journal is not None,
+                 journalSchema=journal["schema"] if journal else None)
+            gateway.process.kill()
+            stopped = False
+        finally:
+            if stopped and gateway.process.poll() is None:
+                os.kill(gateway.process.pid, signal.SIGCONT)
         exit_code = gateway.process.wait(timeout=10)
         worker.join(timeout=gateway.timeout + 1)
-        if exit_code != -signal.SIGKILL or worker.is_alive() or "error" not in outcome:
+        if exit_code != -signal.SIGKILL or worker.is_alive() or outcome.get("disconnected") is not True:
             raise AssertionError(f"Expected SIGKILL and disconnected upload, got {exit_code}, {outcome}")
-        if journal_path and json.loads(journal_path.read_bytes()) != journal:
+        if gateway.record() != current:
+            raise AssertionError("Registry changed at the SIGKILL boundary")
+        if journal_path and pending_journal(journal_path, version, package, previous, current) != journal:
             raise AssertionError("Transaction journal changed at the SIGKILL boundary")
         emit("process-killed", exitCode=exit_code, upload=outcome,
              journalPhase=journal["phase"] if journal else None)
@@ -232,8 +302,9 @@ def scenario(binary, packages, name, timeout, pending_marker):
         try:
             gateway.start()
             gateway.install(OLD_VERSION, packages[OLD_VERSION])
-            gateway.ready_pack()
             previous = gateway.record()
+            assert_official_record(previous, OLD_VERSION, packages[OLD_VERSION])
+            gateway.ready_pack(previous)
             old_directory = gateway.version_directory(OLD_VERSION)
             old_inode = old_directory.stat().st_ino
             old_files = files_digest(old_directory)
@@ -242,10 +313,9 @@ def scenario(binary, packages, name, timeout, pending_marker):
 
             if name == "committed":
                 gateway.install(NEW_VERSION, packages[NEW_VERSION])
-                gateway.ready_pack()
                 expected = gateway.record()
-                if expected["version"] != NEW_VERSION or expected["sha256"] != packages[NEW_VERSION]["sha256"]:
-                    raise AssertionError("Successful install did not save the requested official package")
+                assert_official_record(expected, NEW_VERSION, packages[NEW_VERSION])
+                gateway.ready_pack(expected)
                 gateway.stop()
             else:
                 target = OLD_VERSION if name == "same-version" else NEW_VERSION
@@ -253,14 +323,13 @@ def scenario(binary, packages, name, timeout, pending_marker):
                 expected = previous
 
             gateway.start()
-            pack = gateway.ready_pack()
+            pack = gateway.ready_pack(expected)
             actual = gateway.record()
             emit("restarted", scenario=name, record=record_summary(actual),
-                 apiVersion=pack["version"], enabled=pack["enabled"], hostReady=True)
+                 apiVersion=pack["version"], enabled=pack["enabled"], signed=pack["signed"],
+                 hostReady=pack["host"]["ready"], providers=pack["providers"])
             if actual != expected:
                 raise AssertionError(f"Registry differs after restart. Expected {record_summary(expected)}, got {record_summary(actual)}")
-            if pack["version"] != expected["version"] or not pack["enabled"]:
-                raise AssertionError("Restarted API did not expose the expected enabled version")
             if name != "committed":
                 if old_directory.stat().st_ino != old_inode or files_digest(old_directory) != old_files:
                     raise AssertionError("Crash recovery did not restore the original version directory and files")
@@ -284,17 +353,26 @@ def main():
     parser.add_argument("--server", type=Path, required=True)
     parser.add_argument("--scenario", choices=["all", "upgrade", "same-version", "committed"], default="all")
     parser.add_argument("--timeout", type=float, default=120)
-    parser.add_argument("--pending-marker", help="Transaction file relative to the plugins directory")
+    markers = parser.add_mutually_exclusive_group()
+    markers.add_argument("--pending-marker", default=DEFAULT_PENDING_MARKER,
+                         help="Pending transaction filename in the plugins directory (required by default)")
+    markers.add_argument("--legacy-no-journal", action="store_true",
+                         help="Reproduce an old binary without transaction journals; pending phase is unverified")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Run this SIGKILL regression on Linux or WSL")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    if Path(args.pending_marker).name != args.pending_marker or args.pending_marker in {"", ".", ".."}:
+        parser.error("--pending-marker must be a filename within the plugins directory")
+    pending_marker = None if args.legacy_no_journal else args.pending_marker
     binary = args.server.resolve(strict=True)
     packages = official_packages()
     names = ["upgrade", "same-version", "committed"] if args.scenario == "all" else [args.scenario]
     failures = []
     for name in names:
         try:
-            scenario(binary, packages, name, args.timeout, args.pending_marker)
+            scenario(binary, packages, name, args.timeout, pending_marker)
         except Exception as error:
             failures.append(name)
             emit("failed", scenario=name, error=str(error))

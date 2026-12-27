@@ -166,3 +166,140 @@ fn pending_transaction_blocks_direct_uninstall_without_touching_files() {
         assert_eq!(registered(id).version, "0.1.0");
     });
 }
+
+#[test]
+fn conflicting_same_id_registration_keeps_pending_files_and_unrelated_pack() {
+    crate::test_support::isolated(concat!(module_path!(), "::conflicting_same_id_registration_keeps_pending_files_and_unrelated_pack"), || {
+        let id = "recovery-conflicting-registration";
+        package(id, "0.1.0", "old").install().unwrap();
+        package("recovery-conflict-unrelated", "1.0.0", "unrelated").install().unwrap();
+        let transaction = package(id, "0.1.0", "pending replacement").install_pending().unwrap();
+        let root = root().unwrap();
+        let path = journal_path(&root, id).unwrap();
+        let (_, paths) = read_journal(&root, &path).unwrap();
+        let candidate = fs::read(paths.version.join("pack.json")).unwrap();
+        let backup = fs::read(paths.backup.join("pack.json")).unwrap();
+        drop(transaction);
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs.iter_mut().find(|pack| pack.id == id).unwrap().installed_at += 1;
+        registry.packs.iter_mut().find(|pack| pack.id == "recovery-conflict-unrelated").unwrap().enabled = false;
+        registry.save().unwrap();
+        let conflict = registered(id);
+        let unrelated = registered("recovery-conflict-unrelated");
+        assert!(recover_all().unwrap_err().contains("后续变更"));
+        assert_record(&registered(id), &conflict);
+        assert_record(&registered("recovery-conflict-unrelated"), &unrelated);
+        assert_eq!(fs::read(paths.version.join("pack.json")).unwrap(), candidate);
+        assert_eq!(fs::read(paths.backup.join("pack.json")).unwrap(), backup);
+        assert!(path.is_file());
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs.iter_mut().find(|pack| pack.id == id).unwrap().version = "0.3.0".into();
+        registry.save().unwrap();
+        let later = registered(id);
+        assert!(recover_all().unwrap_err().contains("后续变更"));
+        assert_record(&registered(id), &later);
+        assert_record(&registered("recovery-conflict-unrelated"), &unrelated);
+        assert_eq!(fs::read(paths.version.join("pack.json")).unwrap(), candidate);
+        assert_eq!(fs::read(paths.backup.join("pack.json")).unwrap(), backup);
+    });
+}
+
+#[test]
+fn unreadable_registry_recovery_leaves_all_transaction_files_untouched() {
+    crate::test_support::isolated(concat!(module_path!(), "::unreadable_registry_recovery_leaves_all_transaction_files_untouched"), || {
+        let id = "recovery-corrupt-registry";
+        package(id, "0.1.0", "old").install().unwrap();
+        let transaction = package(id, "0.1.0", "pending replacement").install_pending().unwrap();
+        let root = root().unwrap();
+        let path = journal_path(&root, id).unwrap();
+        let (_, paths) = read_journal(&root, &path).unwrap();
+        let candidate = fs::read(paths.version.join("pack.json")).unwrap();
+        let backup = fs::read(paths.backup.join("pack.json")).unwrap();
+        let journal = fs::read(&path).unwrap();
+        drop(transaction);
+        let broken = b"{ broken registration";
+        fs::write(install::registry_path(), broken).unwrap();
+        assert!(recover_all().is_err());
+        assert_eq!(fs::read(install::registry_path()).unwrap(), broken);
+        assert_eq!(fs::read(&path).unwrap(), journal);
+        assert_eq!(fs::read(paths.version.join("pack.json")).unwrap(), candidate);
+        assert_eq!(fs::read(paths.backup.join("pack.json")).unwrap(), backup);
+    });
+}
+
+#[test]
+fn committed_journal_does_not_clean_files_after_same_id_state_changes() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_journal_does_not_clean_files_after_same_id_state_changes"), || {
+        let id = "recovery-committed-conflict";
+        package(id, "0.1.0", "old").install().unwrap();
+        let mut transaction = package(id, "0.1.0", "new").install_pending().unwrap();
+        transaction.pending.mark_committed().unwrap();
+        let backup = transaction.pending.paths.backup.clone();
+        let path = transaction.pending.paths.journal.clone();
+        drop(transaction);
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs[0].installed_at += 1;
+        registry.save().unwrap();
+        let conflict = registered(id);
+        assert!(recover_all().is_err());
+        assert!(backup.is_dir());
+        assert!(path.is_file());
+        assert_record(&registered(id), &conflict);
+    });
+}
+
+#[test]
+fn legacy_pending_journal_only_recovers_an_unchanged_previous_registration() {
+    crate::test_support::isolated(concat!(module_path!(), "::legacy_pending_journal_only_recovers_an_unchanged_previous_registration"), || {
+        let id = "recovery-legacy-journal";
+        package(id, "0.1.0", "old").install().unwrap();
+        let previous = registered(id);
+        let transaction = package(id, "0.2.0", "pending").install_pending().unwrap();
+        let root = root().unwrap();
+        let path = journal_path(&root, id).unwrap();
+        let (journal, paths) = read_journal(&root, &path).unwrap();
+        let mut legacy = serde_json::to_value(&journal).unwrap();
+        legacy["schema"] = json!(1);
+        legacy.as_object_mut().unwrap().remove("target");
+        drop(transaction);
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(recover_all().unwrap_err().contains("缺少完整目标登记"));
+        assert!(paths.version.is_dir());
+        assert!(path.is_file());
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs[0] = previous.clone();
+        registry.save().unwrap();
+        recover_all().unwrap();
+        assert_record(&registered(id), &previous);
+        assert!(!paths.version.exists());
+        assert!(!path.exists());
+    });
+}
+
+#[test]
+fn commit_rechecks_complete_target_and_keeps_journal_pending_on_mismatch() {
+    crate::test_support::isolated(concat!(module_path!(), "::commit_rechecks_complete_target_and_keeps_journal_pending_on_mismatch"), || {
+        let id = "recovery-commit-target-check";
+        package(id, "0.1.0", "old").install().unwrap();
+        let previous = registered(id);
+        let mut transaction = package(id, "0.2.0", "new").install_pending().unwrap();
+        let target = registered(id);
+        let path = transaction.pending.paths.journal.clone();
+        let root = root().unwrap();
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs[0] = previous;
+        registry.save().unwrap();
+        assert!(transaction.pending.mark_committed().is_err());
+        assert!(read_journal(&root, &path).unwrap().0.phase == Phase::Pending);
+        registry.packs[0] = target;
+        registry.packs[0].installed_at += 1;
+        registry.save().unwrap();
+        assert!(transaction.pending.mark_committed().is_err());
+        assert!(read_journal(&root, &path).unwrap().0.phase == Phase::Pending);
+        fs::write(install::registry_path(), b"{ damaged").unwrap();
+        assert!(transaction.pending.mark_committed().is_err());
+        assert!(read_journal(&root, &path).unwrap().0.phase == Phase::Pending);
+        assert!(transaction.pending.paths.version.is_dir());
+        drop(transaction);
+    });
+}

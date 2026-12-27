@@ -282,7 +282,10 @@ impl PreparedPack {
     }
 
     fn install_pending_inner(self, change: Option<provenance::FileChange>) -> Result<InstalledTransaction, String> {
-        let mut registry = PackRegistry::load();
+        let mut registry = PackRegistry::load_checked()?;
+        if registry.packs.iter().filter(|pack| pack.id == self.manifest.id).count() > 1 {
+            return Err(format!("注册表含有重复的插件登记：{}，未开始安装", self.manifest.id));
+        }
         if super::wasm::manifest::is_wasm(&self.manifest) {
             let replacement = self.record(&registry);
             if let Some(other) = registry.packs.iter().find(|pack| pack.id != self.manifest.id
@@ -323,8 +326,8 @@ impl PreparedPack {
             return Err(error);
         }
         match registry.packs.iter_mut().find(|pack| pack.id == record.id) {
-            Some(slot) => *slot = record,
-            None => registry.packs.push(record),
+            Some(slot) => *slot = record.clone(),
+            None => registry.packs.push(record.clone()),
         }
         let save = provenance::begin_registry_save(&registry, Some(&self.manifest.id));
         let save = match registry.save_with_witness(save) {
@@ -336,19 +339,22 @@ impl PreparedPack {
         };
         if let Some(witness) = &mut witness { witness.saved_by(&save); }
         Ok(InstalledTransaction {
-            id: self.manifest.id.clone(), pending, witness, change,
+            id: self.manifest.id.clone(), record, pending, witness, change,
         })
     }
 }
 
 pub(super) struct InstalledTransaction {
     id: String,
+    record: InstalledPack,
     pending: recovery::PendingInstall,
     witness: Option<provenance::PendingInstall>,
     change: provenance::FileChange,
 }
 
 impl InstalledTransaction {
+    pub(super) fn record(&self) -> &InstalledPack { &self.record }
+
     pub(super) fn take_start_source(&mut self) -> Option<provenance::StartSource> {
         self.witness.as_mut()?.take_start_source(self.pending.version_dir())
     }

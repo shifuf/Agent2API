@@ -18,7 +18,7 @@ impl InstallPolicy {
     }
 
     pub(super) fn validate(self, id: &str, asset: &update::PackAsset) -> Result<(), String> {
-        let installed = PackRegistry::load().packs.into_iter().find(|pack| pack.id == id);
+        let installed = PackRegistry::load_checked()?.packs.into_iter().find(|pack| pack.id == id);
         if installed.as_ref().is_some_and(|pack| {
             compare_versions(&asset.version, &pack.version) == Some(-1)
         }) {
