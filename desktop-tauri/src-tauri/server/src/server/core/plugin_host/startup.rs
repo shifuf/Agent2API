@@ -166,7 +166,12 @@ pub(super) fn initialize_with_registry(registry: &PackRegistry) {
 }
 
 pub(super) fn initialize_empty() {
-    initialize_with_registry(&PackRegistry::default());
+    let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
+    state.boot_id = format!("{}-{}", std::process::id(), logging::now_ms());
+    state.entries.clear();
+    state.error = None;
+    state.initialized = true;
+    state.booting = true;
 }
 
 pub(crate) fn booting() -> bool {
