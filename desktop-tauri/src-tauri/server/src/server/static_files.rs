@@ -163,16 +163,36 @@ async fn serve_request(
 }
 
 const PUBLIC_HOME_HTML: &str = r#"<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent2API 服务器网关</title>
-<style>html{color-scheme:dark}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1115;color:#f5f7fb;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif}.card{width:min(620px,calc(100% - 40px));padding:42px;border:1px solid #2a3040;border-radius:18px;background:#171b24;box-shadow:0 18px 60px #0006}h1{margin:0 0 12px;font-size:32px}p{margin:8px 0;color:#b8c0d4}.button{display:inline-block;margin-top:24px;padding:11px 18px;border-radius:10px;background:#6ea8fe;color:#09111f;text-decoration:none;font-weight:700}</style></head>
-<body><main class="card"><h1>Agent2API</h1><p>面向服务器部署的多提供商 AI 网关。</p><p>通过统一接口管理账号、模型、路由组和渠道状态。</p><a class="button" href="/shifufadmin">进入管理后台</a></main></body></html>"#;
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent2API</title>
+  <link rel="stylesheet" href="/islands/ui.css">
+  <style>
+    html { color-scheme: dark; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; box-sizing: border-box; background: var(--ui-background); color: var(--ui-foreground); font: 14px/1.6 var(--ui-font-sans, system-ui, sans-serif); }
+    main { width: min(100%, 620px); }
+    h1 { margin: 0 0 12px; font-size: 28px; line-height: 1.2; }
+    p { margin: 0; color: var(--ui-muted-foreground); }
+  </style>
+</head>
+<body>
+  <main data-slot="card" class="min-w-0 overflow-hidden rounded-lg border border-border bg-surface text-foreground shadow-1">
+    <div data-slot="card-content" class="min-w-0 p-4">
+      <h1>Agent2API</h1>
+      <p>多提供商 AI 网关，统一模型接口、账号路由与请求报表。</p>
+    </div>
+  </main>
+</body>
+</html>"#;
 
 fn public_home_response() -> AxumResponse {
     build_ok_response(
         PUBLIC_HOME_HTML.as_bytes().to_vec(),
         CACHE_CONTROL_ENTRYPOINT,
         "text/html; charset=utf-8",
-        "W/\"agent2api-public-home-v1\"",
+        "W/\"agent2api-public-home-v2\"",
     )
 }
 
@@ -989,7 +1009,9 @@ mod tests {
         assert_eq!(home.status(), StatusCode::OK);
         let home_html = read_text(home).await;
         assert!(home_html.contains("Agent2API"));
-        assert!(home_html.contains("/shifufadmin"));
+        assert!(!home_html.contains("/shifufadmin"));
+        assert!(!home_html.contains("/login"));
+        assert!(home_html.contains("/islands/ui.css"));
         assert!(!home_html.contains("management panel"));
 
         let admin = serve(

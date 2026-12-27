@@ -62,6 +62,7 @@ fn protect_default_sticky_bad_request(
     context_limited: bool,
 ) -> bool {
     use crate::server::config::error_policy::{CooldownMode, ErrorAction, RuleSource};
+    if decision.account_request_invalid { return false; }
     if context_limited && !snapshot.configured && decision.rule_source == RuleSource::Global && decision.kind == ErrorKind::BadRequest {
         decision.rule.cooldown = CooldownMode::None;
         return false;
@@ -86,11 +87,13 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
     let protected_invalid = protect_default_sticky_bad_request(&ctx.error_policy, ctx.routing.sticky_faults(), &mut decision,
         crate::server::core::request_plugins::xingchi::context_limit(error).is_some());
     error_policy::attach(error, &decision);
-    let replay_or_started = ctx.telemetry.replay_guard().blocked() || ctx.telemetry.response_started();
+    let replay_or_started = error.retry_forbidden || ctx.telemetry.replay_guard().blocked() || ctx.telemetry.response_started();
     let blocked_reason = if ctx.telemetry.response_started() {
         Some("响应已开始，未重放；只记录原账号的恢复时间")
     } else if ctx.telemetry.replay_guard().blocked() {
         Some("已进入不可重放状态，只记录账号状态，不重发不换号")
+    } else if error.retry_forbidden {
+        Some("原失败已禁止重放，只记录账号状态")
     } else if protected_invalid {
         Some("粘滞渠道请求参数错误：隐式默认策略返回原错误，不降权、不冷却、不计渠道失败")
     } else {
@@ -276,6 +279,21 @@ mod sticky_default_tests {
         assert!(!protect_default_sticky_bad_request(&snapshot, true, &mut transient, false));
         assert!(transient.retries());
         assert!(transient.cooldown());
+    }
+
+    #[test]
+    fn implicit_sticky_account_request_failure_keeps_account_only_switch() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let class = UpstreamErrorClass::Fatal { status: 400, message: "账号请求头无效".into(), upstream_code: None };
+        let body = json!({ "code": "account_request_invalid", "message": "账号请求头无效" });
+        let mut resolved = error_policy::decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(),
+            "workbuddy", "wire-fixture", &class, 400, &body, true, false);
+        assert!(resolved.account_request_invalid);
+        assert!(!protect_default_sticky_bad_request(&snapshot, true, &mut resolved, false));
+        assert_eq!(resolved.scope, crate::server::config::error_policy::CooldownScope::Account);
+        assert_eq!(resolved.action, ErrorAction::SwitchAccount);
+        assert!(resolved.deprioritizes());
+        assert!(!resolved.skips_provider());
     }
 }
 

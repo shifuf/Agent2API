@@ -121,3 +121,15 @@ fn legacy_errors_without_classification_keep_their_fallback_behavior() {
         UpstreamErrorClass::Fatal { status: 403, .. }
     ));
 }
+
+#[test]
+fn account_request_invalid_is_a_local_bad_request() {
+    let error = rpc_error(
+        "workbuddy",
+        proto::WireError::with_code("WorkBuddy 账号请求头无效", "account_request_invalid"),
+        proto::methods::gateway::CONVERSATION,
+    );
+    assert_eq!(error.status_code, 400);
+    assert_eq!(error.code.as_deref(), Some("account_request_invalid"));
+    assert_eq!(error.message, "WorkBuddy 账号请求头无效");
+}

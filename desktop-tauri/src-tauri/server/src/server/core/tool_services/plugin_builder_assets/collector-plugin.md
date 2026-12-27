@@ -229,6 +229,10 @@ For third-party distribution: keep `pack.json` (`"category": "local_collector"`,
 
 ## 5. Protocol Changelog
 
+### Upstream 3.7.7 minimum host version and catalog preflight
+
+Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Collector `pack.json` accepts optional `minAppVersion` with alias `min_app_version`, such as `"3.7.7"`. Installation, loading and catalogs check the minimum version, protocol, ABI and requested capabilities. Catalogs expose upgrade requirements and missing capabilities. Collector permission validation continues to reject network and write capabilities. Existing `protocol: 1` / `abi: 1` packages with the four read-only capabilities remain readable. Mirror the actual minimum version in package and catalog metadata when adopting a new host feature and distribute original signed archives.
+
 ### After `3.6.2-beta.2`: Unified Third-Party Distribution Support
 
 - **What changed**: Local usage collector plugins (`local_collector`) now support `#agent2api-plugin` GitHub topic auto-discovery, direct GitHub `owner/repo` installation, and `schemaVersion: 2` custom plugin sources (all showing offline read-only + `allowed_roots` permission previews before installation, with strict zero-`origins` and 4-capability enforcement).

@@ -46,6 +46,7 @@ import {
   PluginSectionHeading,
   PluginSettingsButton,
   PluginSourceFilterSelect,
+  findInstalledPluginStoreItem,
   parsePluginPublishedAtMs,
   PluginStoreItem,
   resolveInstalledSourceMeta,
@@ -95,6 +96,7 @@ export function TaskPluginsSection({
   request,
   refresh,
   onOpenScheduledPage,
+  onOpenAppUpdate,
   onOpenNotes,
   onOpenExternal,
   jobCounts,
@@ -124,6 +126,7 @@ export function TaskPluginsSection({
   request: TaskApiRequest
   refresh: () => Promise<void>
   onOpenScheduledPage?: (pluginId?: string) => void
+  onOpenAppUpdate?: () => void
   onOpenNotes?: (payload: TaskPluginNotesPayload) => void
   onOpenExternal?: (url: string) => void
   jobCounts?: ReadonlyMap<string, number>
@@ -205,8 +208,9 @@ export function TaskPluginsSection({
 
   const installed = payload?.plugins ?? []
   const storeItems = payload?.store ?? []
-  const storeById = new Map(storeItems.map(item => [item.id, item]))
-  const storeDownloadsById = new Map(storeItems.map(item => [item.id, item.downloads ?? 0]))
+  const installedStoreById = new Map(installed.map(plugin => [
+    plugin.id, findInstalledPluginStoreItem(storeItems, plugin.id, plugin),
+  ]))
   const storeUninstalledCount = storeItems.filter(item => !item.installed).length
   const updates = payload?.updates ?? []
   const q = effectiveQuery.trim().toLowerCase()
@@ -252,16 +256,17 @@ export function TaskPluginsSection({
 
   const inspecting = inspectId ? installed.find(p => p.id === inspectId) ?? null : null
   const inspectingUpdate = inspecting ? updates.find(u => u.id === inspecting.id) : undefined
-  const inspectingStore = inspecting ? storeById.get(inspecting.id) : undefined
+  const inspectingStore = inspecting ? installedStoreById.get(inspecting.id) : undefined
   const totalCount = visibleInstalled.length + visibleStore.length
   const taskRows = [
     ...visibleInstalled.map(plugin => {
-      const publishedAt = storeById.get(plugin.id)?.publishedAt ?? null
+      const storeInfo = installedStoreById.get(plugin.id)
+      const publishedAt = storeInfo?.publishedAt ?? null
       return {
         kind: 'installed' as const,
         plugin,
-        downloads: storeDownloadsById.get(plugin.id) ?? 0,
-        stars: storeById.get(plugin.id)?.stars ?? 0,
+        downloads: storeInfo?.downloads ?? 0,
+        stars: storeInfo?.stars ?? 0,
         publishedAt,
         publishedAtMs: parsePluginPublishedAtMs(publishedAt),
         official: getInstalledSource(plugin).bucket === 'official',
@@ -319,6 +324,11 @@ export function TaskPluginsSection({
   }
 
   const installFromStore = async (item: TaskPluginStoreItem | string) => {
+    const storeItem = typeof item === 'string' ? installedStoreById.get(item) : item
+    if (storeItem?.upgradeAppRequired === true || storeItem?.hostCompatible === false) {
+      notify?.(storeItem.compatibilityReason || t('当前软件版本过低，请先升级主程序'), 'err')
+      return
+    }
     if (typeof item !== 'string') {
       const thirdPartyTarget = resolveThirdPartyStoreTarget(item, 'scheduled_task')
       if (thirdPartyTarget && onPrepareThirdParty) {
@@ -340,6 +350,11 @@ export function TaskPluginsSection({
   }
 
   const handleUpdatePlugin = (plugin: TaskPlugin, update: { id: string; sourceKind?: string; sourceId?: string | null }) => {
+    const storeItem = installedStoreById.get(plugin.id)
+    if (storeItem?.upgradeAppRequired === true || storeItem?.hostCompatible === false) {
+      notify?.(storeItem.compatibilityReason || t('当前软件版本过低，请先升级主程序'), 'err')
+      return
+    }
     const thirdPartyTarget = resolveThirdPartyUpdateTarget(plugin.id, 'scheduled_task', plugin.sourceInfo, update)
     if (thirdPartyTarget && onPrepareThirdParty) {
       onPrepareThirdParty(thirdPartyTarget)
@@ -493,7 +508,9 @@ export function TaskPluginsSection({
               if (row.kind === 'installed') {
                 const plugin = row.plugin
                 const update = updates.find(u => u.id === plugin.id)
-                const storeInfo = storeById.get(plugin.id)
+                const storeInfo = installedStoreById.get(plugin.id)
+                const storeNeedsAppUpgrade = storeInfo?.upgradeAppRequired === true || storeInfo?.hostCompatible === false
+                const latestIncompatible = storeInfo?.latestIncompatibleVersion && !update ? storeInfo.latestIncompatibleVersion : null
                 const busy = busyId === plugin.id
                 const usedJobs = jobCounts?.get(plugin.id) ?? 0
                 const sourceMeta = getInstalledSource(plugin)
@@ -528,8 +545,21 @@ export function TaskPluginsSection({
                     publishedAt={row.publishedAt}
                     emphasizeUpdated={sortBy === 'updated'}
                     downloads={row.downloads}
-                    badges={update ? (
+                    badges={storeNeedsAppUpgrade ? (
+                      <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge>
+                    ) : update ? (
                       <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge>
+                    ) : null}
+                    feedback={storeNeedsAppUpgrade ? (
+                      <div className='flex flex-wrap items-center gap-2 text-xs text-warning'>
+                        <span>{storeInfo?.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                        {onOpenAppUpdate ? <Button variant='link' size='xs' onClick={onOpenAppUpdate}>{t('升级主程序')}</Button> : null}
+                      </div>
+                    ) : latestIncompatible ? (
+                      <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                        <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: latestIncompatible })}</span>
+                        {onOpenAppUpdate ? <Button variant='link' size='xs' onClick={onOpenAppUpdate}>{t('升级主程序')}</Button> : null}
+                      </div>
                     ) : null}
                     selection={selecting && onToggleSelect ? {
                       checked: selected?.has(taskSelectionKey(plugin.id)) === true,
@@ -548,8 +578,10 @@ export function TaskPluginsSection({
                       </>
                     }
                     footerAction={
-                      update ? (
-                        <Button variant='link' size='xs' disabled={busy} onClick={() => handleUpdatePlugin(plugin, update)}>
+                      storeNeedsAppUpgrade && onOpenAppUpdate ? (
+                        <Button variant='link' size='xs' onClick={onOpenAppUpdate}>{t('升级主程序')}</Button>
+                      ) : update ? (
+                        <Button variant='link' size='xs' disabled={busy || storeNeedsAppUpgrade} onClick={() => handleUpdatePlugin(plugin, update)}>
                           {t('更新 v{version}', { version: update.latest })}
                         </Button>
                       ) : notesSource && onOpenNotes ? (
@@ -563,12 +595,13 @@ export function TaskPluginsSection({
                 )
               }
               const item = row.item
+              const needsAppUpgrade = item.upgradeAppRequired === true || item.hostCompatible === false
               const busy = busyId === item.id
               const sourceMeta = resolveStoreSourceMeta(item.sourceKind, item.sourceName, t)
               const sourceVariant = sourceMeta.variant === 'warning' ? 'outline' : sourceMeta.variant
               return (
                 <PluginStoreItem
-                  key={`store:${item.id}`}
+                  key={JSON.stringify(['store', item.sourceKind || 'official', item.sourceId || item.repository || '', item.id])}
                   viewMode={viewMode}
                   t={t}
                   name={item.name}
@@ -587,22 +620,35 @@ export function TaskPluginsSection({
                   badges={
                     <>
                       {item.prerelease ? <Badge variant='warning' shape='tag' className='font-normal'>{t('beta 版')}</Badge> : null}
+                      {needsAppUpgrade ? <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge> : null}
                       {!item.asset ? <Badge variant='outline' shape='tag'>{t('暂未发布')}</Badge> : null}
                     </>
                   }
                   selection={selecting && onToggleSelect ? {
                     checked: selected?.has(taskSelectionKey(item.id)) === true,
-                    disabled: selectionDisabled || busy,
+                    disabled: selectionDisabled || busy || needsAppUpgrade,
                     onChange: checked => onToggleSelect(taskSelectionKey(item.id), checked),
                   } : undefined}
-                  actions={
+                  actions={needsAppUpgrade && onOpenAppUpdate ? (
+                    <Button variant='outline' size={viewMode === 'list' ? 'xs' : 'sm'} onClick={onOpenAppUpdate}>
+                      {t('升级主程序')}
+                    </Button>
+                  ) : (
                     <PluginInstallButton
                       size={viewMode === 'list' ? 'xs' : 'sm'}
                       t={t}
-                      disabled={busy || !item.asset}
+                      disabled={busy || !item.asset || needsAppUpgrade}
                       onClick={() => void installFromStore(item)}
                     />
-                  }
+                  )}
+                  feedback={needsAppUpgrade ? (
+                    <p className='m-0 text-xs text-warning'>{item.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</p>
+                  ) : item.latestIncompatibleVersion ? (
+                    <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                      <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: item.latestIncompatibleVersion })}</span>
+                      {onOpenAppUpdate ? <Button variant='link' size='xs' onClick={onOpenAppUpdate}>{t('升级主程序')}</Button> : null}
+                    </div>
+                  ) : null}
                   footerAction={
                     item.version && onOpenNotes ? (
                       <Button
@@ -709,6 +755,14 @@ export function TaskPluginsSection({
           {inspecting ? (
             <DialogBody>
               {inspecting.description?.trim() ? <p className='m-0 text-xs leading-relaxed text-subtle'>{displayDescription(inspecting.description)}</p> : null}
+              {inspectingStore && (inspectingStore.upgradeAppRequired === true || inspectingStore.hostCompatible === false) ? (
+                <Alert variant='warning'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <span>{inspectingStore.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                    {onOpenAppUpdate ? <Button variant='outline' size='xs' onClick={() => { setInspectId(null); onOpenAppUpdate() }}>{t('升级主程序')}</Button> : null}
+                  </div>
+                </Alert>
+              ) : null}
               {onOpenScheduledPage ? (
                 <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-surface-2 px-3.5 py-2.5'>
                   <div className='text-xs'>
@@ -806,7 +860,7 @@ export function TaskPluginsSection({
                   </Button>
                 ) : null}
                 {inspectingUpdate ? (
-                  <Button disabled={busyId === inspecting.id} onClick={() => {
+                  <Button disabled={busyId === inspecting.id || inspectingStore?.upgradeAppRequired === true || inspectingStore?.hostCompatible === false} onClick={() => {
                     const target = inspecting
                     const upd = inspectingUpdate
                     setInspectId(null)
@@ -846,6 +900,14 @@ export function TaskPluginsSection({
           {storeInspect ? (
             <DialogBody>
               <p className='m-0 text-xs leading-relaxed text-subtle'>{displayDescription(storeInspect.description)}</p>
+              {storeInspect.upgradeAppRequired === true || storeInspect.hostCompatible === false ? (
+                <Alert variant='warning'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <span>{storeInspect.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                    {onOpenAppUpdate ? <Button variant='outline' size='xs' onClick={() => { setStoreInspect(null); onOpenAppUpdate() }}>{t('升级主程序')}</Button> : null}
+                  </div>
+                </Alert>
+              ) : null}
               {storeInspect.repository ? (
                 <div className='text-xs text-muted-foreground'>
                   {t('开源仓库')}：
@@ -888,13 +950,21 @@ export function TaskPluginsSection({
             ) : null}
             <Button variant='outline' onClick={() => setStoreInspect(null)}>{t('关闭')}</Button>
             {storeInspect ? (
-              <Button disabled={busyId === storeInspect.id || !storeInspect.asset} onClick={() => {
-                const target = storeInspect
-                setStoreInspect(null)
-                void installFromStore(target)
-              }}>
-                {storeInspect.asset ? t('安装') : t('暂无发布包')}
-              </Button>
+              storeInspect.upgradeAppRequired === true || storeInspect.hostCompatible === false ? (
+                onOpenAppUpdate ? (
+                  <Button onClick={() => { setStoreInspect(null); onOpenAppUpdate() }}>{t('升级主程序')}</Button>
+                ) : (
+                  <Button disabled>{t('需升级主程序')}</Button>
+                )
+              ) : (
+                <Button disabled={busyId === storeInspect.id || !storeInspect.asset} onClick={() => {
+                  const target = storeInspect
+                  setStoreInspect(null)
+                  void installFromStore(target)
+                }}>
+                  {storeInspect.asset ? t('安装') : t('暂无发布包')}
+                </Button>
+              )
             ) : null}
           </DialogFooter>
         </DialogContent>

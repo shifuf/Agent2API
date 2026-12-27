@@ -12,6 +12,9 @@ pub(super) struct ChangeScope {
     providers: HashSet<String>,
 }
 
+#[cfg(test)]
+mod tests;
+
 impl ChangeScope {
     pub fn between(before: &PackRegistry, after: &PackRegistry, target: &str, prepared: Option<&InstalledPack>) -> Self {
         let old = ownership::owners(before);
@@ -42,11 +45,28 @@ impl ChangeScope {
     }
 
     pub async fn start(&self, store: &AccountStore) -> Result<(), String> {
-        self.start_install(store, None).await.map(|_| ())
+        self.start_selected(store, None, None).await.map(|_| ())
     }
 
-    pub async fn start_install(&self, store: &AccountStore, mut source: Option<StartSource>) -> Result<Option<StartReceipt>, String> {
-        let registry = PackRegistry::load();
+    pub async fn start_install(&self, store: &AccountStore, expected: &InstalledPack, source: Option<StartSource>) -> Result<Option<StartReceipt>, String> {
+        self.start_selected(store, Some(expected), source).await
+    }
+
+    async fn start_selected(&self, store: &AccountStore, expected: Option<&InstalledPack>, mut source: Option<StartSource>) -> Result<Option<StartReceipt>, String> {
+        let registry = PackRegistry::load_checked()?;
+        if let Some(expected) = expected {
+            let mut matching = registry.packs.iter().filter(|pack| pack.id == expected.id);
+            let current = matching.next().ok_or_else(|| format!("安装后的插件登记缺失，未提交安装事务：{}", expected.id))?;
+            if matching.next().is_some() || !self.packs.contains(&expected.id) {
+                return Err(format!("安装后的插件登记不唯一或不在切换范围内，未提交安装事务：{}", expected.id));
+            }
+            if serde_json::to_value(current).map_err(|error| format!("比较插件登记失败：{error}"))?
+                != serde_json::to_value(expected).map_err(|error| format!("比较插件登记失败：{error}"))?
+            {
+                return Err(format!("安装后的插件 ID、版本、SHA 或状态与本次目标不一致，未提交安装事务：{}", expected.id));
+            }
+        }
+        super::startup::configure_packs(&registry);
         for pack in registry.packs.iter().filter(|pack| self.packs.contains(&pack.id)) {
             ownership::record_start(pack, true);
         }

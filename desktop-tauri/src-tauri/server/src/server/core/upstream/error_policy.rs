@@ -18,6 +18,8 @@ pub(crate) struct ErrorDecision {
     pub scope: CooldownScope,
     pub reset_at: Option<i64>,
     pub hard_stop: bool,
+    /// Account-local validation category retained through sticky failure handling.
+    pub account_request_invalid: bool,
     pub exception: bool,
     pub interval_ms: u64,
     pub floor_ms: u64,
@@ -72,8 +74,10 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let code_refs: Vec<&str> = codes.iter().map(String::as_str).collect();
     let classified = evidence::match_classification(&declared.classifications, status, &codes);
     let mut kind = evidence::kind(provider, class, status, &code, &codes, &declared.classifications);
+    let account_request_invalid = codes.iter().any(|candidate| candidate == "account_request_invalid");
     if (kind == ErrorKind::Unknown || (matches!(status, 400 | 403 | 409) && kind == ErrorKind::BadRequest))
-        && !(local && matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request"))
+        && !(local && (account_request_invalid
+            || matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request")))
     {
         if let Some(inferred) = settings.infer_exception_kind(&declared.rules, status, &code_refs, provider, model) {
             kind = inferred;
@@ -122,7 +126,7 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let account_model = matches!(code.as_str(), "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account");
     let hard_stop = explicit_stop
         || evidence::hard_stop(status, &code, &codes)
-        || (rule_source != RuleSource::Override && classified.is_some_and(|c| c.hard_stop))
+        || (rule_source != RuleSource::Override && !account_request_invalid && classified.is_some_and(|c| c.hard_stop))
         || local && matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request")
         || local && status == 501 && !account_model && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
@@ -130,6 +134,17 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
+    } else if account_request_invalid {
+        // 发前校验只影响当前账号，保留用户显式覆盖及宿主硬停证据。
+        scope = CooldownScope::Account;
+        if !hard_stop && rule_source != RuleSource::Override {
+            if matches!(action, ErrorAction::SwitchProvider | ErrorAction::RetryThenSwitch | ErrorAction::RefreshThenSwitch) {
+                action = ErrorAction::SwitchAccount;
+            }
+            if rule.cooldown == CooldownMode::None {
+                rule.cooldown = CooldownMode::Deprioritize;
+            }
+        }
     } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto {
         scope = if unsupported_image { CooldownScope::Model } else { CooldownScope::Provider };
     }
@@ -149,7 +164,7 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
         .interval_seconds
         .unwrap_or(settings.interval_seconds)
         .saturating_mul(1000);
-    ErrorDecision { rule, rule_source, kind, action, scope, reset_at, hard_stop, exception, model: model.to_string(),
+    ErrorDecision { rule, rule_source, kind, action, scope, reset_at, hard_stop, account_request_invalid, exception, model: model.to_string(),
         interval_ms, floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
             settings.cooldown_floor_seconds.saturating_mul(1000)
         } else { 0 } }

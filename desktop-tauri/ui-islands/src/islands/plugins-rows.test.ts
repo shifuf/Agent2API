@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
+  findInstalledPluginStoreItem,
   formatPluginUpdatedFull,
   formatPluginUpdatedShort,
   parsePluginPublishedAtMs,
 } from '../../../ui-shared/plugins-store'
+import { collectorBatchItems, taskBatchItems } from '../../../ui-shared/plugins-batch-items'
+import { templateLoginCheckin, type TaskPluginStoreItem } from '../../../ui-shared/task-plugins-types'
 import { sortRows, type UnifiedPluginRow } from './plugins-rows'
 
 function makeStoreRow(overrides: Partial<{
@@ -89,5 +92,62 @@ describe('sortRows with updated sort key', () => {
       'NoDateHigh',
       'NoDateLow',
     ])
+  })
+})
+
+describe('same-ID plugins from different sources', () => {
+  const official = { id: 'same-id', sourceKind: 'official' }
+  const community = { id: 'same-id', sourceKind: 'community_wasm', repository: 'Owner/Plugin' }
+  const customA = { id: 'same-id', sourceKind: 'custom_source', sourceId: 'source-a' }
+  const customB = { id: 'same-id', sourceKind: 'custom_source', sourceId: 'source-b' }
+
+  it('matches installed sources regardless of catalog ordering and supports legacy source fields', () => {
+    for (const items of [[official, community, customA, customB], [customB, customA, community, official]]) {
+      expect(findInstalledPluginStoreItem(items, 'same-id', { signed: true })).toBe(official)
+      expect(findInstalledPluginStoreItem(items, 'same-id', { signed: false, source: 'official' })).toBe(official)
+      expect(findInstalledPluginStoreItem(items, 'same-id', {
+        signed: false, sourceInfo: { kind: 'community_wasm', repository: 'owner/plugin' },
+      })).toBe(community)
+      expect(findInstalledPluginStoreItem(items, 'same-id', {
+        signed: true, sourceInfo: { kind: 'custom_source', source_id: 'source-a', source_name: 'A', catalog_url: '' },
+      })).toBe(customA)
+      expect(findInstalledPluginStoreItem(items, 'same-id', {
+        signed: false, sourceInfo: { kind: 'custom_source', source_id: 'source-b', source_name: 'B', catalog_url: '' },
+      })).toBe(customB)
+      expect(findInstalledPluginStoreItem(items, 'same-id', { signed: false, source: 'local' })).toBeUndefined()
+      expect(findInstalledPluginStoreItem(items, 'same-id', {
+        signed: false, sourceInfo: { kind: 'github_repo', repository: 'owner/plugin' },
+      })).toBeUndefined()
+      expect(findInstalledPluginStoreItem(items, 'same-id', {
+        signed: false, sourceInfo: { kind: 'custom_source', source_id: 'missing', source_name: '', catalog_url: '' },
+      })).toBeUndefined()
+    }
+    const legacyItem = { id: 'legacy' }
+    expect(findInstalledPluginStoreItem([legacyItem], 'legacy', { signed: true })).toBe(legacyItem)
+  })
+
+  it('keeps task and collector updates available when another source requires a newer host', () => {
+    const plugin = { ...templateLoginCheckin(), id: 'same-id', signed: true, sourceInfo: { kind: 'official' as const } }
+    const compatible: TaskPluginStoreItem = {
+      ...official, sourceKind: 'official', name: 'Official', description: '', version: '2.0.0',
+      icon: null, homepage: null, page: null, notes: null, publishedAt: null, prerelease: false,
+      requireSigned: true, installed: true, updatable: true, hostCompatible: true,
+      asset: { target: 'task-script', url: 'https://example.test/task.zip', size: 2 },
+    }
+    const incompatible: TaskPluginStoreItem = {
+      ...compatible, ...customB, sourceKind: 'custom_source', hostCompatible: false, upgradeAppRequired: true,
+      asset: { target: 'task-script', url: 'https://other.example.test/task.zip', size: 3 },
+    }
+    for (const store of [[compatible, incompatible], [incompatible, compatible]]) {
+      const updates = [{ id: 'same-id', current: '1.0.0', latest: '2.0.0', sourceKind: 'official' as const }]
+      const taskRows = taskBatchItems({ plugins: [plugin], store, updates }, key => key)
+      const collectorRows = collectorBatchItems({
+        packs: [{ ...plugin, packId: plugin.id }],
+        store: store.map(item => ({ ...item, version: item.version ?? undefined, icon: item.icon ?? undefined })),
+        updates,
+      }, 'server', '/api/local-collectors', key => key)
+      expect(taskRows[0]).toMatchObject({ updatable: true, size: 2 })
+      expect(collectorRows[0]).toMatchObject({ updatable: true, size: 2 })
+    }
   })
 })

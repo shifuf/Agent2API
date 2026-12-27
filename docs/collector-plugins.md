@@ -36,6 +36,8 @@ my-collector/
 
 ### 2.1 `pack.json`
 
+可选 `minAppVersion`（接受 `min_app_version`）填写最低主程序版本，如 `"3.7.7"`。安装与加载将按运行主程序版本核对。省略字段的旧包沿用原有版本要求。
+
 ```json
 {
   "id": "agent2api-collector-my-tool",
@@ -317,6 +319,10 @@ node scripts/build.mjs --check-only
 ---
 
 ## 五、协议变更记录
+
+### 3.7.7 最低主程序版本与兼容预检
+
+上游从 `3.7.7` 起提供本节契约，本定制服务器从纳入该同步切片的构建起采用。采集器 `pack.json.protocol` 和 `wasm.json.abi` 沿用 `1`。`pack.json` 新增可选 `minAppVersion`，接受 `min_app_version`。目录与实际安装均校验最低版本、协议、ABI 和能力，返回升级要求及缺失能力。联网或写盘能力继续在权限校验中被拒绝。旧包与四项只读能力继续有效。需要新宿主特性时请同步包内与目录中的实际最低版本。
 
 ### 2026-12（3.6.2-beta.2 之后）：开放本机采集插件第三方收录、直装与自定义源
 

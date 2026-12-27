@@ -7,6 +7,7 @@ import {
   PLUGIN_GRID_CLASS,
   PluginInstallButton,
   PluginSettingsButton,
+  findInstalledPluginStoreItem,
   parsePluginPublishedAtMs,
   PluginStoreItem,
   resolveInstalledSourceMeta,
@@ -24,7 +25,7 @@ import type { CategorySourceCounts } from './plugins-filter-bar'
 import type { PluginNotes } from './plugins-notes'
 import type { CollectorScope } from './plugins-rail'
 import type { PluginSortKey } from './plugins-toolbar'
-import { api, errorMessage, toast } from './plugins-shared'
+import { api, errorMessage, openAppUpdate, toast } from './plugins-shared'
 import { ScriptRepository } from '../../../ui-shared/plugins-script-catalog'
 import { openExternal } from './update-shared'
 import { t } from '../i18n'
@@ -79,6 +80,13 @@ export type StoreCollectorEntry = {
   publishedAt?: string | null
   prerelease?: boolean
   requires?: string[]
+  abi?: number | null
+  minAppVersion?: string | null
+  hostCompatible?: boolean
+  upgradeAppRequired?: boolean
+  missingCapabilities?: string[]
+  compatibilityReason?: string | null
+  latestIncompatibleVersion?: string | null
   allowedRoots?: CollectorAllowedRoot[]
   sourceKind?: 'official' | 'community_wasm' | 'custom_source'
   sourceId?: string | null
@@ -432,7 +440,6 @@ export function LocalCollectorsSection({
     if (!payload) continue
     const allPacks = payload.packs ?? []
     const allStore = payload.store ?? []
-    const storeById = new Map(allStore.map(item => [item.id, item]))
     const updatesById = new Map((payload.updates ?? []).map(u => [u.id, u]))
 
     for (const pack of allPacks) {
@@ -442,7 +449,7 @@ export function LocalCollectorsSection({
       if (onlyErrored && !(pack.enabled && Boolean(pack.lastError))) continue
       if (!onlyErrored && status === 'missing') continue
       if (!onlyErrored && status === 'updatable' && !updatesById.has(pack.packId)) continue
-      const storeInfo = storeById.get(pack.packId)
+      const storeInfo = findInstalledPluginStoreItem(allStore, pack.packId, pack)
       rows.push({
         kind: 'installed',
         key: `${slice.scope}:installed:${pack.packId}`,
@@ -467,7 +474,7 @@ export function LocalCollectorsSection({
         if (sourceFilter !== 'all' && sm.bucket !== sourceFilter) continue
         rows.push({
           kind: 'store',
-          key: `${slice.scope}:store:${item.id}`,
+          key: JSON.stringify([slice.scope, 'store', item.sourceKind || 'official', item.sourceId || item.repository || '', item.id]),
           scope: slice.scope,
           slice,
           item,
@@ -516,9 +523,13 @@ export function LocalCollectorsSection({
     }
   }
 
-  async function installStore(slice: CollectorSourceSlice, packId: string) {
+  async function installStore(slice: CollectorSourceSlice, packId: string, item?: StoreCollectorEntry) {
     const k = `${slice.scope}:${packId}`
     if (busyKey || locked) return
+    if (item?.upgradeAppRequired === true || item?.hostCompatible === false) {
+      toast(item.compatibilityReason || t('当前软件版本过低，请先升级主程序'), 'err')
+      return
+    }
     setBusyKey(k)
     try {
       await api('POST', `${slice.apiBase}/install-store`, { id: packId })
@@ -536,21 +547,30 @@ export function LocalCollectorsSection({
     pack: InstalledCollectorCard,
     update: CollectorUpdateEntry,
   ) {
+    const item = findInstalledPluginStoreItem(slice.payload?.store ?? [], pack.packId, pack)
+    if (item?.upgradeAppRequired === true || item?.hostCompatible === false) {
+      toast(item.compatibilityReason || t('当前软件版本过低，请先升级主程序'), 'err')
+      return
+    }
     const target = resolveThirdPartyUpdateTarget(pack.packId, 'local_collector', pack.sourceInfo, update)
     if (target && slice.onPrepareThirdParty) {
       slice.onPrepareThirdParty(target)
       return
     }
-    void installStore(slice, pack.packId)
+    void installStore(slice, pack.packId, item)
   }
 
   function handleInstallStoreItem(slice: CollectorSourceSlice, item: StoreCollectorEntry) {
+    if (item.upgradeAppRequired === true || item.hostCompatible === false) {
+      toast(item.compatibilityReason || t('当前软件版本过低，请先升级主程序'), 'err')
+      return
+    }
     const target = resolveThirdPartyStoreTarget(item, 'local_collector')
     if (target && slice.onPrepareThirdParty) {
       slice.onPrepareThirdParty(target)
       return
     }
-    void installStore(slice, item.id)
+    void installStore(slice, item.id, item)
   }
 
   async function confirmUninstall() {
@@ -651,6 +671,8 @@ export function LocalCollectorsSection({
                 : store?.notes
                   ? { name: pack.name, version: store.version || pack.version, notes: store.notes, page: store.page, prerelease: store.prerelease }
                   : null
+              const storeNeedsAppUpgrade = store?.upgradeAppRequired === true || store?.hostCompatible === false
+              const latestIncompatible = store?.latestIncompatibleVersion && !update ? store.latestIncompatibleVersion : null
               const iconSrc = resolveCollectorIcon(pack.iconUrl || store?.icon, resolveIcon)
 
               return (
@@ -678,7 +700,9 @@ export function LocalCollectorsSection({
                   badges={
                     <>
                       {showScopeTag && remoteMode ? <ScopeTag scope={row.scope} serverName={serverLabel} /> : null}
-                      {update ? <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge> : null}
+                      {storeNeedsAppUpgrade
+                        ? <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge>
+                        : update ? <Badge variant='warning' shape='tag' className='font-normal'>{t('可更新')}</Badge> : null}
                     </>
                   }
                   selection={selecting && onToggleSelect ? {
@@ -702,7 +726,9 @@ export function LocalCollectorsSection({
                     </>
                   }
                   footerAction={
-                    update ? (
+                    storeNeedsAppUpgrade ? (
+                      <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                    ) : update ? (
                       <Button variant='link' size='xs' disabled={disabled} onClick={() => handleUpdateCollector(slice, pack, update)}>
                         {t('更新 v{version}', { version: update.latest })}
                       </Button>
@@ -712,8 +738,18 @@ export function LocalCollectorsSection({
                       </Button>
                     ) : null
                   }
-                  feedback={pack.lastError ? (
+                  feedback={storeNeedsAppUpgrade ? (
+                    <div className='flex flex-wrap items-center gap-2 text-xs text-warning'>
+                      <span>{store?.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                      <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                    </div>
+                  ) : pack.lastError ? (
                     <p className='m-0 text-xs text-destructive'>{pack.lastError}</p>
+                  ) : latestIncompatible ? (
+                    <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                      <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: latestIncompatible })}</span>
+                      <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                    </div>
                   ) : null}
                   onDetails={() => setDetailTarget({ kind: 'installed', key: row.key })}
                 />
@@ -725,6 +761,7 @@ export function LocalCollectorsSection({
             const sourceMeta = resolveStoreSourceMeta(item.sourceKind, item.sourceName, t)
             const sourceVariant = sourceMeta.variant === 'warning' ? 'outline' : sourceMeta.variant
             const iconSrc = resolveCollectorIcon(item.icon, resolveIcon)
+            const needsUpgrade = item.upgradeAppRequired === true || item.hostCompatible === false
 
             return (
               <PluginStoreItem
@@ -747,21 +784,30 @@ export function LocalCollectorsSection({
                 badges={
                   <>
                     {item.prerelease ? <Badge variant='warning' shape='tag' className='font-normal'>{t('beta 版')}</Badge> : null}
+                    {needsUpgrade ? <Badge variant='warning' shape='tag' className='font-normal'>{t('需升级主程序')}</Badge> : null}
                   </>
                 }
                 selection={selecting && onToggleSelect ? {
                   checked: selected?.has(collectorSelectionKey(row.scope, item.id)) === true,
-                  disabled: selectionDisabled || disabled,
+                  disabled: selectionDisabled || disabled || needsUpgrade,
                   onChange: checked => onToggleSelect(collectorSelectionKey(row.scope, item.id), checked),
                 } : undefined}
-                actions={
+                actions={needsUpgrade ? (
+                  <Button variant='outline' size={viewMode === 'list' ? 'xs' : 'sm'} onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                ) : (
                   <PluginInstallButton
                     size={viewMode === 'list' ? 'xs' : 'sm'}
                     t={t}
-                    disabled={disabled}
+                    disabled={disabled || !item.asset}
                     onClick={() => handleInstallStoreItem(slice, item)}
                   />
-                }
+                )}
+                feedback={needsUpgrade ? <p className='m-0 text-xs text-warning'>
+                  {item.compatibilityReason || t('当前软件版本过低，请先升级主程序')}
+                </p> : item.latestIncompatibleVersion ? <div className='flex flex-wrap items-center gap-2 text-xs text-muted-foreground'>
+                  <span>{t('发现新版 v{version}，需先升级主程序后方可安装', { version: item.latestIncompatibleVersion })}</span>
+                  <Button variant='link' size='xs' onClick={openAppUpdate}>{t('升级主程序')}</Button>
+                </div> : null}
                 footerAction={
                   item.version && onOpenNotes ? (
                     <Button
@@ -794,6 +840,8 @@ export function LocalCollectorsSection({
             const name = activeDetailRow.name
             const version = isInstalled ? activeDetailRow.pack.version : (activeDetailRow.item.version || '')
             const description = isInstalled ? activeDetailRow.pack.description : (activeDetailRow.item.description || '')
+            const targetStore = isInstalled ? activeDetailRow.store : activeDetailRow.item
+            const needsUpgrade = targetStore?.upgradeAppRequired === true || targetStore?.hostCompatible === false
             const sourceMeta = isInstalled
               ? getInstalledCollectorSource(activeDetailRow.pack)
               : resolveStoreSourceMeta(activeDetailRow.item.sourceKind, activeDetailRow.item.sourceName, t)
@@ -828,6 +876,16 @@ export function LocalCollectorsSection({
                 <DialogBody className='flex flex-col gap-3'>
                   {description ? (
                     <p className='m-0 text-xs leading-relaxed text-subtle'>{description}</p>
+                  ) : null}
+                  {needsUpgrade ? (
+                    <Alert variant='warning'>
+                      <div className='flex flex-wrap items-center justify-between gap-2'>
+                        <span>{targetStore?.compatibilityReason || t('当前软件版本过低，请先升级主程序')}</span>
+                        <Button variant='outline' size='xs' onClick={() => { setDetailTarget(null); openAppUpdate() }}>
+                          {t('升级主程序')}
+                        </Button>
+                      </div>
+                    </Alert>
                   ) : null}
 
                   {isInstalled ? (() => {
@@ -954,7 +1012,11 @@ export function LocalCollectorsSection({
                       >
                         {t('卸载')}
                       </Button>
-                      {activeDetailRow.update ? (
+                      {needsUpgrade ? (
+                        <Button size='sm' onClick={() => { setDetailTarget(null); openAppUpdate() }}>
+                          {t('升级主程序')}
+                        </Button>
+                      ) : activeDetailRow.update ? (
                         <Button
                           size='sm'
                           disabled={locked || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.pack.packId}`}
@@ -971,17 +1033,23 @@ export function LocalCollectorsSection({
                   ) : (
                     <>
                       <Button variant='outline' size='sm' onClick={() => setDetailTarget(null)}>{t('关闭')}</Button>
-                      <Button
-                        size='sm'
-                        disabled={locked || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.item.id}`}
-                        onClick={() => {
-                          const { slice, item } = activeDetailRow
-                          setDetailTarget(null)
-                          handleInstallStoreItem(slice, item)
-                        }}
-                      >
-                        {t('安装')}
-                      </Button>
+                      {needsUpgrade ? (
+                        <Button size='sm' onClick={() => { setDetailTarget(null); openAppUpdate() }}>
+                          {t('升级主程序')}
+                        </Button>
+                      ) : (
+                        <Button
+                          size='sm'
+                          disabled={locked || !activeDetailRow.item.asset || busyKey === `${activeDetailRow.slice.scope}:${activeDetailRow.item.id}`}
+                          onClick={() => {
+                            const { slice, item } = activeDetailRow
+                            setDetailTarget(null)
+                            handleInstallStoreItem(slice, item)
+                          }}
+                        >
+                          {t('安装')}
+                        </Button>
+                      )}
                     </>
                   )}
                 </DialogFooter>

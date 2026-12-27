@@ -2583,7 +2583,7 @@ mod body_limit_tests {
                     let session = access::IssuedSession::new_session();
                     let cookie = session.session_cookie.split(';').next().unwrap();
                     for app in [panel_router(state.clone()), router(state)] {
-                        assert!(page(&app, "/", "").await.contains("/shifufadmin"));
+                        assert!(!page(&app, "/", "").await.contains("/shifufadmin"));
                         assert!(page(&app, "/shifufadmin", "").await.contains("login-fixture"));
                         assert!(page(&app, "/shifufadmin", cookie).await.contains("index-fixture"));
                         assert!(page(&app, "/shifufadmin?oauth_ticket=fixture", cookie).await.contains("login-fixture"));

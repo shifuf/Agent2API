@@ -25,6 +25,8 @@ Agent2API 的 **定时任务类插件（Scheduled Task Plugin）** 是一种**�
 
 ## 2. 单文件插件格式规范
 
+从上游 `3.7.7` 起，脚本头部与 ZIP 的 `pack.json` 均可声明可选 `minAppVersion`（接受 `min_app_version`），如 `"3.7.7"`。宿主分别校验两处要求。省略字段的既有脚本和 ZIP 沿用原有版本要求。
+
 一个定时任务插件可以保存为单个 `.js` 文件（UTF-8 编码，上限 256 KB），由顶部的 `@agent2api-task-plugin` JSON 声明块与下方的 JavaScript 脚本正文组成：
 
 ```javascript
@@ -468,6 +470,10 @@ export async function onAction(action, ctx) {
 ---
 
 ## 8. 协议与分发变更记录
+
+### 3.7.7 最低主程序版本与目录兼容预检
+
+上游从 `3.7.7` 起提供本节契约，本定制服务器从纳入该同步切片的构建起采用。脚本头部及 ZIP 的 `pack.json` 新增可选 `minAppVersion`，接受 `min_app_version`。导入和安装分别按运行主程序版本核对两处门槛。目录读取最低版本，返回 `hostCompatible`、`upgradeAppRequired` 与 `compatibilityReason`，据此控制安装及更新。旧脚本、旧 ZIP 与 `schemaVersion: 1` 自定义源可继续读取。使用新 API 时在头部、包清单和目录同步实际最低版本。
 
 ### 2026-12（3.6.6 之后）：定时任务插件开放受控人机验证通道（`permissions.captcha` 与 `ctx.captcha.solve`）
 

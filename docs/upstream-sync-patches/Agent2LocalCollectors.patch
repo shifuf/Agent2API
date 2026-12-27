@@ -1,0 +1,16 @@
+diff --git a/docs/writing-collector-plugin.md b/docs/writing-collector-plugin.md
+--- a/docs/writing-collector-plugin.md
++++ b/docs/writing-collector-plugin.md
+@@ -9,0 +10,4 @@
++
++## 3.7.7 最低主程序版本与兼容预检
++
++上游从 `3.7.7` 起提供本节契约，本定制服务器从纳入该同步切片的构建起采用。采集器 `pack.json.protocol` 和 `wasm.json.abi` 沿用 `1`。`pack.json` 新增可选 `minAppVersion`，接受 `min_app_version`。目录与实际安装均校验最低版本、协议、ABI 和能力，返回升级要求及缺失能力。联网或写盘能力继续在权限校验中被拒绝。旧包与四项只读能力继续有效。需要新宿主特性时请同步包内与目录中的实际最低版本。
+diff --git a/docs/writing-collector-plugin.en.md b/docs/writing-collector-plugin.en.md
+--- a/docs/writing-collector-plugin.en.md
++++ b/docs/writing-collector-plugin.en.md
+@@ -9,0 +10,4 @@
++
++## Upstream 3.7.7 minimum host version and catalog preflight
++
++Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Collector `pack.json` accepts optional `minAppVersion` with alias `min_app_version`, such as `"3.7.7"`. Installation, loading and catalogs check the minimum version, protocol, ABI and requested capabilities. Catalogs expose upgrade requirements and missing capabilities. Collector permission validation continues to reject network and write capabilities. Existing `protocol: 1` / `abi: 1` packages with the four read-only capabilities remain readable. Mirror the actual minimum version in package and catalog metadata when adopting a new host feature and distribute original signed archives.

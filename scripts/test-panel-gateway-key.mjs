@@ -125,12 +125,44 @@ async function checkPublicSetup(page) {
   console.log(`PASS ${split ? 'split' : 'combined'} ports: explicit setup and administrator registration with AGENT2API_ALLOW_NO_KEY=1`)
 }
 
+async function checkLoginRouteMatrix() {
+  const expected = [
+    ['/', 200],
+    ['/shifufadmin', 200],
+    ['/login', 404],
+    ['/login.html', 404],
+    ['/login/', 404],
+    ['/LOGIN.html', 404],
+    ['/shifufadmin/login', 404],
+    ['/shifufadmin/login.html', 404],
+    ['/shifufadmin/', 404],
+    ['/shifufadmin.html', 404],
+    ['/index', 404],
+    ['/index.html', 404],
+    ['/INDEX.html', 404],
+    ['/m', allowNoKey ? 200 : 302],
+    ['/m.html', allowNoKey ? 200 : 302],
+    ['/m/', 404],
+    ['/M.html', 404],
+  ]
+
+  for (const [path, status] of expected) {
+    const response = await fetch(base + path, { redirect: 'manual' })
+    assert.equal(response.status, status, `GET ${path}`)
+    const head = await fetch(base + path, { method: 'HEAD', redirect: 'manual' })
+    assert.equal(head.status, status, `HEAD ${path}`)
+    assert.equal(await head.text(), '', `HEAD ${path} must not return a body`)
+  }
+  console.log(`PASS ${split ? 'split' : 'combined'} ports: GET/HEAD route matrix, canonical administrator and mobile entry paths, blocked login and static panel aliases`)
+}
+
 async function checkGatewayKey(page) {
   const context = page.context()
   const keyForm = page.locator('#gateway-key-form')
 
   assert.equal((await page.goto(base + '/')).status(), 200)
-  await page.locator('a[href="/shifufadmin"]').click()
+  assert.ok(!(await page.content()).includes('/shifufadmin'))
+  await page.goto(admin)
   await keyForm.waitFor()
   assert.equal(page.url(), admin)
   const setupPath = await page.locator('#panel-login-switch').getAttribute('href')
@@ -211,6 +243,7 @@ async function checkGatewayKey(page) {
 
 try {
   await startGateway()
+  await checkLoginRouteMatrix()
   if (split) {
     assert.equal((await fetch(gateway + '/v1/models')).status, 200)
     for (const path of ['/shifufadmin', '/m', '/api/panel/key/verify']) {

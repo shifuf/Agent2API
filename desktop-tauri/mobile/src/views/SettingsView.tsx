@@ -91,6 +91,8 @@ export function SettingsView() {
   const [compacting, setCompacting] = useState(false)
   const [probing, setProbing] = useState(false)
   const [gatewayVer, setGatewayVer] = useState<string>('')
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
 
   const [updatePhase, setUpdatePhase] = useState<
     'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'downloaded'
@@ -262,9 +264,24 @@ export function SettingsView() {
   }
 
   const handleLogout = async () => {
-    await logout()
-    store.clearCredentials()
-    store.toast('已退出当前网关会话', 'info')
+    if (loggingOut) return
+    const identity = serverIdentity()
+    setLoggingOut(true)
+    setLogoutError('')
+    try {
+      await logout()
+      if (serverIdentity() !== identity) return
+      store.clearCredentials()
+      store.toast('已退出当前网关会话', 'info')
+    } catch (error) {
+      if (serverIdentity() !== identity) return
+      const message = error instanceof Error ? error.message : String(error)
+      const detail = `退出失败：${message || '网关未确认退出'}，请重试`
+      setLogoutError(detail)
+      store.toast(detail, 'danger')
+    } finally {
+      setLoggingOut(false)
+    }
   }
 
   const hiddenTabs = TAB_CATALOG.filter(item => !navTabs.includes(item.id))
@@ -682,7 +699,7 @@ export function SettingsView() {
         <ListItem
           icon='logout'
           title={<span style={{ color: 'var(--fc-danger)' }}>退出当前网关登录</span>}
-          subtitle='清除本地保存的会话令牌与 API Key'
+          subtitle={logoutError || (loggingOut ? '正在请求网关退出，请稍候…' : '清除本地保存的会话令牌与 API Key')}
           onClick={() => void handleLogout()}
         />
       </ListGroup>

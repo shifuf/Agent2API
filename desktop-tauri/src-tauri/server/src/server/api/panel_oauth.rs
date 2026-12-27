@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Query};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{
     header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE},
-    HeaderMap, HeaderValue, StatusCode,
+    Extensions, HeaderMap, HeaderValue, StatusCode,
 };
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -20,27 +20,127 @@ use crate::server::core::panel_oauth::{
 use crate::server::errors;
 use crate::server::http::{ok_json, parse_body};
 use crate::server::logging;
+use crate::server::trusted_proxies;
+use crate::server::ServerState;
 
-fn infer_request_origin(headers: &HeaderMap, query_origin: Option<&str>) -> String {
-    if let Some(origin) = query_origin.map(str::trim).filter(|s| !s.is_empty()) {
-        if origin.starts_with("http://") || origin.starts_with("https://") {
-            return origin.trim_end_matches('/').to_string();
+#[cfg(test)]
+mod request_origin_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_origin_accepts_only_canonical_http_origins() {
+        assert_eq!(
+            validate_explicit_origin("https://panel.example.test:8443/"),
+            Some("https://panel.example.test:8443".to_owned())
+        );
+        for invalid in [
+            "https://panel.example.test/path",
+            "https://panel.example.test//",
+            "https://panel.example.test\\path",
+            "https://user@panel.example.test",
+            "https://panel.example.test?next=/",
+            "file:///tmp/panel",
+            "https://panel.example.test#fragment",
+        ] {
+            assert_eq!(validate_explicit_origin(invalid), None, "{invalid}");
         }
     }
-    let proto = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| matches!(*s, "http" | "https"))
-        .unwrap_or("http");
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .unwrap_or("127.0.0.1:3065");
+
+    #[test]
+    fn request_origin_keeps_external_port_and_ignores_untrusted_proxy_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("panel.example.test:9443"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("spoofed.example.test"));
+
+        let (trusted_proxies, _) = trusted_proxies::TrustedProxies::parse("127.0.0.1/32");
+        let mut trusted = Extensions::new();
+        trusted.insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 41000))));
+        assert_eq!(
+            infer_request_origin_with(&headers, &trusted, None, 3065, &trusted_proxies),
+            "https://spoofed.example.test"
+        );
+
+        let mut untrusted = Extensions::new();
+        untrusted.insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 7], 41000))));
+        assert_eq!(
+            infer_request_origin_with(&headers, &untrusted, None, 3065, &trusted_proxies),
+            "http://panel.example.test:9443"
+        );
+
+        let mut native_tls = untrusted;
+        native_tls.insert(crate::server::tls::NativeTlsConnection);
+        assert_eq!(
+            infer_request_origin_with(
+                &headers,
+                &native_tls,
+                None,
+                3065,
+                &trusted_proxies::TrustedProxies::default(),
+            ),
+            "https://panel.example.test:9443"
+        );
+        assert_eq!(
+            infer_request_origin_with(&HeaderMap::new(), &Extensions::new(), None, 8191, &trusted_proxies),
+            "http://127.0.0.1:8191"
+        );
+    }
+}
+
+fn validate_explicit_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return None;
+    }
+    let normalized = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let parsed = url::Url::parse(normalized).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    // URL 解析器会归一化额外斜杠、反斜杠与点段，这里同时核验原始 authority。
+    let (_, authority) = normalized.split_once("://")?;
+    if authority.chars().any(|ch| matches!(ch, '/' | '\\' | '?' | '#' | '@')) {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+fn infer_request_origin(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    query_origin: Option<&str>,
+    panel_port: u16,
+) -> String {
+    infer_request_origin_with(
+        headers,
+        extensions,
+        query_origin,
+        panel_port,
+        trusted_proxies::current(),
+    )
+}
+
+fn infer_request_origin_with(
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    query_origin: Option<&str>,
+    panel_port: u16,
+    trusted: &trusted_proxies::TrustedProxies,
+) -> String {
+    if let Some(origin) = query_origin.and_then(validate_explicit_origin) {
+        return origin;
+    }
+    let peer = trusted_proxies::peer_from_extensions(extensions);
+    let native_tls = trusted_proxies::native_tls_from_extensions(extensions);
+    let proto = trusted_proxies::resolve_request_scheme_with(peer, headers, native_tls, trusted);
+    let host = trusted_proxies::resolve_request_host_with(peer, headers, panel_port, true, trusted);
     format!("{proto}://{host}")
 }
 
@@ -174,7 +274,12 @@ pub async fn put_oauth_settings(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 /// `POST /api/panel/oauth/bind-url`（需鉴权：在设置页点击「跳转绑定当前账号」）
-pub async fn post_oauth_bind_url(headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_oauth_bind_url(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
     if !crate::server::access::session_valid(&headers) { return errors::management_error(403, "第三方登录绑定需要管理员会话"); }
     let payload = match parse_body(&body) {
         Ok(value) => value,
@@ -196,7 +301,12 @@ pub async fn post_oauth_bind_url(headers: HeaderMap, body: Bytes) -> Response {
     let Some(provider) = OauthProvider::parse(provider_raw) else {
         return errors::management_error(400, "请选择 google、github 或 oidc");
     };
-    let origin = infer_request_origin(&headers, object.get("origin").and_then(|v| v.as_str()));
+    let origin = infer_request_origin(
+        &headers,
+        &extensions,
+        object.get("origin").and_then(|v| v.as_str()),
+        state.panel_port.unwrap_or(3065),
+    );
     let Some(source) = crate::server::access::login_source::Source::capture(&headers) else {
         return errors::management_error(403, "第三方登录绑定需要有效管理员会话");
     };
@@ -210,7 +320,12 @@ pub async fn post_oauth_bind_url(headers: HeaderMap, body: Bytes) -> Response {
 }
 
 /// `POST /api/panel/oauth/start-url`（免鉴权：供桌面端 / 移动端弹出系统浏览器并轮询登录结果）
-pub async fn post_oauth_start_url(headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post_oauth_start_url(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    body: Bytes,
+) -> Response {
     let payload = match parse_body(&body) {
         Ok(value) => value,
         Err(error) => return errors::management_error(400, error.message),
@@ -226,7 +341,12 @@ pub async fn post_oauth_start_url(headers: HeaderMap, body: Bytes) -> Response {
         return errors::management_error(400, "请选择 google、github 或 oidc");
     };
     let next = object.get("next").and_then(|v| v.as_str()).unwrap_or("");
-    let origin = infer_request_origin(&headers, object.get("origin").and_then(|v| v.as_str()));
+    let origin = infer_request_origin(
+        &headers,
+        &extensions,
+        object.get("origin").and_then(|v| v.as_str()),
+        state.panel_port.unwrap_or(3065),
+    );
     match flow::start_flow(provider, OauthMode::Login, true, next, &origin).await {
         Ok((state, authorize_url)) => ok_json(json!({
             "state": state,
@@ -238,7 +358,9 @@ pub async fn post_oauth_start_url(headers: HeaderMap, body: Bytes) -> Response {
 
 /// `GET /api/panel/oauth/start`（免鉴权：网页端同标签页跳转登录）
 pub async fn get_oauth_start(
+    State(state): State<ServerState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let provider_raw = query.get("provider").map(String::as_str).unwrap_or("");
@@ -254,7 +376,12 @@ pub async fn get_oauth_start(
             None,
         );
     };
-    let origin = infer_request_origin(&headers, query.get("origin").map(String::as_str));
+    let origin = infer_request_origin(
+        &headers,
+        &extensions,
+        query.get("origin").map(String::as_str),
+        state.panel_port.unwrap_or(3065),
+    );
     match flow::start_flow(provider, OauthMode::Login, popup, next, &origin).await {
         Ok((_, authorize_url)) => redirect_to(&authorize_url, None),
         Err(msg) => {

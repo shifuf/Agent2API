@@ -1,0 +1,16 @@
+diff --git a/docs/writing-task-plugin.md b/docs/writing-task-plugin.md
+--- a/docs/writing-task-plugin.md
++++ b/docs/writing-task-plugin.md
+@@ -9,0 +10,4 @@
++
++## 3.7.7 最低主程序版本与目录兼容预检
++
++上游从 `3.7.7` 起提供本节契约，本定制服务器从纳入该同步切片的构建起采用。脚本头部及 ZIP 的 `pack.json` 新增可选 `minAppVersion`，接受 `min_app_version`。导入和安装分别按运行主程序版本核对两处门槛。目录读取最低版本，返回 `hostCompatible`、`upgradeAppRequired` 与 `compatibilityReason`，据此控制安装及更新。旧脚本、旧 ZIP 与 `schemaVersion: 1` 自定义源可继续读取。使用新 API 时在头部、包清单和目录同步实际最低版本。
+diff --git a/docs/writing-task-plugin.en.md b/docs/writing-task-plugin.en.md
+--- a/docs/writing-task-plugin.en.md
++++ b/docs/writing-task-plugin.en.md
+@@ -9,0 +10,4 @@
++
++## Upstream 3.7.7 minimum host version and catalog preflight
++
++Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Task script headers and ZIP `pack.json` accept optional `minAppVersion` / `min_app_version`, such as `"3.7.7"`. Import and installation validate both declarations against the running host version. Catalogs expose host compatibility and upgrade reasons, and exclude incompatible releases from install and update actions. Existing single-file scripts, ZIP packages and `schemaVersion: 1` sources remain readable. When using new host APIs, mirror the actual minimum version in the script header, package manifest and catalog entry.

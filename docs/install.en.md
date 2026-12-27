@@ -471,7 +471,7 @@ Both require a restart to take effect.
 
 On desktop, that is the address shown in the settings pane above (for example `192.168.1.23`) — replace the trailing `/v1` with `/m`. For Docker / server use the host machine's LAN IP and the mapped port.
 
-Without a session, you are redirected to `/shifufadmin?next=%2Fm` and return to the mobile UI after signing in. Use the password if an administrator exists. With a configured key and no administrator, the default Key form accepts a valid unrestricted key. With neither, the registration form appears. To create an administrator, use the registration link or `/shifufadmin?setup=1&next=%2Fm`.
+When authentication is required, you are redirected to `/shifufadmin?next=%2Fm` without a session and return to the mobile UI after signing in. Use the password if an administrator exists. With a configured key and no administrator, the default Key form accepts a valid unrestricted key. With neither, standard authentication shows the registration form. If neither is configured and `AGENT2API_ALLOW_NO_KEY=1` is set, `/m` opens the mobile management page directly. To create an administrator, use the registration link or `/shifufadmin?setup=1&next=%2Fm`.
 
 ### Install the APK (Android)
 

@@ -62,6 +62,34 @@ export function resolveStoreSourceMeta(
   return { bucket: 'official', label: t('官方'), variant: 'brand' }
 }
 
+export function findInstalledPluginStoreItem<T extends {
+  id: string
+  sourceKind?: string
+  sourceId?: string | null
+  repository?: string | null
+}>(
+  items: readonly T[],
+  id: string,
+  plugin: { signed: boolean; source?: string; sourceInfo?: PackInstallSource | null },
+): T | undefined {
+  const source: PackInstallSource = plugin.sourceInfo
+    ?? { kind: plugin.signed || plugin.source === 'official' ? 'official' : 'local' }
+  return items.find(item => {
+    if (item.id !== id) return false
+    switch (source.kind) {
+      case 'official':
+        return !item.sourceKind || item.sourceKind === 'official'
+      case 'community_wasm':
+        return item.sourceKind === 'community_wasm'
+          && item.repository?.toLowerCase() === source.repository.toLowerCase()
+      case 'custom_source':
+        return item.sourceKind === 'custom_source' && item.sourceId === source.source_id
+      default:
+        return false
+    }
+  })
+}
+
 export function resolveThirdPartyStoreTarget(
   item: { id: string; sourceKind?: 'official' | 'community_wasm' | 'custom_source'; sourceId?: string | null },
   category: ThirdPartyInstallCategory,

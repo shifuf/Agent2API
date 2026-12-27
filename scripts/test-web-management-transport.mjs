@@ -60,3 +60,35 @@ assert.equal(stored.has('agent2api.webKey'), false)
 assert.equal(logoutContext.apiKey, '')
 assert.equal(tokensCleared, true)
 console.log('PASS: successful explicit logout clears browser management Key and tokens; failed logout preserves credentials')
+
+const authStart = source.indexOf('  var panelExpiresAt = 0;')
+const authEnd = source.indexOf("  window.addEventListener('storage'", authStart)
+assert.ok(authStart >= 0 && authEnd > authStart)
+const panelAuth = new Map()
+const clearedNotifications = []
+const authContext = vm.createContext({
+  Date, PANEL_AUTH: 'fixture-panel-auth',
+  localStorage: {
+    getItem: name => panelAuth.get(name) ?? null,
+    setItem: (name, value) => panelAuth.set(name, value),
+    removeItem: name => panelAuth.delete(name),
+  },
+  notifyManagementSessionChanged: () => {
+    clearedNotifications.push({ stored: panelAuth.has('fixture-panel-auth'), expiry: authContext.currentExpiry() })
+  },
+})
+vm.runInContext(source.slice(authStart, authEnd), authContext)
+authContext.clearPanelAuth()
+assert.equal(clearedNotifications.length, 0, 'clearing absent panel credentials must not trigger authenticated background refreshes')
+panelAuth.set('fixture-panel-auth', JSON.stringify({ access: 'fixture-access', refresh: 'fixture-refresh', expiresAt: 12345 }))
+authContext.clearPanelAuth()
+assert.deepEqual(clearedNotifications, [{ stored: false, expiry: 0 }], 'session change listeners observe credentials after removal')
+authContext.clearPanelAuth()
+assert.equal(clearedNotifications.length, 1, 'repeated unauthorized responses must not notify and restart each other')
+authContext.rememberExpiry(7200)
+assert.ok(authContext.currentExpiry() > Date.now())
+authContext.clearPanelAuth()
+assert.deepEqual(clearedNotifications[1], { stored: false, expiry: 0 })
+authContext.clearPanelAuth()
+assert.equal(clearedNotifications.length, 2)
+console.log('PASS: clearing panel authentication is idempotent and listeners observe cleared state')

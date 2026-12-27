@@ -3,7 +3,7 @@ name: agent2api-plugin-builder
 description: Guide for building, packaging, testing, and publishing Agent2API third-party plugins across all three sandboxed plugin types: Provider Plugins (Agent & Web standalone WASM), Scheduled Task Plugins (QuickJS-NG single-file JS), and Local Usage Collector Plugins (offline read-only WASM). Use whenever the user wants to create, modify, debug, package, or publish an Agent2API plugin, provider adapter, check-in/keep-alive task script, or local client usage collector.
 metadata:
   author: Agent2API
-  version: "1.0.11"
+  version: "1.0.12"
 ---
 
 # Agent2API Plugin Builder
@@ -25,6 +25,8 @@ Pick the plugin type first, then read **only** the corresponding reference manua
 If the user only wants to connect a standard OpenAI / Anthropic / Gemini API-key service, remind them that Agent2API already supports **Custom Providers / API Templates** directly in the app without writing a plugin.
 
 **Provider compatibility.** The custom 3.7.5 server with this fix validates upstream 3.7.6 `desktop_credentials` and `webview_capture` declarations. Provide a server login alternative for operations that require a desktop host. Packages requiring `crypto.pow.v1` are incompatible with this server. Only exact built-in callback IDs are reserved. Existing compatible plugins need no changes. [Provider reference](references/provider-plugin.md#7-protocol-change-log)
+
+**Host compatibility since upstream 3.7.7.** This custom server adopts compatibility preflight in builds containing the 3.7.7 sync. Provider and collector `pack.json`, task script headers and task ZIP `pack.json` accept optional `minAppVersion` / `min_app_version`. Checks compare against the running host version. Mirror the actual minimum version in catalog metadata. Official multi-release catalogs choose the highest compatible release in the active channel. Existing packages omitting the field remain readable. Provider `init` can also declare optional `error_classifications` and `error_rules`, both defaulting to empty arrays.
 
 ## 2. Hard Security Redlines (Never Violate)
 

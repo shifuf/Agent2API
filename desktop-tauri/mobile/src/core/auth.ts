@@ -1,6 +1,6 @@
-import { apiCall, url, type PanelStatus } from './client'
+import { apiCall, ApiError, url, type PanelStatus } from './client'
 import { markNetworkFailure, markNetworkSuccess } from './network'
-import { activeServerId, readServerAuth, serverIdentity, storeServerAuth } from './servers'
+import { activeServerId, isPackaged, readServerAuth, serverIdentity, storeServerAuth } from './servers'
 
 import { solve, type Challenge, type SolveProgress } from '../../../ui-shared/altcha'
 export type { SolveProgress } from '../../../ui-shared/altcha'
@@ -115,6 +115,8 @@ function readError(error: unknown): string {
 }
 
 export async function logout(): Promise<void> {
+  const identity = serverIdentity()
+  const packaged = isPackaged()
   const auth = readServerAuth(activeServerId())
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -125,11 +127,33 @@ export async function logout(): Promise<void> {
     headers.Authorization = `Bearer ${auth.access}`
   }
   if (auth?.refresh) headers['x-panel-refresh'] = auth.refresh
+  let response: Response
   try {
-    await fetch(url('/api/panel/logout'), { method: 'POST', headers, body: '{}' })
-  } catch {
-    /* ignore */
+    response = await fetch(url('/api/panel/logout'), { method: 'POST', headers, body: '{}' })
+  } catch (error) {
+    if (packaged) return
+    const message = `无法连接网关：${error instanceof Error ? error.message : String(error)}`
+    markNetworkFailure(message, identity)
+    throw new Error(message)
   }
+
+  // 原生端保留离线清理本地登录的既有行为，网页须先确认同源会话已注销。
+  if (packaged) return
+  if (serverIdentity() !== identity) {
+    throw new DOMException('服务器已切换', 'AbortError')
+  }
+  const payload = (await response.json().catch(() => null)) as
+    | { success?: boolean; error?: unknown }
+    | null
+  if (!response.ok || payload?.success === false) {
+    const message = readError(payload?.error) || `HTTP ${response.status}`
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      markNetworkFailure(message, identity)
+    }
+    throw new ApiError(message, response.status)
+  }
+  if (payload?.success !== true) throw new Error('网关未确认退出，请重试')
+  markNetworkSuccess(identity)
 }
 
 export async function fetchPanelStatus(): Promise<PanelStatus> {

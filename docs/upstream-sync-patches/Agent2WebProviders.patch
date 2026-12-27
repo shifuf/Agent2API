@@ -1,7 +1,8 @@
 diff --git a/docs/writing-web-provider-plugin.md b/docs/writing-web-provider-plugin.md
 --- a/docs/writing-web-provider-plugin.md
 +++ b/docs/writing-web-provider-plugin.md
-@@ -11 +11,11 @@
+@@ -9,0 +10,20 @@
++
 +## 定制 3.7.5 服务器兼容说明
 +
 +以下行为适用于包含 Agent2API 定制修复 `569147e7` 的 3.7.5 服务器构建。
@@ -12,11 +13,20 @@ diff --git a/docs/writing-web-provider-plugin.md b/docs/writing-web-provider-plu
 +
 +---
 +
- ## 1. 网页提供商与 Agent 提供商的区别
++## 3.7.7 最低主程序版本、兼容预检与错误声明
++
++上游从 `3.7.7` 起提供这些契约，本定制服务器从纳入该同步切片的构建起采用。提供商 `pack.json.protocol` 与 `wasm.json.abi` 沿用 `1`，新增字段可缺省。
++
++- `pack.json` 新增可选 `min_app_version`，同时接受 `minAppVersion`。安装与加载使用运行主程序版本校验门槛，Wasm、原生插件和手动 ZIP 安装均执行该校验。
++- `wasm.json` 先严格检查 UTF-8、32 KiB 大小、嵌套深度和重复键，再核对最低版本、ABI 与 `requires`，最后检查完整字段。`requires` 最多 256 项。未知能力或未来配置项提供升级主程序提示，已下线能力提示更新插件。
++- 官网多版本目录会选择当前通道中兼容的最高版本。自定义源和官网元数据可提供 `minAppVersion`、`abi` 与 `requires`，目录返回缺失能力及兼容原因，并阻止安装或更新到不兼容版本。
++- `init` 返回的 `ProviderInfo` 新增可选 `error_classifications` 与 `error_rules`，默认均为空数组。前者按上游状态码和业务码声明标准错误类型、作用域及 `hard_stop`，后者声明默认路由错误处理例外。已有插件省略它们时沿用宿主处理逻辑。
++- 旧插件保留 `protocol: 1`、`abi: 1` 即可继续读取。插件需要新增能力时应同步声明实际最低版本，SDK 升级后手写 `ProviderInfo` 构造须补齐新增字段。`desktop_credentials` 与 `webview_capture` 仍按服务器支持范围提供声明预览。
 diff --git a/docs/writing-web-provider-plugin.en.md b/docs/writing-web-provider-plugin.en.md
 --- a/docs/writing-web-provider-plugin.en.md
 +++ b/docs/writing-web-provider-plugin.en.md
-@@ -11 +11,11 @@
+@@ -9,0 +10,20 @@
++
 +## Compatibility with the custom 3.7.5 server
 +
 +These rules apply to custom Agent2API 3.7.5 server builds containing fix `569147e7`.
@@ -27,4 +37,12 @@ diff --git a/docs/writing-web-provider-plugin.en.md b/docs/writing-web-provider-
 +
 +---
 +
- ## 1. Key Differences from Agent Providers
++## Upstream 3.7.7 compatibility preflight and provider error declarations
++
++Upstream introduced these contracts in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Provider pack protocol and Wasm ABI retain version 1. Added fields are optional, so existing plugin archives remain readable.
++
++- Provider `pack.json` accepts optional `min_app_version` with alias `minAppVersion`, for example `"3.7.7"`. Installation and loading compare it against the running host version, including native packages and manual ZIP imports.
++- The host validates bounded UTF-8 JSON, nesting and duplicate keys before checking minimum version, ABI and capabilities, then validates every manifest field. `requires` accepts up to 256 entries. Unsupported capabilities and future fields return an explicit host upgrade message. Retired capabilities request a plugin update.
++- Catalog metadata accepts `minAppVersion`, `abi` and `requires`. Official multi-release catalogs select the highest compatible release in the active channel. Catalog views expose `hostCompatible`, `upgradeAppRequired`, `missingCapabilities` and `compatibilityReason`, and exclude incompatible releases from install and update actions.
++- `ProviderInfo` in the `init` response accepts optional `error_classifications` and `error_rules`, both defaulting to empty arrays. Classification entries declare `kind`, optional `statuses`, `codes`, `scope` and `hard_stop`. Rule entries declare the default routing error exceptions. SDK users constructing `ProviderInfo` directly must initialize the added fields.
++- Existing `protocol: 1` / `abi: 1` packages remain readable. Set an actual minimum version when using new host features and mirror it in the catalog. Distribute original signed archives. Server support for desktop declaration previews follows the rules below.

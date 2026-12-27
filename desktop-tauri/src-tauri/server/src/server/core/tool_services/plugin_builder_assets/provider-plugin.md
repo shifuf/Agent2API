@@ -174,6 +174,16 @@ Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.
 
 ## 7. Protocol Change Log
 
+### Upstream 3.7.7 compatibility preflight and provider error declarations
+
+Upstream introduced these contracts in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Provider pack protocol and Wasm ABI retain version 1. Added fields are optional, so existing plugin archives remain readable.
+
+- Provider `pack.json` accepts optional `min_app_version` with alias `minAppVersion`, for example `"3.7.7"`. Installation and loading compare it against the running host version, including native packages and manual ZIP imports.
+- The host validates bounded UTF-8 JSON, nesting and duplicate keys before checking minimum version, ABI and capabilities, then validates every manifest field. `requires` accepts up to 256 entries. Unsupported capabilities and future fields return an explicit host upgrade message. Retired capabilities request a plugin update.
+- Catalog metadata accepts `minAppVersion`, `abi` and `requires`. Official multi-release catalogs select the highest compatible release in the active channel. Catalog views expose `hostCompatible`, `upgradeAppRequired`, `missingCapabilities` and `compatibilityReason`, and exclude incompatible releases from install and update actions.
+- `ProviderInfo` in the `init` response accepts optional `error_classifications` and `error_rules`, both defaulting to empty arrays. Classification entries declare `kind`, optional `statuses`, `codes`, `scope` and `hard_stop`. Rule entries declare the default routing error exceptions. SDK users constructing `ProviderInfo` directly must initialize the added fields.
+- Existing `protocol: 1` / `abi: 1` packages remain readable. Set an actual minimum version when using new host features and mirror it in the catalog. Distribute original signed archives. Server support for desktop declaration previews follows the rules below.
+
 ### Custom 3.7.5 server with this fix — upstream 3.7.6 provider manifests
 
 - Pair each optional `wasm.json` declaration with its capability in `requires`. For `desktop_credentials` declare `desktop.credentials.declarative.v1`, `accounts.cas.v1` and `login.forms.v1`. For `webview_capture` declare `login.webview-capture.v1` and `login.forms.v1`. The server strictly validates the declarations and origin scope. Credential reads and embedded WebView capture require a compatible desktop host. Offer an alternative login method on servers.

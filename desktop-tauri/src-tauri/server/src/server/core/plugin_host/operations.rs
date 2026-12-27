@@ -225,7 +225,7 @@ fn spawn_prepared(prepared: packages::PreparedPack) -> Result<(Operation, tokio:
     let guard = claim_operation(&id, InstallPolicy::Manual)?;
     let operation = Operation {
         id: id.clone(), operation_id: operation_id(), action: "install".to_string(), stage: "waiting".to_string(), active: true,
-        version: prepared.record(&super::PackRegistry::load()).version,
+        version: prepared.version().to_owned(),
         updated_at: logging::now_ms(), ..Default::default()
     };
     tasks().lock().map_err(|_| "插件任务状态不可用".to_string())?.insert(id.clone(), operation.clone());
@@ -440,6 +440,13 @@ pub async fn start(id: &str, action: &str, target: &str) -> Result<Operation, St
         return Err(entry["reason"]
             .as_str()
             .unwrap_or("插件更新检查失败")
+            .to_string());
+    }
+    if entry["hostCompatible"] == false || entry["upgradeAppRequired"] == true {
+        return Err(entry["compatibilityReason"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("当前软件版本过低，请先升级主程序后再安装")
             .to_string());
     }
     let version = entry["version"]

@@ -485,7 +485,7 @@ location = /api/panel/events {
 
 桌面端就是上一步介面給出的那個位址（形如 `192.168.1.23`），把埠後面的 `/v1` 換成 `/m`。Docker / 伺服器端用主機的區域網路 IP 與對應的埠。
 
-未登入時會跳到 `/shifufadmin?next=%2Fm`，登入後自動回到手機端。已有管理員時用密碼登入。尚無管理員但已設定 Key 時預設顯示 Key 表單，接受有效且無權限限制的 Key，兩者均無時顯示註冊表單。需要建立管理員時可點擊註冊連結，也可開啟 `/shifufadmin?setup=1&next=%2Fm`。
+需要驗證時，未登入會跳到 `/shifufadmin?next=%2Fm`，登入後自動回到手機端。已有管理員時用密碼登入。尚無管理員但已設定 Key 時預設顯示 Key 表單，接受有效且無權限限制的 Key，兩者均無時一般驗證模式顯示註冊表單。若兩者均未設定且設定了 `AGENT2API_ALLOW_NO_KEY=1`，`/m` 會直接開啟行動管理頁。需要建立管理員時可點擊註冊連結，也可開啟 `/shifufadmin?setup=1&next=%2Fm`。
 
 ### 安裝 APK（Android）
 

@@ -183,6 +183,10 @@ export async function onSchedule(ctx) {
 
 ## 6. Protocol & Distribution Changelog
 
+### Upstream 3.7.7 minimum host version and catalog preflight
+
+Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Task script headers and ZIP `pack.json` accept optional `minAppVersion` / `min_app_version`, such as `"3.7.7"`. Import and installation validate both declarations against the running host version. Catalogs expose host compatibility and upgrade reasons, and exclude incompatible releases from install and update actions. Existing single-file scripts, ZIP packages and `schemaVersion: 1` sources remain readable. When using new host APIs, mirror the actual minimum version in the script header, package manifest and catalog entry.
+
 ### 2026-12 (after `3.6.6`): Interactive CAPTCHA Channel (`permissions.captcha` & `ctx.captcha.solve`)
 
 - **What changed**: Added `permissions.captcha` (default `false`, with per-plugin user toggle `captchaAllowed`) and `await ctx.captcha.solve(options)` in the QuickJS-NG task sandbox, backed by host-managed temporary verification leases (`/api/task-plugins/captcha/poll` & `/complete`) and native verification prompts across desktop, web, and mobile supporting Aliyun V2/V3, Geetest v3, and Alicom4.

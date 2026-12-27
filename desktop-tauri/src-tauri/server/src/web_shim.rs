@@ -154,9 +154,10 @@ pub fn shim_js() -> &'static str {
     } catch (e) { /* 隐私模式等：留在本次调用链即可 */ }
   }
   function clearPanelAuth() {
-    notifyManagementSessionChanged();
+    var changed = panelExpiresAt !== 0 || readPanelAuth() !== null;
     panelExpiresAt = 0;
     try { localStorage.removeItem(PANEL_AUTH); } catch (e) { /* 无害 */ }
+    if (changed) notifyManagementSessionChanged();
   }
   window.addEventListener('storage', function (event) {
     if (event.key === KEY_STORAGE || event.key === PANEL_AUTH || event.key === null) notifyManagementSessionChanged();

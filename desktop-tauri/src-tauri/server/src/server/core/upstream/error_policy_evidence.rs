@@ -620,4 +620,74 @@ mod tests {
         assert!(!decision.retries(), "account_model_unavailable must not burn retries");
         assert!(decision.switches(), "account_model_unavailable should switch account in normal routing");
     }
+
+    #[test]
+    fn account_request_invalid_is_account_scoped_while_bad_params_still_hard_stops() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let declared = DeclaredErrorPolicy {
+            classifications: vec![PluginErrorClassification {
+                kind: ErrorKind::BadRequest,
+                statuses: vec![400],
+                codes: vec!["account_request_invalid".into()],
+                scope: None,
+                hard_stop: true,
+            }],
+            ..DeclaredErrorPolicy::default()
+        };
+        let class = UpstreamErrorClass::Fatal {
+            status: 400,
+            message: "WorkBuddy 账号请求头无效".into(),
+            upstream_code: None,
+        };
+        let body = json!({ "code": "account_request_invalid", "message": "WorkBuddy 账号请求头无效" });
+        let decision = decide_with_declared(&snapshot, &declared, "workbuddy", "wire-fixture", &class, 400, &body, true, false);
+        assert_eq!(decision.kind, ErrorKind::BadRequest);
+        assert!(decision.account_request_invalid);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, crate::server::config::error_policy::ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Account);
+        assert!(decision.deprioritizes());
+        assert!(!decision.skips_provider());
+
+        let bad_params = json!({ "code": "bad_params", "message": "客户端请求正文无效" });
+        let bad_params_decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(),
+            "workbuddy", "wire-fixture", &class, 400, &bad_params, true, false);
+        assert!(!bad_params_decision.account_request_invalid);
+        assert!(bad_params_decision.hard_stop);
+        assert!(!bad_params_decision.switches());
+        assert!(!bad_params_decision.deprioritizes());
+    }
+
+    #[test]
+    fn account_request_invalid_preserves_explicit_stops_and_user_overrides() {
+        use crate::server::config::error_policy::{CooldownMode, ErrorAction, RuleSource};
+
+        let snapshot = ErrorPolicySnapshot::default();
+        let class = UpstreamErrorClass::Fatal { status: 400, message: "账号端点无效".into(), upstream_code: None };
+        let body = json!({ "code": "account_request_invalid" });
+        let stopped = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(),
+            "workbuddy", "wire-fixture", &class, 400, &body, true, true);
+        assert!(stopped.hard_stop);
+        assert!(!stopped.switches());
+        assert!(!stopped.deprioritizes());
+
+        let mut overridden = ErrorPolicySnapshot::default();
+        let mut rule = overridden.settings.rules.iter().find(|rule| rule.kind == ErrorKind::BadRequest).unwrap().clone();
+        rule.code = "account_request_invalid".into();
+        rule.action = ErrorAction::ReturnError;
+        rule.cooldown = CooldownMode::None;
+        overridden.settings.overrides.push(rule);
+        let decision = decide_with_declared(&overridden, &DeclaredErrorPolicy::default(),
+            "workbuddy", "wire-fixture", &class, 400, &body, true, false);
+        assert_eq!(decision.rule_source, RuleSource::Override);
+        assert_eq!(decision.action, ErrorAction::ReturnError);
+        assert!(!decision.switches());
+        assert!(!decision.deprioritizes());
+
+        let replay_blocked = json!({ "providerCode": "request_replay_blocked", "code": "account_request_invalid" });
+        let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(),
+            "workbuddy", "wire-fixture", &class, 400, &replay_blocked, true, false);
+        assert!(decision.hard_stop);
+        assert!(!decision.switches());
+    }
 }

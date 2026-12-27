@@ -14,7 +14,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{State, Request};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
@@ -32,34 +32,12 @@ pub const MAX_SEARCH_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// 视觉分析 MCP 的请求体上限：图片可以内联成 data URI，与图片 MCP 同一口径。
 pub const MAX_VISION_REQUEST_BYTES: usize = super::image_input::MAX_REQUEST_BYTES;
 
-fn base_url(headers: &HeaderMap, state: &ServerState) -> String {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("127.0.0.1:{}", state.port));
-    let host = if state.panel_port.is_some() { with_port(&host, state.port) } else { host };
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| *value == "https")
-        .unwrap_or("http");
+fn base_url(headers: &HeaderMap, extensions: &Extensions, port: u16) -> String {
+    let peer = crate::server::trusted_proxies::peer_from_extensions(extensions);
+    let native_tls = crate::server::trusted_proxies::native_tls_from_extensions(extensions);
+    let host = crate::server::trusted_proxies::resolve_request_host(peer, headers, port, false);
+    let scheme = crate::server::trusted_proxies::resolve_request_scheme(peer, headers, native_tls);
     format!("{scheme}://{host}")
-}
-
-fn with_port(host: &str, port: u16) -> String {
-    if let Some(stripped) = host.strip_prefix('[') {
-        if let Some(end) = stripped.find(']') {
-            return format!("[{}]:{port}", &stripped[..end]);
-        }
-    }
-    match host.rsplit_once(':') {
-        Some((name, tail)) if !name.is_empty() && tail.chars().all(|ch| ch.is_ascii_digit()) => {
-            format!("{name}:{port}")
-        }
-        _ => format!("{host}:{port}"),
-    }
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -115,11 +93,11 @@ fn api_disabled() -> Response {
 /* ─── Skill 端点 ───────────────────────────────────────────── */
 
 /// GET /skill/web-search
-pub async fn skill_metadata(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+pub async fn skill_metadata(State(state): State<ServerState>, headers: HeaderMap, extensions: Extensions) -> Response {
     if !tool_services::is_enabled(tool_services::WEB_SEARCH_SERVICE_ID, "skill") {
         return skill_disabled();
     }
-    let base = base_url(&headers, &state);
+    let base = base_url(&headers, &extensions, state.port);
     json_response(
         StatusCode::OK,
         json!({
@@ -208,11 +186,11 @@ pub async fn skill_fetch(State(state): State<ServerState>, headers: HeaderMap, b
 /* ─── REST API 端点 ────────────────────────────────────────── */
 
 /// GET /api/web-search
-pub async fn api_metadata(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+pub async fn api_metadata(State(state): State<ServerState>, headers: HeaderMap, extensions: Extensions) -> Response {
     if !tool_services::is_enabled(tool_services::WEB_SEARCH_SERVICE_ID, "api") {
         return api_disabled();
     }
-    let base = base_url(&headers, &state);
+    let base = base_url(&headers, &extensions, state.port);
     json_response(
         StatusCode::OK,
         json!({
@@ -249,7 +227,7 @@ pub async fn api_fetch(State(state): State<ServerState>, headers: HeaderMap, bod
 
 /* ─── MCP 端点 ─────────────────────────────────────────────── */
 
-async fn mcp_post(state: &ServerState, headers: HeaderMap, body: Bytes, kind: McpServerKind) -> Response {
+async fn mcp_post(state: &ServerState, headers: HeaderMap, extensions: Extensions, body: Bytes, kind: McpServerKind) -> Response {
     let Ok(access) = model_access::authenticate(&headers, "tool") else {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -303,7 +281,7 @@ async fn mcp_post(state: &ServerState, headers: HeaderMap, body: Bytes, kind: Mc
     let source = if kind == McpServerKind::ImageGeneration {
         crate::server::request_stats::RequestSource { client: "image-generation".into(), ..access.source }
     } else { access.source };
-    let context = McpRequestContext { base_url: base_url(&headers, state), store: state.store().clone(),
+    let context = McpRequestContext { base_url: base_url(&headers, &extensions, state.port), store: state.store().clone(),
         scope: access.scope, key_source: access.key_source, state: state.clone(), source, owner, headers: headers.clone() };
     let response = match tool_services::mcp_dispatch(&payload, kind, &context).await {
         Some(response) => json_response(StatusCode::OK, response),
@@ -317,13 +295,13 @@ async fn mcp_post(state: &ServerState, headers: HeaderMap, body: Bytes, kind: Mc
 }
 
 /// POST /mcp/web-search
-pub async fn mcp_web_search(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
-    mcp_post(&state, headers, body, McpServerKind::WebSearch).await
+pub async fn mcp_web_search(State(state): State<ServerState>, headers: HeaderMap, extensions: Extensions, body: Bytes) -> Response {
+    mcp_post(&state, headers, extensions, body, McpServerKind::WebSearch).await
 }
 
 /// POST /mcp/vision
-pub async fn mcp_vision(State(state): State<ServerState>, headers: HeaderMap, body: Bytes) -> Response {
-    mcp_post(&state, headers, body, McpServerKind::Vision).await
+pub async fn mcp_vision(State(state): State<ServerState>, headers: HeaderMap, extensions: Extensions, body: Bytes) -> Response {
+    mcp_post(&state, headers, extensions, body, McpServerKind::Vision).await
 }
 
 pub async fn mcp_image_generation(
@@ -331,6 +309,7 @@ pub async fn mcp_image_generation(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
+    let extensions = request.extensions().clone();
     if let Err(error) = super::tool_images::validate_origin(&headers) {
         return error.payload_response();
     }
@@ -351,7 +330,7 @@ pub async fn mcp_image_generation(
     if serde_json::from_slice::<Value>(&body).is_ok_and(|value| value.is_array()) {
         return crate::server::errors::GatewayError::bad_request("图片 MCP 不接受批量提交，请逐个提交任务").payload_response();
     }
-    mcp_post(&state, headers, body, McpServerKind::ImageGeneration).await
+    mcp_post(&state, headers, extensions, body, McpServerKind::ImageGeneration).await
 }
 
 /// 非 POST 方法：按规范用 405 明确告知（本类服务不提供服务端主动推流）
@@ -371,4 +350,55 @@ pub async fn mcp_unsupported() -> Response {
 /// 便于测试与文档引用：错误码 → HTTP 状态
 pub fn status_for(code: SearchErrorCode) -> u16 {
     code.http_status()
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn extensions(peer: SocketAddr, native_tls: bool) -> Extensions {
+        let mut extensions = Extensions::new();
+        extensions.insert(axum::extract::ConnectInfo(peer));
+        if native_tls {
+            extensions.insert(crate::server::tls::NativeTlsConnection);
+        }
+        extensions
+    }
+
+    #[test]
+    fn direct_host_keeps_its_external_port_when_gateway_is_split() {
+        let peer = "203.0.113.20:43000".parse().unwrap();
+        let extensions = extensions(peer, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, axum::http::HeaderValue::from_static("api.example.com:8443"));
+        assert_eq!(base_url(&headers, &extensions, 3065), "http://api.example.com:8443");
+
+        headers.insert(header::HOST, axum::http::HeaderValue::from_static("[2001:db8::1]:9443"));
+        assert_eq!(base_url(&headers, &extensions, 3065), "http://[2001:db8::1]:9443");
+    }
+
+    #[test]
+    fn forwarded_https_without_connection_identity_is_ignored() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, axum::http::HeaderValue::from_static("api.example.com"));
+        headers.insert("x-forwarded-proto", axum::http::HeaderValue::from_static("https"));
+        assert_eq!(base_url(&headers, &Extensions::new(), 3065), "http://api.example.com");
+    }
+
+    #[test]
+    fn empty_host_falls_back_to_the_gateway_port() {
+        let peer = "203.0.113.20:43000".parse().unwrap();
+        let headers = HeaderMap::new();
+        assert_eq!(base_url(&headers, &extensions(peer, false), 13065), "http://127.0.0.1:13065");
+    }
+
+    #[test]
+    fn native_tls_sets_https_even_when_forwarded_headers_are_untrusted() {
+        let peer = "203.0.113.20:43000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, axum::http::HeaderValue::from_static("api.example.com"));
+        headers.insert("x-forwarded-proto", axum::http::HeaderValue::from_static("http"));
+        assert_eq!(base_url(&headers, &extensions(peer, true), 3065), "https://api.example.com");
+    }
 }

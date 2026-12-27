@@ -64,6 +64,7 @@ my-provider-plugin/
 字段约束：
 - `id`：包唯一标识，仅允许小写字母、数字和连字符（`a-z`、`0-9`、`-`，≤ 64 字符），**不可与官方插件重名**。
 - `version`：合法的语义化版本（如 `0.1.0`、`0.1.0-beta.1`），须与 `Cargo.toml` 一致。
+- 可选 `min_app_version`（接受 `minAppVersion`）填写所需的最低主程序语义化版本，如 `"3.7.7"`。宿主会在安装和加载时核对，省略时沿用原有版本要求。
 - `protocol`：当前固定为 `1`。
 - `provider_category`：`"agent"`（默认，Agent / 客户端类）或 `"web"`（网页端登录类）。
 - `providers`：必须是单元素数组；不同地区或独立额度池应拆分为独立插件包与不同提供商 ID。
@@ -304,6 +305,16 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 ---
 
 ## 六、协议变更记录
+
+### 3.7.7 最低主程序版本、兼容预检与错误声明
+
+上游从 `3.7.7` 起提供这些契约，本定制服务器从纳入该同步切片的构建起采用。提供商 `pack.json.protocol` 与 `wasm.json.abi` 沿用 `1`，新增字段可缺省。
+
+- `pack.json` 新增可选 `min_app_version`，同时接受 `minAppVersion`。安装与加载使用运行主程序版本校验门槛，Wasm、原生插件和手动 ZIP 安装均执行该校验。
+- `wasm.json` 先严格检查 UTF-8、32 KiB 大小、嵌套深度和重复键，再核对最低版本、ABI 与 `requires`，最后检查完整字段。`requires` 最多 256 项。未知能力或未来配置项提供升级主程序提示，已下线能力提示更新插件。
+- 官网多版本目录会选择当前通道中兼容的最高版本。自定义源和官网元数据可提供 `minAppVersion`、`abi` 与 `requires`，目录返回缺失能力及兼容原因，并阻止安装或更新到不兼容版本。
+- `init` 返回的 `ProviderInfo` 新增可选 `error_classifications` 与 `error_rules`，默认均为空数组。前者按上游状态码和业务码声明标准错误类型、作用域及 `hard_stop`，后者声明默认路由错误处理例外。已有插件省略它们时沿用宿主处理逻辑。
+- 旧插件保留 `protocol: 1`、`abi: 1` 即可继续读取。插件需要新增能力时应同步声明实际最低版本，SDK 升级后手写 `ProviderInfo` 构造须补齐新增字段。`desktop_credentials` 与 `webview_capture` 仍按服务器支持范围提供声明预览。
 
 ### 3.7.5 定制服务器版兼容上游 3.7.6 提供商清单
 

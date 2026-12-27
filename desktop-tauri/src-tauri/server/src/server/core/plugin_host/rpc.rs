@@ -547,7 +547,7 @@ pub(super) fn rpc_error(provider: &str, error: proto::WireError, method: &str) -
         Some("plugin_unavailable") => 503,
         Some("forbidden" | "account_origin_authorization_required") => 403,
         Some("account_origin_proxy_unsupported") => 409,
-        Some("bad_params") => 400,
+        Some("bad_params" | "account_request_invalid") => 400,
         _ => 502,
     };
     let message = if method == proto::methods::gateway::CONVERSATION {

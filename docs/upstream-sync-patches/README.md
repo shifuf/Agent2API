@@ -1,6 +1,45 @@
-# 3.7.5 定制服务器插件文档联动
+# 定制服务器插件文档联动
 
-两份提供商指南补丁同时更新简体中文和英文。请在有写入权限的对应仓库根目录，用本目录补丁的绝对路径执行 `git apply --check --whitespace=error <补丁路径>`，检查通过后再执行 `git apply --whitespace=error <补丁路径>`。如目标文件有改动，先比对下表中的记录基线和变更内容。
+## 3.7.7 兼容预检补丁
+
+本目录四份补丁分别覆盖提供商、网页提供商、定时任务和用量采集插件仓库的简体中文及英文指南。提供商补丁同时保留下面记录的 3.7.6 声明兼容说明。主项目已更新开发指南与内置 Plugin Builder Skill `1.0.12`。外部仓库仍待合入，官网模板与六语字典仍待取得正确源码后接入。
+
+| 目标仓库 | 只读核对基线 | 补丁 |
+| --- | --- | --- |
+| ProvidersPlugin/Agent2Providers | `06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e` | [Agent2Providers.patch](./Agent2Providers.patch) |
+| ProvidersPlugin/Agent2WebProviders | `8f031f655b978db66657299a05c6d4434a9924cd` | [Agent2WebProviders.patch](./Agent2WebProviders.patch) |
+| ProvidersPlugin/Agent2TaskPlugins | `3881fba01295a57310d7f296cceab4412d757f68` | [Agent2TaskPlugins.patch](./Agent2TaskPlugins.patch) |
+| ProvidersPlugin/Agent2LocalCollectors | `3f4b10766fae208e469af950cc5ef555af6883d1` | [Agent2LocalCollectors.patch](./Agent2LocalCollectors.patch) |
+
+四份补丁均已对固定基线的临时副本执行应用检查。在对应仓库根目录执行 `git apply --check --unidiff-zero --whitespace=error <补丁绝对路径>`，再执行 `git apply --unidiff-zero --whitespace=error <补丁绝对路径>`。新增字段为可选最低主程序版本，目录增加兼容状态与缺失能力，提供商握手增加可选错误分类及默认错误例外。上游自 `3.7.7` 起提供本节预检，本定制服务器从纳入该同步切片的构建起采用。旧包的 `protocol: 1` 与 `abi: 1` 继续有效。
+
+### 官网简体中文补充
+
+上游 3.7.7 增加最低主程序版本与插件兼容预检，定制服务器从纳入该同步切片的构建起采用。三类插件可在包清单声明 `minAppVersion` 或 `min_app_version`，定时任务也可在脚本头部声明。官网和自定义源同步最低版本、ABI 和所需能力，宿主优先选择当前通道中兼容的最高版本，显示缺失能力与升级要求。提供商 `init` 可声明 `error_classifications` 与 `error_rules`，默认均为空数组。兼容旧包无需改动，采用新宿主特性时应同步实际最低版本并使用原始签名包。
+
+### 官网 English 补充
+
+Upstream 3.7.7 adds minimum host versions and plugin compatibility preflight. The custom server adopts them in builds containing the compatibility sync. All three plugin types accept `minAppVersion` or `min_app_version` in package manifests. Task script headers also accept the field. Mirror the minimum version, ABI and required capabilities in official and custom catalogs. The host chooses the highest compatible release in the active channel and shows missing capabilities and upgrade requirements. Provider `init` accepts optional `error_classifications` and `error_rules`, both defaulting to empty arrays. Existing compatible packages remain readable. Set the actual minimum version when using new host features and distribute original signed packages.
+
+### 官网繁體中文補充
+
+上游 3.7.7 新增最低主程式版本與外掛相容性預檢，客製伺服器從納入該同步切片的組建起採用。三類外掛可在套件清單宣告 `minAppVersion` 或 `min_app_version`，定時任務也可在腳本標頭宣告。官網與自訂來源同步最低版本、ABI 及所需能力，宿主優先選取目前通道中相容的最高版本，顯示缺少的能力及升級要求。提供商 `init` 可宣告 `error_classifications` 與 `error_rules`，預設皆為空陣列。既有相容套件無需修改，採用新宿主功能時應同步實際最低版本並使用原始簽章套件。
+
+### 官网日本語補足
+
+上流 3.7.7 では、必要なホストの最低バージョンとプラグイン互換性の事前確認が追加されました。カスタムサーバーは同期変更を含むビルドから採用します。3 種類のプラグインはパッケージマニフェストに `minAppVersion` または `min_app_version` を指定でき、タスクスクリプトのヘッダーでも指定できます。公式およびカスタムカタログにも最低バージョン、ABI、必要な機能を設定してください。ホストは現在のチャネルで動作する最新バージョンを選び、不足する機能と更新要件を表示します。提供元の `init` は省略可能な `error_classifications` と `error_rules` に対応し、初期値は空配列です。既存の互換パッケージはそのまま読み込めます。新機能を使う場合は実際の最低バージョンを揃え、元の署名済みパッケージを配布してください。
+
+### 官网한국어 보충
+
+업스트림 3.7.7에는 최소 호스트 버전과 플러그인 호환성 사전 검사가 추가되었습니다. 커스텀 서버는 동기화 변경을 포함한 빌드부터 적용합니다. 세 가지 플러그인 모두 패키지 매니페스트에 `minAppVersion` 또는 `min_app_version`을 선언할 수 있으며, 작업 스크립트 헤더에도 선언할 수 있습니다. 공식 및 사용자 지정 카탈로그에 최소 버전, ABI와 필요한 기능을 함께 기록하세요. 호스트는 현재 채널에서 호환되는 가장 높은 버전을 선택하고 누락된 기능과 업그레이드 요구 사항을 표시합니다. 공급자 `init`은 선택적 `error_classifications`와 `error_rules`를 지원하며 기본값은 빈 배열입니다. 기존 호환 패키지는 계속 읽을 수 있습니다. 새 호스트 기능을 사용할 때 실제 최소 버전을 일치시키고 원본 서명 패키지를 배포하세요.
+
+### 官网Português (BR) complemento
+
+A versão upstream 3.7.7 adiciona a versão mínima do host e a verificação prévia de compatibilidade dos plugins. O servidor personalizado adota esses recursos nas compilações que incluem a sincronização. Os três tipos de plugin aceitam `minAppVersion` ou `min_app_version` no manifesto do pacote. O cabeçalho dos scripts de tarefas também aceita o campo. Informe a versão mínima, a ABI e os recursos necessários nos catálogos oficiais e personalizados. O host seleciona a versão compatível mais recente do canal ativo e mostra os recursos ausentes e os requisitos de atualização. O `init` dos provedores aceita `error_classifications` e `error_rules` opcionais, ambos com listas vazias por padrão. Os pacotes compatíveis existentes continuam legíveis. Ao usar um novo recurso do host, informe a versão mínima real em todos os locais e distribua o pacote original assinado.
+
+## 3.7.5 服务器兼容上游 3.7.6 声明的记录
+
+以下记录为此前两份提供商指南补丁的来源。本目录的现有补丁已包含上述 3.7.7 内容，请按上节命令应用。目标文件有改动时，先比对记录基线和变更内容。
 
 | 目标仓库 | 只读核对基线 | 补丁 |
 | --- | --- | --- |

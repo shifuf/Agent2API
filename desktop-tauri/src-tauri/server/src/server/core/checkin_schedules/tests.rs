@@ -230,6 +230,8 @@ fn switching_daily_activity_plugin_keeps_metadata_and_schedule_providers() {
                     needs_proxy: false,
                     refusal_finishes: Vec::new(),
                     refusal_markers: Vec::new(),
+                    error_classifications: Vec::new(),
+                    error_rules: Vec::new(),
                     admin_panels: vec![proto::AdminPanel::DailyKeepalive],
                     account_features: None,
                     checkin: Some(proto::CheckinInfo {
