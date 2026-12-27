@@ -22,6 +22,7 @@ pub struct Pending {
     pub origin: String,
     pub admin: String,
     pub bind_session: Option<String>,
+    pub mobile: bool,
     verifier: Zeroizing<String>,
     browser: [u8; 32],
     issued: Instant,
@@ -49,6 +50,7 @@ pub fn start(
     provider: Provider,
     admin: String,
     bind_session: Option<String>,
+    next: Option<&str>,
 ) -> Result<Started, Error> {
     let client = settings.client(provider);
     if !client.enabled
@@ -87,6 +89,7 @@ pub fn start(
             origin: settings.origin.clone(),
             admin,
             bind_session,
+            mobile: next == Some("/m"),
             verifier,
             browser: Sha256::digest(browser.as_bytes()).into(),
             issued: Instant::now(),

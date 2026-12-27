@@ -456,14 +456,21 @@ async fn read_login_methods(
                 return Err(GatewayError::with_status(502, "插件凭据文件声明无效"));
             }
         }
+        let (declarative_import, capture) = crate::server::core::plugin_host::wasm::desktop_login_declarations(
+            adapter.provider_id(), method.method_index,
+        );
+        let legacy_import = crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "desktop.credentials.v1");
         if method.local_only && method.browser_mode.as_deref() == Some("none")
-            && crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "desktop.credentials.v1") {
+            && (legacy_import || declarative_import) {
             method.kind = LoginMethodType::Desktop;
         }
         if matches!(method.kind, LoginMethodType::Desktop) && (!method.local_only || method.browser_mode.as_deref() != Some("none")
             || method.manual_callback || !method.prompts.is_empty()
-            || !crate::server::core::plugin_host::wasm::has_capability(adapter.provider_id(), "desktop.credentials.v1")) {
+            || !(legacy_import || declarative_import)) {
             return Err(GatewayError::with_status(502, "插件本机导入契约无效"));
+        }
+        if capture || (declarative_import && !legacy_import && matches!(method.kind, LoginMethodType::Desktop)) {
+            method.unavailable_reason.get_or_insert_with(|| login_text("此登录方式需要支持该插件的桌面应用，请选择其他登录方式"));
         }
         if method.local_only && matches!(method.kind, LoginMethodType::Api) {
             return Err(GatewayError::with_status(502, "本机登录不能进入复制 API 凭证路线"));

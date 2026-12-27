@@ -153,10 +153,10 @@ Launch at boot, automatic restart after a crash (`Restart=always`) and graceful 
 
 ### After installing
 
-Both platforms are the same — open a browser:
+`/` is the public homepage. `/shifufadmin` is the only web sign-in page for administrators. If you set `AGENT2API_PANEL_PORT`, use that port in the URL below.
 
 ```
-http://<server-ip>:3065/
+http://<server-ip>:3065/shifufadmin
 ```
 
 1. The first visit walks you through **registering the admin account** (it can also be preset with an environment variable, see below)
@@ -219,7 +219,7 @@ docker run -d --name agent2api --restart unless-stopped \
   ghcr.io/shifuf/agent2api:latest
 ```
 
-Open `http://<host>:3065` in a browser — the first visit walks you through **registering the admin account**; log in and create an API key in the "Gateway Keys" page for your clients — `http://<host>:3065/v1` is the OpenAI-compatible endpoint (it refuses to forward until the first key exists). All state (SQLite database / config / logs) lives in the `./data` volume.
+Open `http://<host>:3065/shifufadmin` in a browser — the first visit walks you through **registering the admin account**; log in and create an API key in the "Gateway Keys" page for your clients — `http://<host>:3065/v1` is the OpenAI-compatible endpoint (it refuses to forward until the first key exists). All state (SQLite database / config / logs) lives in the `./data` volume.
 
 Compose users (images are published for amd64 and arm64):
 

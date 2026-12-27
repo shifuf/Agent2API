@@ -112,7 +112,7 @@ export function Toast() {
  *     浏览器（PWA）跳服务端登录页，带回跳。
  *   · `key`   —— 兼容模式（没注册管理员）没配 Key：就地输入，存 localStorage
  *
- * 为什么 APK 不能跳 `/login`：那个页面由网关出，而 APK 的界面在包里 ——
+ * 为什么 APK 不能跳 `/shifufadmin`：那个页面由网关出，而 APK 的界面在包里 ——
  * 跳过去等于离开应用、进一个风格不一致的网页，而且跨源之后服务端种的
  * cookie 也带不回来（见 lib/servers.ts 的说明）。
  */
@@ -154,7 +154,7 @@ export function AuthGate() {
         {state.authLost === 'key' && <Input type='password' value={key} onChange={event => setKey(event.target.value)} placeholder='sk-…' autoComplete='off' />}
       </DialogBody>
       <DialogFooter>
-        {state.authLost === 'login' ? <Button size='touch' className='w-full' onClick={() => { window.location.href = '/login?next=%2Fm' }}>{t('去登录')}</Button>
+        {state.authLost === 'login' ? <Button size='touch' className='w-full' onClick={() => { window.location.href = '/shifufadmin?next=%2Fm' }}>{t('去登录')}</Button>
           : <Button size='touch' className='w-full' onClick={() => void submit()} disabled={busy || !key.trim()}>{busy ? t('验证中…') : t('保存并继续')}</Button>}
       </DialogFooter>
     </DialogContent>

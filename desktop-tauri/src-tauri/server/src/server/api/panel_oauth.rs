@@ -250,7 +250,7 @@ pub async fn get_oauth_start(
 
     let Some(provider) = OauthProvider::parse(provider_raw) else {
         return redirect_to(
-            &format!("/login?oauth_error={}{next_suffix}", url_encode_query("不支持的第三方登录提供商")),
+            &format!("/shifufadmin?oauth_error={}{next_suffix}", url_encode_query("不支持的第三方登录提供商")),
             None,
         );
     };
@@ -262,7 +262,7 @@ pub async fn get_oauth_start(
                 html_popup_result(false, "无法发起授权", &msg)
             } else {
                 redirect_to(
-                    &format!("/login?oauth_error={}{next_suffix}", url_encode_query(&msg)),
+                    &format!("/shifufadmin?oauth_error={}{next_suffix}", url_encode_query(&msg)),
                     None,
                 )
             }
@@ -330,15 +330,15 @@ pub async fn get_oauth_callback(
 
     match (result.session, result.ticket, result.error) {
         (Some(session), Some(ticket), None) => redirect_to(
-            &format!("/login?oauth_ticket={}{next_suffix}", url_encode_query(&ticket)),
+            &format!("/shifufadmin?oauth_ticket={}{next_suffix}", url_encode_query(&ticket)),
             Some(&session.session_cookie),
         ),
         (_, _, Some(err)) => redirect_to(
-            &format!("/login?oauth_error={}{next_suffix}", url_encode_query(&err)),
+            &format!("/shifufadmin?oauth_error={}{next_suffix}", url_encode_query(&err)),
             None,
         ),
         _ => redirect_to(
-            &format!("/login?oauth_error={}{next_suffix}", url_encode_query("登录验证未完成")),
+            &format!("/shifufadmin?oauth_error={}{next_suffix}", url_encode_query("登录验证未完成")),
             None,
         ),
     }

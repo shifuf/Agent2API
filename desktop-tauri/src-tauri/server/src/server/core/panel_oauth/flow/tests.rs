@@ -13,6 +13,7 @@ fn started(settings: &Settings, provider: Provider, session: Option<&str>) -> Pe
         provider,
         "fixture-admin".into(),
         session.map(str::to_owned),
+        Some(if session.is_some() { "//example.test" } else { "/m" }),
     )
     .unwrap();
     let url = url::Url::parse(&start.url).unwrap();
@@ -57,6 +58,7 @@ fn started(settings: &Settings, provider: Provider, session: Option<&str>) -> Pe
         session,
     )
     .unwrap();
+    assert_eq!(flow.mobile, session.is_none());
     assert_eq!(
         URL_SAFE_NO_PAD.encode(Sha256::digest(flow.verifier.as_bytes())),
         params["code_challenge"]
@@ -88,7 +90,7 @@ async fn mock_identity_provider_binds_only_subject_and_current_admin_revision() 
         client.enabled = true;
         client.client_id = "fixture".into();
         client.secret = "fixture-secret".into();
-        assert!(start(&settings, provider, "fixture-admin".into(), None).is_err());
+        assert!(start(&settings, provider, "fixture-admin".into(), None, None).is_err());
         let bind = started(&settings, provider, Some("admin session"));
         let subject = exchange(
             &bind,

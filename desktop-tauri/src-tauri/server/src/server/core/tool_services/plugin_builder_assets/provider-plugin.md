@@ -174,6 +174,13 @@ Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.
 
 ## 7. Protocol Change Log
 
+### Custom 3.7.5 server with this fix — upstream 3.7.6 provider manifests
+
+- Pair each optional `wasm.json` declaration with its capability in `requires`. For `desktop_credentials` declare `desktop.credentials.declarative.v1`, `accounts.cas.v1` and `login.forms.v1`. For `webview_capture` declare `login.webview-capture.v1` and `login.forms.v1`. The server strictly validates the declarations and origin scope. Credential reads and embedded WebView capture require a compatible desktop host. Offer an alternative login method on servers.
+- Packages requiring `crypto.pow.v1` cannot be installed or updated on this server. An installed compatible version can continue to run.
+- In `managed_login.custom_loopback_profiles`, only exact built-in IDs are reserved. For example, `trae.pkce.v1` is reserved and `trae.pkce.v2` may be custom. The host still checks method indices, authorization origins, callback addresses and ports.
+- Existing `protocol: 1` and `abi: 1` plugins need no changes. Deploy the patched gateway before installing original signed packages that use the new declarations.
+
 ### After `3.6.11` — Static Outbound Keyword Replacement Rules in `wasm.json` (`sanitize_rules`)
 
 - **What changed**:

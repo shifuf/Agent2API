@@ -168,7 +168,9 @@ export function setActiveServer(id: string): void {
 }
 
 const KEY_STORAGE = (id: string) => `agent2api.webKey.${id}`
-const PANEL_AUTH = (id: string) => `agent2api.panelAuth.${id}`
+// 网页登录、续期和退出共用 login.html / web_shim 的同源会话。原生端仍按服务器隔离。
+const PANEL_AUTH = (id: string) =>
+  id === 'origin' && !isPackaged() ? 'agent2api.panelAuth' : `agent2api.panelAuth.${id}`
 
 export type PanelAuth = {
   access?: string

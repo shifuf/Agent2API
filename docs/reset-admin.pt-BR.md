@@ -78,9 +78,9 @@ Reinicie o programa (`docker compose start` no Docker) e abra o painel:
 
 - **Desktop**: a janela vai direto para a interface principal (sem administrador = sem
   login). Para definir uma senha novamente, abra **Configurações → Conta** — ela indicará
-  a página de login para o registro; você também pode abrir `http://127.0.0.1:3065/login`
+  a página de login para o registro; você também pode abrir `http://127.0.0.1:3065/shifufadmin`
   diretamente.
-- **Servidor / Docker**: abrir o painel redireciona para a página de login, que mostra
+- **Servidor / Docker**: abra `/shifufadmin` na porta do painel. A página exibirá
   **"Primeiro uso: crie uma conta de administrador"**. Preencha usuário e senha.
 
 Depois do registro, o painel volta a exigir login.

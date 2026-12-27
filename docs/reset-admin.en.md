@@ -77,8 +77,8 @@ Restart the program (`docker compose start` for Docker) and open the panel:
 
 - **Desktop**: the window goes straight to the main UI (no administrator = no login).
   To set a password again, open **Settings → Account** — it will point you to the
-  login page for registration; you can also open `http://127.0.0.1:3065/login` directly.
-- **Server / Docker**: opening the panel redirects to the login page, which shows
+  login page for registration; you can also open `http://127.0.0.1:3065/shifufadmin` directly.
+- **Server / Docker**: open `/shifufadmin` on the panel port. The page shows
   **"First use: create an administrator account"**. Fill in a username and password.
 
 After registering, the panel requires sign-in again.

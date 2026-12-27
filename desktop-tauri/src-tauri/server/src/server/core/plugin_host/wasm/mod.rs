@@ -21,6 +21,7 @@ mod doubao_upload;
 mod doubao_turn;
 mod deepseek_pow;
 mod monkeycode_cap;
+pub(crate) mod webview_capture;
 pub(crate) mod codearts_login;
 mod client_device;
 mod doubao_rewards;
@@ -170,6 +171,30 @@ pub fn owns(provider: &str) -> bool {
 pub(crate) fn has_capability(provider: &str, capability: &str) -> bool {
     super::host_for_provider(provider).and_then(|host| host.options.wasm.clone())
         .is_some_and(|options| options.allows(capability))
+}
+
+pub(crate) fn desktop_login_declarations(provider: &str, method: u64) -> (bool, bool) {
+    let Some(host) = super::host_for_provider(provider) else { return (false, false) };
+    let Some(options) = &host.options.wasm else { return (false, false) };
+    let manifest = &options.manifest;
+    let capture = manifest.webview_capture.as_ref().and_then(|d| d.rule_for_method(method));
+    (manifest.desktop_credentials.is_some(), capture.is_some())
+}
+
+pub(crate) fn uses_legacy_loopback_profile(provider: &str, legacy_profile_ids: &[&str]) -> bool {
+    let Some(host) = super::host_for_provider(provider) else {
+        return true;
+    };
+    let Some(options) = host.options.wasm.as_ref() else {
+        return true;
+    };
+    let Some(declaration) = options.manifest.managed_login.as_ref() else {
+        return true;
+    };
+    declaration
+        .loopback_profiles
+        .iter()
+        .any(|id| legacy_profile_ids.contains(&id.as_str()))
 }
 
 pub(crate) fn claim_verification_providers() -> Vec<String> {

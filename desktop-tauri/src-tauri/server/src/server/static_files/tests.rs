@@ -20,7 +20,7 @@ impl UiFixture {
         if let Some(etag) = etag {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
-        serve(request.body(Body::empty()).unwrap(), self.0.clone()).await
+        serve(request.body(Body::empty()).unwrap(), Some(self.0.clone()), None).await
     }
 }
 
@@ -36,13 +36,13 @@ async fn text(response: AxumResponse) -> String {
 #[tokio::test]
 async fn upstream_compat_html_and_service_worker_always_return_fresh_bodies() {
     let ui = UiFixture::new();
-    for (name, uri) in [("index.html", "/"), ("login.html", "/login"), ("sw.js", "/sw.js")] {
+    for (name, uri) in [("index.html", "/shifufadmin?from=login"), ("login.html", "/shifufadmin?oauth_error=fixture"), ("sw.js", "/sw.js")] {
         ui.write(name, "<head></head><body>fixture</body>");
         let first = ui.get(uri, None).await;
         let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
         let repeated = ui.get(uri, Some(&etag)).await;
         assert_eq!(repeated.status(), StatusCode::OK, "{name}");
-        assert_eq!(repeated.headers()[header::CACHE_CONTROL], "no-store", "{name}");
+        assert_eq!(repeated.headers()[header::CACHE_CONTROL], "no-store, no-cache, must-revalidate", "{name}");
         assert!(text(repeated).await.contains("fixture"));
     }
 }
@@ -53,7 +53,7 @@ async fn upstream_compat_ordinary_assets_keep_conditional_requests() {
     ui.write("app.js", "window.fixture=1;");
     let first = ui.get("/app.js", None).await;
     let etag = first.headers()[header::ETAG].to_str().unwrap().to_owned();
-    assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "no-cache, must-revalidate");
     assert_eq!(ui.get("/app.js", Some(&etag)).await.status(), StatusCode::NOT_MODIFIED);
     ui.write("app.js", "window.fixture=222;");
     assert_eq!(text(ui.get("/app.js", Some(&etag)).await).await, "window.fixture=222;");
@@ -66,7 +66,7 @@ async fn upstream_compat_local_html_assets_follow_their_own_versions() {
     ui.write("app.css", "body{}");
     ui.write("app.js", "window.fixture=1;");
     ui.write("icon.svg", "<svg/>");
-    let before = text(ui.get("/login", None).await).await;
+    let before = text(ui.get("/shifufadmin?oauth_error=fixture", None).await).await;
     assert!(before.contains("./app.css?v="));
     assert!(!before.contains("v=old"));
     assert!(before.contains("#theme\""));
@@ -75,7 +75,7 @@ async fn upstream_compat_local_html_assets_follow_their_own_versions() {
     assert!(before.contains("https://example.test/remote.js\""));
     assert!(before.contains("<!-- <script src=\"ignored.js\"></script> -->"));
     ui.write("app.js", "window.fixture=123456;");
-    let after = text(ui.get("/login", None).await).await;
+    let after = text(ui.get("/shifufadmin?oauth_error=fixture", None).await).await;
     assert_ne!(before, after, "asset changes must update HTML even when its file is unchanged");
 }
 
@@ -84,6 +84,6 @@ async fn upstream_compat_index_keeps_the_web_bridge_before_local_scripts() {
     let ui = UiFixture::new();
     ui.write("index.html", "<head><script src=\"app.js\"></script></head>");
     ui.write("app.js", "window.fixture=1;");
-    let body = text(ui.get("/", None).await).await;
+    let body = text(ui.get("/shifufadmin?from=login", None).await).await;
     assert!(body.find("workbuddyDesktop").unwrap() < body.find("src=\"app.js?v=").unwrap());
 }

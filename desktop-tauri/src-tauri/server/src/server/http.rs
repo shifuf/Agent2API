@@ -1197,23 +1197,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
                 if ui_dir.is_none() && ui_assets.is_none() {
                     return not_found(request).await;
                 }
-                // 未登录打开面板首页 → 先去登录页（见 `panel_boot_redirect`）。
-                // 必须排在出 index.html 之前：主界面一加载就会由 app.js 与各页面岛
-                // 并发打出十几条 `/api/*`，未登录时它们全部 401，等于空跑一轮。
-                if let Some(location) = panel_boot_login_location(&request) {
-                    match panel_auth_for_request().await {
-                        Ok(true) => return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response(),
-                        Ok(false) => {},
-                        Err(response) => return response,
-                    }
-                }
-                if let Some(dir) = ui_dir {
-                    super::static_files::serve(request, dir).await
-                } else if let Some(assets) = ui_assets {
-                    super::static_files::serve_embedded(request, assets).await
-                } else {
-                    not_found(request).await
-                }
+                super::static_files::serve(request, ui_dir, ui_assets).await
             }
         })
         // 方法不匹配的兜底：Node 版没有 405 概念，一律落到 404 分支，
@@ -1498,7 +1482,12 @@ async fn cors(request: Request, next: Next) -> Response {
         && !path.starts_with("/v1beta/")
         && !path.starts_with("/claude-desktop/v1/")
     {
-        let query = if path.starts_with("/api/panel/oauth/") { String::new() } else { request.uri().query().map(|q| format!("?{q}")).unwrap_or_default() };
+        // The panel callback lands on /shifufadmin with a one-time OAuth ticket.
+        let query = if path.starts_with("/api/panel/oauth/") || path == "/shifufadmin" {
+            String::new()
+        } else {
+            request.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+        };
         let line = format!("← {method} {path}{query}");
         if is_self_observability_path(&path) {
             logging::console_line("[HTTP]", &line);
@@ -1539,77 +1528,9 @@ async fn capture_inbound_request_id(request: Request, next: Next) -> Response {
     scope_downstream_request_id_from_headers(&headers, next.run(request)).await
 }
 
-/// 未登录打开面板首页时，先送去登录页（`None` = 照常出静态文件）。
-///
-/// ── 为什么要在服务端拦 ──────────────────────────────────────
-/// 静态托管在鉴权中间件**之外**（面板页面本身不该要凭证，否则登录页也拿不到），
-/// 于是浏览器打开 `/` 时先拿到 index.html，主界面随即由 app.js（`refresh()`）
-/// 与各页面岛（挂载即 load）并发打出十几条 `/api/*` —— 未登录时全部 401。
-/// 那批请求对用户毫无用处（页面下一秒就被 web_shim 的 401 分支带去 /login），
-/// 只是把「面板会话无效」刷满日志、顶起侧栏的未读错误徽标。
-///
-/// ── 为什么用 302 + 一个查询标记，而不是单纯判会话 ──────────
-/// 中转环境（fnOS docker 管理页这类）里会话靠 localStorage 里的
-/// `x-panel-token` 请求头传递 —— 而浏览器**顶层导航**（地址栏回车、刷新、
-/// `location.href`）不可能带自定义头。只按 `session_valid` 判的话：登录成功 →
-/// 跳 `/`（不带头的导航）→ 服务端判未登录 → 302 回 `/login` → 登录页发现
-/// 「已登录」→ 又跳 `/` …… 无限循环，而用户在每一步看到的都是正常页面。
-///
-/// 所以放行条件是「会话有效 **或** 这一跳已经是从登录页转过来的」
-/// （`?from=login`）。带标记时照常出 index.html，页面里的 API 请求会带
-/// 正确的头（shim 从 localStorage 取），由它自己判真正是否登录。
-/// 这个标记是**一次性**的：登录页跳过来时自己带上，服务端不记任何状态 ——
-/// 恶意方带这个参数只是拿到一张 index.html，`/api/*` 的准入一步都没放松。
-fn panel_boot_login_location(request: &Request) -> Option<&'static str> {
-    // 只拦面板首页本身：静态资源（app.js / ui.css / i18n/*）与登录页必须照常出，
-    // 否则登录页会白屏，首页也永远加载不完。
-    //
-    // `/m` 与 `/m.html` 是手机端入口，同一道闸门同样适用 —— 未登录时先回登录页，
-    // 而不是先出一屏会全部 401 的空壳。手机端整页只有一次导航（其余是 XHR），
-    // 所以这里放行后不会再有第二次顶层跳转。
-    let path = request.uri().path();
-    let is_mobile = path == "/m" || path == "/m.html";
-    let is_admin = path == "/shifufadmin" || path == "/shifufadmin/";
-    if path != "/" && path != "/index.html" && !is_mobile && !is_admin {
-        return None;
-    }
-    // 只拦浏览器的页面导航：GET/HEAD。脚本化的探测（curl、健康检查）不在此列。
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return None;
-    }
-    // 只有「注册过管理员」才跳。两种形态必须放行：
-    //   · **桌面形态**（未开网页面板）根本走不到这里；
-    //   · **兼容模式**（`AGENT2API_PROXY_API_KEY` 预置了 Key、没有管理员）：
-    //     这类部署的浏览器面板靠 localStorage 里的 API Key 工作（shim 的
-    //     `x-api-key`），而顶层导航带不了自定义头 —— 在这里判「没会话」会把
-    //     它们全推去登录页，而登录页的会话探测同样不带 Key，等于把人锁在外面。
-    //     那种形态下的 401 走的是下面「未注册闸门」分支，本来就不记日志。
-    if crate::server::access::session_valid(request.headers()) {
-        return None;
-    }
-    // 刚从登录页转过来：放行这一趟（理由见上，防中转环境的跳转循环）
-    let from_login = request
-        .uri()
-        .query()
-        .is_some_and(|query| query.split('&').any(|pair| pair == "from=login"));
-    if from_login {
-        return None;
-    }
-    // 302（不是 301）：浏览器不缓存这次判定 —— 登录之后同一个地址必须立刻能进面板。
-    // 手机端带上 `next=/m`，登录页据此回到手机面板而不是桌面面板
-    // （白名单校验在 login.html 的 postLoginTarget 里）。
-    Some(if is_mobile {
-        "/login?next=%2Fm"
-    } else if is_admin {
-        "/login?next=%2Fshifufadmin"
-    } else {
-        "/login"
-    })
-}
-
 // The administrator record shares SQLite's connection with background writers.
 // A busy database must not park an HTTP worker during normal panel navigation.
-async fn panel_auth_for_request() -> Result<bool, Response> {
+pub(super) async fn panel_auth_for_request() -> Result<bool, Response> {
     tokio::task::spawn_blocking(crate::server::access::panel_auth_enabled).await
         .map_err(|_| errors::management_error(503, "暂时无法检查管理员状态，请重试"))
 }
@@ -1753,7 +1674,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     // 管理员还没注册（也没用环境变量预置）：/api/* 只放行 /api/panel/
     // 前缀的认证边界端点（status / setup / login / refresh / logout ——
     // 登录页依赖它们），其余一律 401 panel_login_required，web_shim 收到
-    // 后会整页跳到 /login 的注册表单。没有这道闸，面板前端拿到放行的
+    // 后会整页跳到 /shifufadmin 的注册表单。没有这道闸，面板前端拿到放行的
     // 200 会直接进主界面，「部署完先注册」就成了可绕过的一步。
     //
     // 两个例外必须放行，否则闸门会把既有部署形态打断：
@@ -2613,6 +2534,83 @@ mod body_limit_tests {
                     assert_eq!(resp.status(), StatusCode::OK);
                     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
                     assert_eq!(std::str::from_utf8(&body).unwrap(), "203.0.113.99");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn canonical_panel_entry_and_login_api_are_distinct() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::canonical_panel_entry_and_login_api_are_distinct"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    use crate::server::access;
+                    use axum::extract::ConnectInfo;
+                    use std::net::SocketAddr;
+
+                    async fn send(app: &Router, method: Method, path: &str, cookie: &str) -> Response {
+                        let req = Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 10000))))
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())
+                            .unwrap();
+                        app.clone().oneshot(req).await.unwrap()
+                    }
+
+                    async fn page(app: &Router, path: &str, cookie: &str) -> String {
+                        let response = send(app, Method::GET, path, cookie).await;
+                        assert_eq!(response.status(), StatusCode::OK, "{path}");
+                        let body = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+                        String::from_utf8(body.to_vec()).unwrap()
+                    }
+
+                    let (mut state, directory) = test_state();
+                    access::set_panel_gate(true);
+                    for name in ["index", "login", "m"] {
+                        std::fs::write(directory.path().join(format!("{name}.html")), format!("{name}-fixture")).unwrap();
+                    }
+                    state.set_ui_dir(directory.path().to_path_buf());
+                    let gateway = gateway_router(state.clone());
+                    let response = send(&gateway, Method::GET, "/shifufadmin", "").await;
+                    // 独立 API 端口的兜底路由先执行 Key 校验，不提供面板静态页。
+                    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+                    assert!(config::replace_api_keys(json!([])));
+                    let session = access::IssuedSession::new_session();
+                    let cookie = session.session_cookie.split(';').next().unwrap();
+                    for app in [panel_router(state.clone()), router(state)] {
+                        assert!(page(&app, "/", "").await.contains("/shifufadmin"));
+                        assert!(page(&app, "/shifufadmin", "").await.contains("login-fixture"));
+                        assert!(page(&app, "/shifufadmin", cookie).await.contains("index-fixture"));
+                        assert!(page(&app, "/shifufadmin?oauth_ticket=fixture", cookie).await.contains("login-fixture"));
+                        assert!(page(&app, "/shifufadmin?from=login", "").await.contains("index-fixture"));
+                        assert!(page(&app, "/m", cookie).await.contains("m-fixture"));
+                        let head = send(&app, Method::HEAD, "/shifufadmin", "").await;
+                        assert_eq!(head.status(), StatusCode::OK);
+                        assert!(axum::body::to_bytes(head.into_body(), 1).await.unwrap().is_empty());
+                        for path in ["/m", "/m.html"] {
+                            let response = send(&app, Method::GET, path, "").await;
+                            assert_eq!(response.status(), StatusCode::FOUND);
+                            assert_eq!(response.headers()[header::LOCATION], "/shifufadmin?next=%2Fm");
+                        }
+                        for path in ["/api/config?from=login", "/api/session/login/methods"] {
+                            let response = send(&app, Method::GET, path, "").await;
+                            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                        }
+                        let response = send(&app, Method::POST, "/api/panel/login", "").await;
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST); // no admin yet
+                        for next in ["%2Fm", "%2F%2Fexample.org"] {
+                            let start = format!("/api/panel/oauth/start?provider=invalid&next={next}");
+                            let response = send(&app, Method::GET, &start, "").await;
+                            assert_eq!(response.status(), StatusCode::FOUND);
+                            let location = response.headers()[header::LOCATION].to_str().unwrap();
+                            assert!(location.starts_with("/shifufadmin?oauth_error="));
+                            assert_eq!(location.contains("&next="), next == "%2Fm");
+                        }
+                    }
                 });
             },
         );

@@ -160,10 +160,10 @@ journalctl -u agent2api -f
 
 ### 装完之后
 
-两个平台都一样 —— 打开浏览器：
+`/` 是公开首页。`/shifufadmin` 是管理网页唯一的登录入口。若设置了 `AGENT2API_PANEL_PORT`，请使用该面板端口打开以下地址。
 
 ```
-http://<服务器IP>:3065/
+http://<服务器IP>:3065/shifufadmin
 ```
 
 1. 首次进入会引导**注册管理员账号**（也可以用环境变量预置，见下）
@@ -231,7 +231,7 @@ docker run -d --name agent2api --restart unless-stopped \
   ghcr.io/shifuf/agent2api:latest
 ```
 
-浏览器打开 `http://<主机>:3065`，首次进入会引导**注册管理员账号**；登录后在「网关 Key」页建一把 API Key 给客户端用 —— `http://<主机>:3065/v1` 即 OpenAI 兼容端点（未建 Key 前拒绝转发）。状态（SQLite 库 / 配置 / 日志）都在 `./data` 一个卷里。
+浏览器打开 `http://<主机>:3065/shifufadmin`，首次进入会引导**注册管理员账号**；登录后在「网关 Key」页建一把 API Key 给客户端用 —— `http://<主机>:3065/v1` 即 OpenAI 兼容端点（未建 Key 前拒绝转发）。状态（SQLite 库 / 配置 / 日志）都在 `./data` 一个卷里。
 
 compose 用户（amd64 / arm64 都有镜像）：
 

@@ -147,10 +147,10 @@ export async function panelLogout(): Promise<boolean> {
     // 只撤销服务端会话而不清本地，下次启动壳仍会拿着死令牌去试，
     // 表现为「每次开机都要多绕一次登录页」。
     await shared().workbuddyDesktop?.panelSessionClear?.()
-    // 桌面窗口的页面来自 tauri://，站内路径 `/login` 不存在（那是 headless
+    // 桌面窗口的页面来自 tauri://，站内路径 `/shifufadmin` 不存在（那是 headless
     // 静态托管的路径）。两种形态各回各的登录页。
     const desktop = shared().workbuddyDesktop?.platform !== 'web'
-    window.location.href = desktop ? 'login.html' : '/login'
+    window.location.replace(desktop ? 'login.html' : '/shifufadmin')
     return true
   } catch (error) {
     toast(t('退出失败：{message}', { message: errorMessage(error) }), 'err')

@@ -429,7 +429,7 @@ fn apply_security_gates(scheme: &str) {
         } else {
             logging::log(
                 "[Security]",
-                &format!("⚠️  尚未注册管理员且未配置 API Key：请立即打开 {scheme}://<面板地址>/login 完成首次注册"),
+                &format!("⚠️  尚未注册管理员且未配置 API Key：请立即打开 {scheme}://<面板地址>/shifufadmin 完成首次注册"),
             );
             logging::log(
                 "[Security]",

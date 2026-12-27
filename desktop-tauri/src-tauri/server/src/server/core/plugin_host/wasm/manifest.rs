@@ -23,6 +23,11 @@ pub const CAPABILITIES: &[&str] = &[
     "crypto.deepseek-pow.v1", "crypto.monkeycode-cap.v1", "desktop.launch.v1", "resources.cookie-file.v1", "credential.kiro-external-refresh.v1",
     "antigravity.acp.v1",
 ];
+// 解析跨平台包中的桌面声明，保留在权限预览中。它们不授予服务器执行权限。
+const DECLARATIONS_ONLY: &[&str] = &[
+    super::webview_capture::CAPABILITY,
+    super::desktop_credentials::declarative::CAPABILITY,
+];
 /// 已从主程序下线的旧能力名：旧版插件若仍声明这些能力，可明确引导用户更新插件。
 const RETIRED_CAPABILITIES: &[&str] = &[
     "credentials.legacy-import.v1",
@@ -41,6 +46,10 @@ pub struct Manifest {
     pub desktop_launch: Option<super::desktop_launch::declaration::Declaration>,
     #[serde(default)]
     pub managed_login: Option<super::managed_policy::Declaration>,
+    #[serde(default)]
+    pub webview_capture: Option<super::webview_capture::Declaration>,
+    #[serde(default)]
+    pub desktop_credentials: Option<super::desktop_credentials::declarative::Declaration>,
     #[serde(default, deserialize_with = "super::managed_task::declaration::optional")]
     pub(crate) managed_task: Option<super::managed_task::declaration::Declaration>,
     #[serde(default)]
@@ -110,9 +119,12 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
     let mut spec: Manifest = super::managed_task::declaration::parse_object(text, 32 * 1024)
         .map_err(|_| "Wasm 权限清单格式无效")?;
     if spec.abi != ABI { return Err(format!("插件需要 Wasm 接口 {}，当前支持 {}", spec.abi, ABI)); }
-    if spec.requires.len() > CAPABILITIES.len() { return Err("Wasm 能力声明过多".into()); }
+    if spec.requires.len() > CAPABILITIES.len() + DECLARATIONS_ONLY.len() { return Err("Wasm 能力声明过多".into()); }
     for capability in &spec.requires {
-        if !CAPABILITIES.contains(&capability.as_str()) {
+        if !CAPABILITIES.contains(&capability.as_str()) && !DECLARATIONS_ONLY.contains(&capability.as_str()) {
+            if capability == "crypto.pow.v1" {
+                return Err("此插件需要 crypto.pow.v1，当前服务器不支持该能力".into());
+            }
             if RETIRED_CAPABILITIES.contains(&capability.as_str()) {
                 return Err(format!("当前插件版本过旧，所依赖的旧能力（{capability}）已下线，请更新插件到最新版本"));
             }
@@ -129,6 +141,8 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         ("desktop.launch.v1", &["accounts.cas.v1"][..]),
         ("antigravity.acp.v1", &["accounts.cas.v1", "chat.stream.v1", "catalog.v1", "login.forms.v1"][..]),
         ("desktop.credentials.v1", &["accounts.cas.v1", "login.forms.v1", "native.helpers.v1"][..]),
+        ("desktop.credentials.declarative.v1", &["accounts.cas.v1", "login.forms.v1"][..]),
+        ("login.webview-capture.v1", &["login.forms.v1"][..]),
         ("http.managed-task.v1", &["http.v1", "accounts.cas.v1", "chat.stream.v1", "request.context.v1"][..]),
         ("crypto.deepseek-pow.v1", &["http.v1", "http.timeout.v1", "accounts.cas.v1", "chat.stream.v1", "clock.v1"][..]),
         ("crypto.monkeycode-cap.v1", &["http.v1", "http.timeout.v1", "accounts.cas.v1", "clock.v1"][..]),
@@ -232,6 +246,10 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         return Err("本机启动必须同时声明能力与客户端范围".into());
     }
     if let Some(declaration) = &spec.desktop_launch { declaration.validate()?; }
+    if requires(super::desktop_credentials::declarative::CAPABILITY) != spec.desktop_credentials.is_some() {
+        return Err("声明式本机凭据必须同时声明能力与 desktop_credentials 配置".into());
+    }
+    if let Some(declaration) = &spec.desktop_credentials { declaration.validate()?; }
     if requires("login.managed.v1") != spec.managed_login.is_some() {
         return Err("托管登录必须同时声明能力和受控登录方式".into());
     }
@@ -269,6 +287,12 @@ pub(crate) fn read_bytes(dir: &Path, manifest: &proto::PackManifest, text: &[u8]
         if spec.account_origin.as_ref().is_some_and(|declaration| super::origin_policy::overlaps_account_origin(origin, declaration)) {
             return Err("账号委托域名不能同时声明为静态网络来源，请使用受控账号来源入口".into());
         }
+    }
+    if requires(super::webview_capture::CAPABILITY) != spec.webview_capture.is_some() {
+        return Err("网页抓登录必须同时声明能力与 webview_capture 规则".into());
+    }
+    if let Some(declaration) = &spec.webview_capture {
+        declaration.validate(&spec.origins)?;
     }
     let sanitize_ruleset = if spec.sanitize_rules.is_empty() {
         None
@@ -311,7 +335,7 @@ impl Options {
     }
 
     pub fn allows(&self, capability: &str) -> bool {
-        self.manifest.requires.iter().any(|item| item == capability)
+        !DECLARATIONS_ONLY.contains(&capability) && self.manifest.requires.iter().any(|item| item == capability)
     }
 
     pub fn check_url(&self, value: &str, websocket: bool) -> Result<(), proto::WireError> {

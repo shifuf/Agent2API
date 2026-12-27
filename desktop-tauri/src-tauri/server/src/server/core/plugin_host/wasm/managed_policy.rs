@@ -182,13 +182,21 @@ fn approved(provider: &str, method: u64, id: &str) -> Option<Profile> {
     }
 }
 
+const LEGACY_BUILTIN_PROFILE_IDS: &[&str] = &[
+    "autoclaw-intl.zai.v1",
+    "autoclaw-intl.google.v1",
+    CATPAW_PROFILE,
+    KIRO_PORTAL_PROFILE,
+    KIRO_AWS_PROFILE,
+    TRAE_PROFILE,
+];
 fn valid_custom_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 64
         && bytes[0].is_ascii_lowercase()
         && bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'.' | b'_' | b'-'))
-        && !["autoclaw-intl.", "catpaw.", "kiro.", "trae."].iter().any(|prefix| id.starts_with(prefix))
+        && !LEGACY_BUILTIN_PROFILE_IDS.contains(&id)
 }
 
 fn valid_custom_path(path: &str) -> bool {
@@ -462,5 +470,41 @@ mod tests {
         }))
         .expect("deserialize");
         assert!(bad_redirect_param.validate("demo-provider").is_err());
+    }
+    #[test]
+    fn custom_loopback_allows_migrated_v2_ids_and_blocks_legacy_collisions() {
+        let valid: Declaration = serde_json::from_value(json!({
+            "methods": [0],
+            "custom_loopback_profiles": [
+                {
+                    "id": "trae.pkce.v2",
+                    "method": 0,
+                    "host": "127.0.0.1",
+                    "path": "/authorize",
+                    "ports": [0],
+                    "authorization_origins": ["https://www.trae.cn"]
+                }
+            ]
+        }))
+        .expect("deserialize v2 profiles");
+        valid.validate("trae").expect("migrated profile");
+        assert!(valid.profile("trae", 0, "trae.pkce.v2").unwrap().generic.is_some());
+        assert!(valid.profile("trae", 1, "trae.pkce.v2").is_none());
+
+        for legacy in LEGACY_BUILTIN_PROFILE_IDS {
+            let collides: Declaration = serde_json::from_value(json!({
+                "methods": [0],
+                "custom_loopback_profiles": [{
+                    "id": legacy,
+                    "method": 0,
+                    "host": "127.0.0.1",
+                    "path": "/cb",
+                    "ports": [0],
+                    "authorization_origins": ["https://auth.example.com"]
+                }]
+            }))
+            .expect("deserialize collision");
+            assert!(collides.validate("any-provider").is_err(), "{legacy} should be rejected");
+        }
     }
 }

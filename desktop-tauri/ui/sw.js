@@ -31,7 +31,7 @@
  * 填的表单会被一次自动刷新清掉。页面侧在设置页给「重启以更新」按钮。
  */
 
-const CACHE = 'agent2api-mobile-882492b128fd'
+const CACHE = 'agent2api-mobile-0f86c9a23c22'
 
 /** 预缓存的外壳文件（相对 SW 所在目录，即 `ui/` 根） */
 const SHELL = [
@@ -62,7 +62,7 @@ function isEntryNavigation(request, url) {
  * 预缓存一个文件。
  *
  * 不用 `cache.add` 是因为它会**跟随重定向**：未登录时 `/m.html` 会 302 到
- * `/login`，`cache.add` 会把那张登录页存成入口页 —— 之后离线打开就是登录页。
+ * `/shifufadmin`，`cache.add` 会把那张登录页存成入口页 —— 之后离线打开就是登录页。
  * 这里显式取一次，跟随了重定向的响应直接丢弃（留给下次在线访问时再存）。
  */
 async function precache(cache, item) {
@@ -122,7 +122,7 @@ self.addEventListener('fetch', event => {
     event.respondWith(
       fetch(request)
         .then(response => {
-          // 只缓存「直接命中」的响应。会话过期时服务器会 302 到 /login，
+          // 只缓存「直接命中」的响应。会话过期时服务器会 302 到 /shifufadmin，
           // fetch 跟随重定向后拿到的是一张 200 的登录页 —— 存进入口页缓存
           // 的话，下次离线打开看到的就是登录页（而离线根本登不了）。
           if (response.ok && !response.redirected) {

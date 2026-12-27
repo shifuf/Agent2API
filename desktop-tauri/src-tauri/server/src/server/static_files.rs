@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{header, Request, Response, StatusCode};
-use axum::response::Response as AxumResponse;
+use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode, Uri};
+use axum::response::{IntoResponse, Response as AxumResponse};
 
 use crate::server::errors;
 
@@ -60,40 +60,95 @@ fn is_api_path(path: &str) -> bool {
         || path == "/auth"
 }
 
-/// 静态服务入口：`ui_dir` 已就绪时尝试出文件，失败回到 404 兜底。
-pub async fn serve(request: Request<Body>, ui_dir: PathBuf) -> AxumResponse {
-    let path = request.uri().path().to_string();
-    if is_api_path(&path) {
-        return not_found(request).await;
+/// 只在规范入口选取页面。from=login 兼容顶层导航无法带自定义会话头的浏览器，
+/// 仅用于加载静态壳，页面中的 API 请求仍需独立鉴权。
+async fn panel_page(uri: &Uri, headers: &HeaderMap) -> Result<&'static str, AxumResponse> {
+    let mobile = uri.path() != "/shifufadmin";
+    let query = uri.query().unwrap_or_default();
+    // OAuth 回调可能已设置 Cookie，仍需由登录页消费一次性票据或显示错误。
+    if !mobile && query.split('&').any(|pair| {
+        pair.starts_with("oauth_ticket=") || pair.starts_with("oauth_error=")
+    }) {
+        return Ok("/login.html");
     }
-    if path == "/" {
-        return public_home_response();
+    let from_login = query.split('&').any(|pair| pair == "from=login");
+    // 本机壳或显式免认证部署在尚未设置管理员时直接加载面板。
+    if from_login
+        || crate::server::access::session_valid(headers)
+        || (!crate::server::access::panel_gate() && !super::http::panel_auth_for_request().await?)
+    {
+        return Ok(if mobile { "/m.html" } else { "/index.html" });
     }
-    let request = rewrite_admin_request(request);
-    let path = request.uri().path().to_string();
-    let if_none_match = extract_if_none_match(&request);
-    let Some(file_path) = resolve_file(&ui_dir, &path) else {
-        return not_found(request).await;
-    };
-    read_response(&ui_dir, &file_path, if_none_match.as_deref()).await
+    // Unregistered headless deployments may already use API-key-only management.
+    // Keep the web shim reachable so it can prompt for their existing Key.
+    if !crate::server::access::admin_registered()
+        && !crate::server::config::current().active_api_keys().is_empty()
+    {
+        return Ok(if mobile { "/m.html" } else { "/index.html" });
+    }
+    if mobile {
+        return Err((
+            StatusCode::FOUND,
+            [
+                (header::LOCATION, "/shifufadmin?next=%2Fm"),
+                (header::CACHE_CONTROL, CACHE_CONTROL_ENTRYPOINT),
+            ],
+        ).into_response());
+    }
+    Ok("/login.html")
 }
 
-/// 静态服务入口（桌面端内嵌资源）：与磁盘路径共享一致的缓存、MIME 与桥接注入语义。
-pub async fn serve_embedded(
+/// 管理页不参与常规资源查找，包括归一化、自动补 .html 与 Windows 短文件名。
+fn is_public_asset(path: &str) -> bool {
+    let Some(segments) = normalize_segments(path) else { return false };
+    let [name] = segments.as_slice() else { return !segments.is_empty() };
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".html").unwrap_or(&lower);
+    !matches!(stem, "login" | "index" | "shifufadmin" | "m")
+        && !(lower.contains('~') && lower.ends_with(".htm"))
+}
+
+/// 同一处决定磁盘和内嵌资源入口，保留地址栏的查询参数供登录页面处理。
+pub async fn serve(
     request: Request<Body>,
-    assets: Arc<dyn EmbeddedUiAssets>,
+    ui_dir: Option<PathBuf>,
+    assets: Option<Arc<dyn EmbeddedUiAssets>>,
 ) -> AxumResponse {
-    let path = request.uri().path().to_string();
-    if is_api_path(&path) {
+    let head = request.method() == Method::HEAD;
+    let mut response = serve_request(request, ui_dir, assets).await;
+    if head {
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+async fn serve_request(
+    request: Request<Body>,
+    ui_dir: Option<PathBuf>,
+    assets: Option<Arc<dyn EmbeddedUiAssets>>,
+) -> AxumResponse {
+    let path = request.uri().path();
+    if !matches!(*request.method(), Method::GET | Method::HEAD) || is_api_path(path) {
         return not_found(request).await;
     }
-    if path == "/" {
-        return public_home_response();
-    }
-    let request = rewrite_admin_request(request);
-    let path = request.uri().path().to_string();
+    let path = match path {
+        "/" => return public_home_response(),
+        "/shifufadmin" | "/m" | "/m.html" => match panel_page(request.uri(), request.headers()).await {
+            Ok(page) => page,
+            Err(response) => return response,
+        },
+        _ if is_public_asset(path) => path,
+        _ => return not_found(request).await,
+    };
     let if_none_match = extract_if_none_match(&request);
-    let Some((key, etag)) = resolve_embedded_key(&*assets, &path) else {
+    if let Some(dir) = ui_dir {
+        let Some(file_path) = resolve_file(&dir, path) else {
+            return not_found(request).await;
+        };
+        return read_response(&dir, &file_path, if_none_match.as_deref()).await;
+    }
+    let Some(assets) = assets else { return not_found(request).await };
+    let Some((key, etag)) = resolve_embedded_key(&*assets, path) else {
         return not_found(request).await;
     };
     let key_path = Path::new(&key);
@@ -127,25 +182,6 @@ fn public_home_response() -> AxumResponse {
     )
 }
 
-fn rewrite_admin_request(mut request: Request<Body>) -> Request<Body> {
-    let path = request.uri().path();
-    if path == "/shifufadmin" || path == "/shifufadmin/" {
-        let mut parts = request.uri().clone().into_parts();
-        let query = request
-            .uri()
-            .query()
-            .map(|value| format!("?{value}"))
-            .unwrap_or_default();
-        parts.path_and_query = Some(
-            format!("/index.html{query}")
-                .parse()
-                .expect("static admin path"),
-        );
-        *request.uri_mut() = axum::http::Uri::from_parts(parts).expect("static admin URI");
-    }
-    request
-}
-
 fn extract_if_none_match(request: &Request<Body>) -> Option<String> {
     request
         .headers()
@@ -166,7 +202,7 @@ fn normalize_segments(url_path: &str) -> Option<Vec<&str>> {
             }
             other => {
                 // 任何一段都不该再带路径分隔符（Windows 反斜杠也算）
-                if other.contains('/') || other.contains('\\') {
+                if other.contains(['/', '\\', ':']) || other.ends_with(['.', ' ']) {
                     return None;
                 }
                 segments.push(other);
@@ -213,8 +249,7 @@ fn resolve_file(ui_dir: &Path, url_path: &str) -> Option<PathBuf> {
     if file_path.is_file() {
         return Some(file_path);
     }
-    // 无扩展名的路径按页面补 .html（/login → login.html）：
-    // 面板的独立登录页就是这种形态；带扩展名的请求不补（/app.js 照字面找）
+    // 无扩展名的静态页面按 .html 补全，入口文件已由上层筛选。
     let no_extension = segments
         .last()
         .is_some_and(|segment| !segment.contains('.'));
@@ -589,10 +624,10 @@ fn rewrite_tag_attr(
         if name.eq_ignore_ascii_case(target_attr) {
             let url = &tag[val_start..val_end];
             if should_version_asset_url(url) {
-                let stamp = resolve_stamp(&[url]);
-                out.push_str(&tag[copied..val_end]);
-                out.push_str("?v=");
-                out.push_str(&stamp);
+                let path = url.split(['?', '#']).next().unwrap_or_default();
+                let stamp = resolve_stamp(&[path]);
+                out.push_str(&tag[copied..val_start]);
+                out.push_str(&versioned_url(url, &stamp));
                 copied = val_end;
             }
         }
@@ -657,13 +692,24 @@ fn resolve_i18n_snippet_stamp(
     resolve_stamp(&["i18n.js"])
 }
 
+fn versioned_url(url: &str, stamp: &str) -> String {
+    let (base, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let (base, query) = base.split_once('?').unwrap_or((base, ""));
+    let mut out = format!("{base}?");
+    for param in query.split('&').filter(|p| !p.is_empty() && !p.starts_with("v=")) {
+        out.push_str(param);
+        out.push('&');
+    }
+    format!("{out}v={stamp}{fragment}")
+}
+
 fn should_version_asset_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('#')
         || trimmed.starts_with("//")
-        || trimmed.contains('?')
-        || trimmed.contains('#')
+        // 显式指定的纯版本查询保持不动，复合 URL 保留其它参数和片段。
+        || trimmed.split_once("?v=").is_some_and(|(_, v)| !v.contains(['&', '#']))
     {
         return false;
     }
@@ -677,10 +723,11 @@ fn should_version_asset_url(url: &str) -> bool {
     {
         return false;
     }
-    if is_api_path(trimmed) {
+    let path = trimmed.split(['?', '#']).next().unwrap_or_default();
+    if is_api_path(path) {
         return false;
     }
-    trimmed
+    path
         .rsplit('/')
         .next()
         .is_some_and(|segment| segment.contains('.'))
@@ -752,6 +799,10 @@ async fn not_found(request: Request<Body>) -> AxumResponse {
 }
 
 #[cfg(test)]
+#[path = "static_files/tests.rs"]
+mod compatibility_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -799,7 +850,7 @@ mod tests {
              <link rel=\"manifest\" href=\"manifest.webmanifest\">\
              <link rel=\"stylesheet\" href=\"css/tokens.css\">\
              <script>document.write('<script src=\"i18n/combined/' + locale + '.js\"><\\/script>');</script>\
-             </head><body><a href=\"/login\">login</a>\
+             </head><body><a href=\"/shifufadmin\">login</a>\
              <script src=\"islands/ui.js\"></script>\
              <script src=\"app.js?v=kept\"></script></body></html>",
         );
@@ -828,11 +879,11 @@ mod tests {
         let html_meta = std::fs::metadata(dir.join("index.html")).unwrap();
         let html_etag = format!("W/\"{}\"", version_stamp_of(&html_meta));
         let req = Request::builder()
-            .uri("/")
+            .uri("/shifufadmin?from=login")
             .header(header::IF_NONE_MATCH, html_etag)
             .body(Body::empty())
             .unwrap();
-        let resp = serve(req, dir.clone()).await;
+        let resp = serve(req, Some(dir.clone()), None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
         let html = read_text(resp).await;
@@ -842,35 +893,35 @@ mod tests {
         assert!(html.contains("src=\"islands/ui.js?v="));
         assert!(html.contains("i18n/combined/' + locale + '.js?v="));
         assert!(html.contains("href=\"https://example.com\""));
-        assert!(html.contains("href=\"/login\""));
+        assert!(html.contains("href=\"/shifufadmin\""));
         assert!(html.contains("src=\"app.js?v=kept\""));
 
-        let login_resp = serve(Request::builder().uri("/login").body(Body::empty()).unwrap(), dir.clone()).await;
+        let login_resp = serve(Request::builder().uri("/shifufadmin?oauth_error=fixture").body(Body::empty()).unwrap(), Some(dir.clone()), None).await;
         assert_eq!(login_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
         let login_html = read_text(login_resp).await;
         assert!(login_html.contains("/login.js?v="));
         assert!(login_html.contains("src=\"islands/login.js?v="));
 
-        let mobile_resp = serve(Request::builder().uri("/m").body(Body::empty()).unwrap(), dir.clone()).await;
+        let mobile_resp = serve(Request::builder().uri("/m?from=login").body(Body::empty()).unwrap(), Some(dir.clone()), None).await;
         let mobile_html = read_text(mobile_resp).await;
         assert!(mobile_html.contains("href=\"m/mobile.css?v="));
         assert!(mobile_html.contains("src=\"m/mobile.js?v="));
 
         let sw_resp = serve(
             Request::builder().uri("/sw.js").header(header::IF_NONE_MATCH, "*").body(Body::empty()).unwrap(),
-            dir.clone(),
+            Some(dir.clone()), None,
         ).await;
         assert_eq!(sw_resp.status(), StatusCode::OK);
         assert_eq!(sw_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
 
         // 带 ?v= 的静态子资源保留 ETag/304 复用
-        let js_resp = serve(Request::builder().uri("/islands/ui.js?v=1").body(Body::empty()).unwrap(), dir.clone()).await;
+        let js_resp = serve(Request::builder().uri("/islands/ui.js?v=1").body(Body::empty()).unwrap(), Some(dir.clone()), None).await;
         assert_eq!(js_resp.status(), StatusCode::OK);
         assert_eq!(js_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ASSET);
         let js_etag = js_resp.headers()[header::ETAG].to_str().unwrap().to_string();
         let js_304 = serve(
             Request::builder().uri("/islands/ui.js?v=1").header(header::IF_NONE_MATCH, js_etag).body(Body::empty()).unwrap(),
-            dir,
+            Some(dir), None,
         ).await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(js_304.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ASSET);
@@ -887,20 +938,47 @@ mod tests {
         map.insert("/sw.js", ("W/\"3.5.0-test-sw\"", b"self.skipWaiting()".as_slice()));
         let assets: Arc<dyn EmbeddedUiAssets> = Arc::new(MockEmbeddedAssets(map));
 
-        let html_resp = serve_embedded(
-            Request::builder().uri("/").header(header::IF_NONE_MATCH, "*").body(Body::empty()).unwrap(),
-            assets.clone(),
+        let html_resp = serve(
+            Request::builder().uri("/shifufadmin?from=login").header(header::IF_NONE_MATCH, "*").body(Body::empty()).unwrap(),
+            None, Some(assets.clone()),
         ).await;
         assert_eq!(html_resp.status(), StatusCode::OK);
         assert_eq!(html_resp.headers()[header::CACHE_CONTROL], CACHE_CONTROL_ENTRYPOINT);
         let html = read_text(html_resp).await;
         assert!(html.contains("src=\"islands/ui.js?v=3.5.0-test-js99\""));
 
-        let js_304 = serve_embedded(
+        let js_304 = serve(
             Request::builder().uri("/islands/ui.js?v=3.5.0-test-js99").header(header::IF_NONE_MATCH, "W/\"3.5.0-test-js99\"").body(Body::empty()).unwrap(),
-            assets,
+            None, Some(assets),
         ).await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn admin_aliases_never_serve_disk_or_embedded_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut map = HashMap::new();
+        for name in ["/index.html", "/login.html", "/m.html"] {
+            write_fixture(directory.path(), &name[1..], "private-page");
+            map.insert(name, ("W/\"fixture\"", b"private-page".as_slice()));
+        }
+        let assets: Arc<dyn EmbeddedUiAssets> = Arc::new(MockEmbeddedAssets(map));
+        for (dir, embedded) in [
+            (Some(directory.path().to_path_buf()), None),
+            (None, Some(assets)),
+        ] {
+            for path in [
+                "/login", "/login.html", "/login?next=%2Fm", "/LOGIN.html", "/./login",
+                "//login", "/login/", "/sub/../login.html", "/index", "/index.html?from=login",
+                "/shifufadmin/", "/shifufadmin.html", "/./", "/sub/..", "/./m.html",
+            ] {
+                for method in [Method::GET, Method::HEAD] {
+                    let request = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+                    let response = serve(request, dir.clone(), embedded.clone()).await;
+                    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -911,7 +989,7 @@ mod tests {
 
         let home = serve(
             Request::builder().uri("/").body(Body::empty()).unwrap(),
-            dir.clone(),
+            Some(dir.clone()), None,
         )
         .await;
         assert_eq!(home.status(), StatusCode::OK);
@@ -922,7 +1000,7 @@ mod tests {
 
         let admin = serve(
             Request::builder().uri("/shifufadmin").body(Body::empty()).unwrap(),
-            dir,
+            Some(dir), None,
         )
         .await;
         assert_eq!(admin.status(), StatusCode::OK);
@@ -933,10 +1011,57 @@ mod tests {
                 .uri("/shifufadmin?from=login")
                 .body(Body::empty())
                 .unwrap(),
-            std::env::temp_dir().join(format!("a2a_admin_route_test_{}", std::process::id())),
+            Some(_guard.0.clone()), None,
         )
         .await;
         assert_eq!(admin_from_login.status(), StatusCode::OK);
         assert!(read_text(admin_from_login).await.contains("management panel"));
+    }
+
+    #[test]
+    fn unregistered_api_key_deployment_keeps_panel_and_mobile_entrypoints() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::unregistered_api_key_deployment_keeps_panel_and_mobile_entrypoints"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    use crate::server::{access, config};
+
+                    let database = crate::server::db::Db::open(
+                        &crate::test_support::config_dir().join("agent2api.db"),
+                    )
+                    .expect("open isolated test database");
+                    config::init(Some(database.clone()));
+                    assert!(config::replace_api_keys(serde_json::json!([{
+                        "id": "existing-key",
+                        "name": "existing-key",
+                        "key": "sk-static-files-compatibility",
+                        "enabled": true,
+                        "allowedProviders": [],
+                        "allowedModels": [],
+                    }])));
+                    access::set_panel_gate(true);
+                    assert!(!access::admin_registered());
+                    assert!(!config::current().active_api_keys().is_empty());
+
+                    let directory = tempfile::tempdir().expect("create UI fixture");
+                    write_fixture(directory.path(), "index.html", "management-key-mode-fixture");
+                    write_fixture(directory.path(), "m.html", "mobile-key-mode-fixture");
+
+                    let admin = serve(
+                        Request::builder().uri("/shifufadmin").body(Body::empty()).unwrap(),
+                        Some(directory.path().to_path_buf()), None,
+                    ).await;
+                    assert_eq!(admin.status(), StatusCode::OK);
+                    assert!(read_text(admin).await.contains("management-key-mode-fixture"));
+
+                    let mobile = serve(
+                        Request::builder().uri("/m").body(Body::empty()).unwrap(),
+                        Some(directory.path().to_path_buf()), None,
+                    ).await;
+                    assert_eq!(mobile.status(), StatusCode::OK);
+                    assert!(read_text(mobile).await.contains("mobile-key-mode-fixture"));
+                });
+            },
+        );
     }
 }

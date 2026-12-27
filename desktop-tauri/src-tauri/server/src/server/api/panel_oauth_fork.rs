@@ -82,6 +82,7 @@ pub async fn start(
         provider: Provider,
         mode: String,
         captcha: Option<String>,
+        next: Option<String>,
     }
     let Ok(input) = serde_json::from_slice::<Request>(&body) else {
         return management_error(400, "OAuth 请求无效");
@@ -114,7 +115,13 @@ pub async fn start(
             return response;
         }
     }
-    match flow::start(&settings, input.provider, admin, session) {
+    match flow::start(
+        &settings,
+        input.provider,
+        admin,
+        session,
+        input.next.as_deref(),
+    ) {
         Ok(started) => {
             let Ok(cookie) = HeaderValue::from_str(&started.cookie) else {
                 return management_error(503, oauth::UNAVAILABLE);
@@ -196,9 +203,15 @@ async fn complete(
         return Err(err);
     }
     let mut response = StatusCode::SEE_OTHER.into_response();
-    response
-        .headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    let location = if flow.mobile {
+        "/m?from=login"
+    } else {
+        "/shifufadmin?from=login"
+    };
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_static(location),
+    );
     if flow.bind_session.is_none() {
         access::clear_login_failures(addr.ip());
         crate::server::core::notifications::login(true);

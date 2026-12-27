@@ -139,6 +139,12 @@
       // 掐掉：登录 POST 能到、Set-Cookie 回不来，面板会话只能靠请求头。登录页
       // 本身不走 web_shim，这里备一份同键的存取。
       var PANEL_AUTH = 'agent2api.panelAuth';
+      // 网关 Key 仍是兼容模式的管理凭证。登录页探测会话时必须复用主面板
+      // web_shim 的同源存储，否则无管理员但预置 Key 的部署会被误判为未登录。
+      function readPanelKey() {
+        var storage = mobileNext ? 'agent2api.webKey.origin' : 'agent2api.webKey';
+        try { return localStorage.getItem(storage) || ''; } catch (e) { return ''; }
+      }
       function readPanelToken(kind) {
         try {
           var auth = JSON.parse(localStorage.getItem(PANEL_AUTH) || 'null');
@@ -252,23 +258,15 @@
       // 已登录（access 会话有效）→ 直接进面板；401 → 留在本页。
       // 手里存有令牌就带上：中转环境 cookie 缺席，服务端靠这个头认会话。
       //
-      // 跳转带 `from=login`：服务端在 `/` 上会拦「会话无效的导航」并送回本页
-      // （见 server::http::panel_boot_redirect）。而中转环境里会话只存在于
-      // localStorage 的 `x-panel-token` 头，**顶层导航带不了自定义头** ——
-      // 不带这个标记的话，登录成功后的这一跳会被判成未登录、又弹回本页，
-      // 本页再判「已登录」跳回 `/`，形成无限循环。
-      // ── 登录成功后回哪一页 ──────────────────────────────────
-      // 手机端（`/m`）或服务器管理端（`/shifufadmin`）被踢回登录页时会带 `next`，
-      // 登录后回到原入口。白名单校验只认站内管理入口 ——
-      // 拿 `next` 做开放重定向是登录页最典型的漏洞，这里不给自己留口子。
+      // 无 Cookie 时顶层导航带不上自定义头，from=login 只让面板外壳加载一次。
+      // 白名单只有手机入口，其余 next 全部回到管理端，不拼接用户提供的网址。
+      var initialParams = (function () {
+        try { return new URLSearchParams(window.location.search); } catch (e) { return null; }
+      })();
+      var mobileNext = !desktop && initialParams && initialParams.get('next') === '/m';
       function postLoginTarget() {
-        var next = '';
-        try { next = new URLSearchParams(window.location.search).get('next') || ''; } catch (e) { /* 老浏览器 */ }
-        if (next === '/m') return '/m?from=login';
-        if (next === '/shifufadmin') return '/shifufadmin?from=login';
-        // 桌面壳内：回到应用自己的界面（tauri://localhost/index.html）
         if (desktop) return '/index.html';
-        return '/shifufadmin?from=login';
+        return mobileNext ? '/m?from=login' : '/shifufadmin?from=login';
       }
 
       // 已登录探测：先检查 OAuth 回调参数，再探桌面壳 / 会话。
@@ -304,9 +302,6 @@
         window.location.href = postLoginTarget();
       }
 
-      var initialParams = (function () {
-        try { return new URLSearchParams(window.location.search); } catch (e) { return null; }
-      })();
       var callbackTicket = initialParams ? (initialParams.get('oauth_ticket') || '') : '';
       var callbackError = initialParams ? (initialParams.get('oauth_error') || '') : '';
       if (initialParams && (callbackTicket || callbackError)) {
@@ -322,7 +317,8 @@
         errorEl.textContent = callbackError;
       }
 
-      (function () {
+      function checkLogin() {
+        if (callbackError) return;
         if (callbackTicket) {
           Promise.all([probeDone, gatewayReady]).then(function () {
             return panelFetch('/api/panel/oauth/exchange', {
@@ -358,10 +354,14 @@
           // Authorization 是标准头：连自定义请求头都剥的中转也会放它过去
           headers['Authorization'] = 'Bearer ' + token;
         }
+        // 有管理员后只探测会话，避免退出后被本机保存的 Key 自动带回管理页。
+        var key = isSetup && readPanelKey();
+        if (key) headers['x-api-key'] = key;
+        if (!key && !token) return;
         panelFetch('/api/session', { headers: headers }).then(function (resp) {
-          if (resp.ok) window.location.href = postLoginTarget();
+          if (resp.ok) window.location.replace(postLoginTarget());
         }).catch(function () { /* 未登录，留在本页 */ });
-      })();
+      }
 
       // 校验方式由状态接口给出；失败后换取新令牌，不能把领题失败当作关闭。
       var captchaPayload = null;
@@ -413,13 +413,18 @@
             captchaEnabled: captchaRequired,
             captchaProvider: data.captchaProvider || 'altcha',
             turnstileSiteKey: data.turnstileSiteKey,
+            turnstileWidgetOrigin: data.turnstileWidgetOrigin,
             gatewayBase: result[1],
           });
           var oauth = data.oauth || {};
-          if (!isSetup && oauthSection && (oauth.google || oauth.github || oauth.oidc)) {
+          legacyOauthProviders = desktop || !Array.isArray(data.oauthProviders) ? []
+            : data.oauthProviders.filter(function (provider) { return !oauth[provider]; });
+          var google = oauth.google || legacyOauthProviders.indexOf('google') >= 0;
+          var github = oauth.github || legacyOauthProviders.indexOf('github') >= 0;
+          if (!isSetup && oauthSection && (google || github || oauth.oidc)) {
             oauthSection.style.display = '';
-            if (oauthGoogleBtn) oauthGoogleBtn.style.display = oauth.google ? '' : 'none';
-            if (oauthGithubBtn) oauthGithubBtn.style.display = oauth.github ? '' : 'none';
+            if (oauthGoogleBtn) oauthGoogleBtn.style.display = google ? '' : 'none';
+            if (oauthGithubBtn) oauthGithubBtn.style.display = github ? '' : 'none';
             if (oauthOidcBtn) {
               oauthOidcBtn.style.display = oauth.oidc ? '' : 'none';
               if (oauthOidcLabel) {
@@ -437,6 +442,7 @@
         });
       }
       var statusReady = loadPanelStatus();
+      statusReady.then(checkLogin);
       window.addEventListener('wb:backend-reconnected', function () {
         if (!statusKnown) {
           statusReady = loadPanelStatus();
@@ -524,7 +530,7 @@
           if (captchaRequired && !captchaPayload) { errorEl.textContent = t('请完成人机验证后重试'); return; }
           oauthBusy = true;
           panelFetch('/api/panel/oauth/start', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ provider: provider, mode: 'login', captcha: captchaPayload }) }).then(function (response) {
+            body: JSON.stringify({ provider: provider, mode: 'login', captcha: captchaPayload, next: mobileNext ? '/m' : undefined }) }).then(function (response) {
             if (!response.ok) throw new Error(t('第三方登录暂不可用'));
             return response.json();
           }).then(function (payload) {
@@ -535,12 +541,9 @@
           return;
         }
         if (!desktop) {
-          var next = '';
-          try { next = new URLSearchParams(window.location.search).get('next') || ''; } catch (e) {}
           var startUrl = '/api/panel/oauth/start?provider=' + encodeURIComponent(provider)
             + '&origin=' + encodeURIComponent(window.location.origin);
-          if (next === '/m') startUrl += '&next=%2Fm';
-          if (next === '/shifufadmin') startUrl += '&next=%2Fshifufadmin';
+          if (mobileNext) startUrl += '&next=%2Fm';
           window.location.href = startUrl;
           return;
         }

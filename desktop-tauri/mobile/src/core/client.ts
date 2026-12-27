@@ -4,7 +4,6 @@ import {
   clearServerAuth,
   isPackaged,
   managementSessionGeneration,
-  notifyManagementSessionChanged,
   readServerAuth,
   readServerKey,
   serverIdentity,
@@ -144,7 +143,8 @@ async function doRefresh(identity: string): Promise<boolean> {
     if (data?.accessToken && data?.refreshToken) {
       storeServerAuth(serverId, data.accessToken, data.refreshToken, data.expiresIn)
     } else if (!isPackaged()) {
-      notifyManagementSessionChanged(serverId)
+      // Cookie 续期只下发有效期，勿保留旧的过期时间触发每次请求重复续期。
+      storeServerAuth(serverId, '', '', data?.expiresIn)
     } else {
       return false
     }

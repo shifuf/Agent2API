@@ -84,6 +84,21 @@ export function App() {
   const brand = useBranding(mobileBrand)
   useBrandDocument(brand.displayName, brand.logoUrl)
   const { tab, packaged, server, authLost } = useStore()
+  const goToLogin = !packaged && authLost === 'login'
+
+  useEffect(() => {
+    if (goToLogin) window.location.replace('/shifufadmin?next=%2Fm')
+  }, [goToLogin])
+
+  useEffect(() => {
+    if (packaged) return
+    // Cookie 被代理丢弃时，只在登录后的首次导航用此标记加载外壳。
+    const url = new URL(window.location.href)
+    if (url.searchParams.get('from') === 'login') {
+      url.searchParams.delete('from')
+      window.history.replaceState(window.history.state, '', url)
+    }
+  }, [packaged])
 
   useEffect(() => {
     if (server?.base) {
@@ -135,6 +150,7 @@ export function App() {
     )
   }
 
+  if (goToLogin) return null
   if (authLost) {
     return (
       <>

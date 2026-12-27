@@ -15,6 +15,7 @@ mod autoclaw;
 mod codar;
 pub(super) mod cookie_file;
 mod commandcode;
+pub(crate) mod declarative;
 mod doubao;
 mod dumate;
 mod kiro;
