@@ -282,6 +282,7 @@ impl PreparedPack {
     }
 
     fn install_pending_inner(self, change: Option<provenance::FileChange>) -> Result<InstalledTransaction, String> {
+        recovery::check_mutation(&self.manifest.id)?;
         let mut registry = PackRegistry::load_checked()?;
         if registry.packs.iter().filter(|pack| pack.id == self.manifest.id).count() > 1 {
             return Err(format!("注册表含有重复的插件登记：{}，未开始安装", self.manifest.id));

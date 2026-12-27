@@ -17,6 +17,7 @@ pub(super) async fn install(
     loop {
         let mutation = tokio::time::timeout_at(deadline, mutation_guard()).await
             .map_err(|_| "另一个插件正在安装或切换，等待超时；未替换原插件，请稍后重试".to_string())?;
+        packages::recovery::check_mutation(&id)?;
         if let Some((policy, asset)) = &policy { policy.validate(&id, asset)?; }
         let before = PackRegistry::load_checked()?;
         let record = prepared.record(&before);

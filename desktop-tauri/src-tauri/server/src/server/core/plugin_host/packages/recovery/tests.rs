@@ -32,6 +32,18 @@ fn assert_record(actual: &InstalledPack, expected: &InstalledPack) {
     assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
 }
 
+fn committed_replacement(id: &str) -> (PathBuf, PathBuf) {
+    package(id, "0.1.0", "old").install().unwrap();
+    let mut transaction = package(id, "0.1.0", "committed replacement").install_pending().unwrap();
+    transaction.pending.mark_committed().unwrap();
+    let journal = transaction.pending.paths.journal.clone();
+    let backup = transaction.pending.paths.backup.clone();
+    drop(transaction);
+    assert!(journal.is_file());
+    assert!(backup.is_dir());
+    (journal, backup)
+}
+
 #[test]
 fn uncommitted_first_install_is_removed_before_start() {
     crate::test_support::isolated(concat!(module_path!(), "::uncommitted_first_install_is_removed_before_start"), || {
@@ -301,5 +313,124 @@ fn commit_rechecks_complete_target_and_keeps_journal_pending_on_mismatch() {
         assert!(read_journal(&root, &path).unwrap().0.phase == Phase::Pending);
         assert!(transaction.pending.paths.version.is_dir());
         drop(transaction);
+    });
+}
+
+#[test]
+fn committed_residue_is_cleaned_before_direct_pack_toggle_and_reinstall() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_residue_is_cleaned_before_direct_pack_toggle_and_reinstall"), || {
+        let id = "recovery-toggle-committed";
+        let (journal, backup) = committed_replacement(id);
+        install::set_pack_enabled(id, false).unwrap();
+        assert!(!registered(id).enabled);
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        package(id, "0.2.0", "reinstall").install().unwrap();
+        let reinstalled = registered(id);
+        assert_eq!(reinstalled.version, "0.2.0");
+        assert!(!reinstalled.enabled);
+        recover_all().unwrap();
+        assert_record(&registered(id), &reinstalled);
+    });
+}
+
+#[test]
+fn committed_residue_is_cleaned_before_direct_provider_toggle_and_reinstall() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_residue_is_cleaned_before_direct_provider_toggle_and_reinstall"), || {
+        let id = "recovery-provider-committed";
+        let (journal, backup) = committed_replacement(id);
+        install::set_provider_enabled(id, id, false).unwrap();
+        let disabled = registered(id);
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.providers.get(id), Some(&true));
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        package(id, "0.2.0", "reinstall").install().unwrap();
+        let reinstalled = registered(id);
+        assert_eq!(reinstalled.version, "0.2.0");
+        assert!(!reinstalled.enabled);
+        recover_all().unwrap();
+        assert_record(&registered(id), &reinstalled);
+    });
+}
+
+#[test]
+fn committed_residue_is_cleaned_before_direct_uninstall_and_reinstall() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_residue_is_cleaned_before_direct_uninstall_and_reinstall"), || {
+        let id = "recovery-remove-committed";
+        let (journal, backup) = committed_replacement(id);
+        install::uninstall(id).unwrap();
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        assert!(!install::plugins_dir().join(id).exists());
+        assert!(PackRegistry::load_checked().unwrap().packs.iter().all(|pack| pack.id != id));
+        package(id, "0.2.0", "reinstall").install().unwrap();
+        let reinstalled = registered(id);
+        assert_eq!(reinstalled.version, "0.2.0");
+        recover_all().unwrap();
+        assert_record(&registered(id), &reinstalled);
+    });
+}
+
+#[test]
+fn committed_cleanup_failure_blocks_direct_changes_and_allows_retry_after_repair() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_cleanup_failure_blocks_direct_changes_and_allows_retry_after_repair"), || {
+        let changes: [(&str, fn(&str) -> Result<(), String>); 3] = [
+            ("pack", |id| install::set_pack_enabled(id, false)),
+            ("provider", |id| install::set_provider_enabled(id, id, false)),
+            ("uninstall", install::uninstall),
+        ];
+        for (name, change) in changes {
+            let id = format!("recovery-cleanup-failure-{name}");
+            let (journal, backup) = committed_replacement(&id);
+            let parked = backup.with_file_name(format!(".held-backup-{name}"));
+            fs::rename(&backup, &parked).unwrap();
+            let obstruction = b"cleanup obstruction";
+            fs::write(&backup, obstruction).unwrap();
+            let registry = fs::read(install::registry_path()).unwrap();
+            let journal_bytes = fs::read(&journal).unwrap();
+            let version = install::plugins_dir().join(&id).join("0.1.0/pack.json");
+            let candidate = fs::read(&version).unwrap();
+            let original = fs::read(parked.join("pack.json")).unwrap();
+            for _ in 0..2 {
+                assert!(change(&id).is_err());
+                assert_eq!(fs::read(install::registry_path()).unwrap(), registry);
+                assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+                assert_eq!(fs::read(&version).unwrap(), candidate);
+                assert_eq!(fs::read(parked.join("pack.json")).unwrap(), original);
+                assert_eq!(fs::read(&backup).unwrap(), obstruction);
+            }
+            fs::remove_file(&backup).unwrap();
+            fs::rename(&parked, &backup).unwrap();
+            change(&id).unwrap();
+            assert!(!journal.exists());
+            assert!(!backup.exists());
+            package(&id, "0.2.0", "reinstall after cleanup repair").install().unwrap();
+            assert_eq!(registered(&id).version, "0.2.0");
+        }
+    });
+}
+
+#[test]
+fn active_pending_transaction_blocks_direct_mutations_and_preserves_activation_read() {
+    crate::test_support::isolated(concat!(module_path!(), "::active_pending_transaction_blocks_direct_mutations_and_preserves_activation_read"), || {
+        let id = "recovery-active-mutation";
+        package(id, "0.1.0", "old").install().unwrap();
+        let transaction = package(id, "0.2.0", "pending").install_pending().unwrap();
+        let journal = transaction.pending.paths.journal.clone();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let registry = fs::read(install::registry_path()).unwrap();
+        let version = transaction.pending.paths.version.join("pack.json");
+        let candidate = fs::read(&version).unwrap();
+        assert!(start_error(id).is_none());
+        assert!(install::set_pack_enabled(id, false).is_err());
+        assert!(install::set_provider_enabled(id, id, false).is_err());
+        assert!(install::uninstall(id).is_err());
+        assert_eq!(fs::read(install::registry_path()).unwrap(), registry);
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+        assert_eq!(fs::read(&version).unwrap(), candidate);
+        drop(transaction);
+        recover_all().unwrap();
+        assert_eq!(registered(id).version, "0.1.0");
     });
 }

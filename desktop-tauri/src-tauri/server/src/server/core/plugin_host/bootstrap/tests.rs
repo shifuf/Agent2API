@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
@@ -182,4 +183,115 @@ fn queued_startup_finishes_before_concurrent_update() {
             runtime::shutdown_packs(&current.ids.iter().cloned().collect::<Vec<_>>()).await.unwrap();
         });
     });
+}
+
+async fn cleanup_failure_preserves_ready_host(
+    store: AccountStore,
+    id: &str,
+    change: fn() -> operations::PackChange,
+) {
+    package(id, "0.1.0").install().unwrap();
+    // 同版本替换留下真实旧目录，以模拟提交成功但备份清理尚未完成。
+    let transaction = package(id, "0.1.0").install_pending().unwrap();
+    let record = transaction.record().clone();
+    let pack_dir = install::plugins_dir().join(id);
+    let version_dir = pack_dir.join("0.1.0");
+    let journal_path = install::plugins_dir().join(format!(".pending-{id}.json"));
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+    assert_eq!(journal["phase"], "pending");
+    assert_eq!(journal["target_existed"], true);
+    let backup_dir = pack_dir.join(journal["backup"].as_str().unwrap());
+    journal["phase"] = json!("committed");
+    fs::write(&journal_path, serde_json::to_vec_pretty(&journal).unwrap()).unwrap();
+    drop(transaction);
+
+    // 启动真实 Wasm 宿主后再注入故障，管理请求必须保留这个仍可用的执行体。
+    let installed = PackRegistry::load_checked().unwrap();
+    let owners = crate::server::core::plugin_host::ownership::owners(&installed);
+    let (host, _) = tokio::time::timeout(
+        Duration::from_secs(20),
+        super::start_pack_with_source(store, &record, &owners, None),
+    ).await.unwrap().expect("committed fixture must start a real Wasm host");
+    assert!(host.ready());
+    assert!(registry::serves(id));
+
+    let saved_backup = pack_dir.join(".test-retained-backup");
+    fs::rename(&backup_dir, &saved_backup).unwrap();
+    fs::write(&backup_dir, b"backup path is temporarily a regular file").unwrap();
+    let registry_before = fs::read(install::registry_path()).unwrap();
+    let journal_before = fs::read(&journal_path).unwrap();
+    let plugin_files = ["pack.json", "wasm.json", "plugin.wasm"].map(|name| {
+        (name, fs::read(version_dir.join(name)).unwrap(), fs::read(saved_backup.join(name)).unwrap())
+    });
+
+    let error = operations::change(id.to_owned(), change()).await.unwrap_err();
+    assert_eq!(error.status_code, 409);
+    assert!(error.message.contains("普通目录"), "{}", error.message);
+    let current = runtime::host_for_pack(id).expect("failed cleanup must retain the current host");
+    assert!(Arc::ptr_eq(&host, &current));
+    assert!(current.ready());
+    assert!(registry::serves(id));
+    assert_eq!(startup::status(id).unwrap().phase, startup::Phase::Ready);
+    assert_eq!(fs::read(install::registry_path()).unwrap(), registry_before);
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_before);
+    assert_eq!(fs::read(&backup_dir).unwrap(), b"backup path is temporarily a regular file");
+    for (name, candidate, previous) in &plugin_files {
+        assert_eq!(fs::read(version_dir.join(name)).unwrap(), *candidate);
+        assert_eq!(fs::read(saved_backup.join(name)).unwrap(), *previous);
+    }
+
+    fs::remove_file(&backup_dir).unwrap();
+    fs::rename(&saved_backup, &backup_dir).unwrap();
+    let result = operations::change(id.to_owned(), change()).await.unwrap();
+    assert!(result["hostError"].is_null());
+    assert!(!journal_path.exists());
+    assert!(!backup_dir.exists());
+    assert!(runtime::host_for_pack(id).is_none());
+    assert!(!registry::serves(id));
+    let installed = PackRegistry::load_checked().unwrap();
+    match change() {
+        operations::PackChange::Enabled(false) => {
+            assert!(!installed.packs.iter().find(|pack| pack.id == id).unwrap().enabled);
+            assert!(version_dir.is_dir());
+            operations::change(id.to_owned(), operations::PackChange::Uninstall).await.unwrap();
+        }
+        operations::PackChange::Uninstall => {
+            assert!(!installed.packs.iter().any(|pack| pack.id == id));
+            assert!(!pack_dir.exists());
+        }
+        _ => panic!("fixture only supports disable and uninstall"),
+    }
+
+    let reinstalled = operations::install_prepared(package(id, "0.2.0")).await.unwrap();
+    assert!(reinstalled["hostError"].is_null());
+    assert_eq!(PackRegistry::load_checked().unwrap().packs.iter().find(|pack| pack.id == id).unwrap().version, "0.2.0");
+    assert!(runtime::host_for_pack(id).unwrap().ready());
+    assert_eq!(registry::provider_info(id).unwrap().label, format!("{id} 0.2.0"));
+    runtime::shutdown_packs(&[id.to_owned()]).await.unwrap();
+}
+
+#[test]
+fn committed_cleanup_failure_rejects_disable_before_stopping_host() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::committed_cleanup_failure_rejects_disable_before_stopping_host"),
+        || {
+            let (store, _database) = store();
+            crate::test_support::runtime().block_on(cleanup_failure_preserves_ready_host(
+                store, "bootstrap-cleanup-disable", || operations::PackChange::Enabled(false),
+            ));
+        },
+    );
+}
+
+#[test]
+fn committed_cleanup_failure_rejects_uninstall_before_stopping_host() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::committed_cleanup_failure_rejects_uninstall_before_stopping_host"),
+        || {
+            let (store, _database) = store();
+            crate::test_support::runtime().block_on(cleanup_failure_preserves_ready_host(
+                store, "bootstrap-cleanup-uninstall", || operations::PackChange::Uninstall,
+            ));
+        },
+    );
 }

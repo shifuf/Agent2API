@@ -364,13 +364,20 @@ pub(in crate::server::core::plugin_host) fn start_error(id: &str) -> Option<Stri
     check().err()
 }
 
-/// 事务现场未恢复时禁止直接修改包目录或登记表。正在当前进程持有事务的安装
-/// 由外层 mutation guard 串行管理，允许其继续完成。
+/// 调用方持有变更锁，在停止宿主和修改包文件或登记前完成上次提交的清理。
+/// pending 事务必须先恢复，committed 清理失败则保留可用版本并允许原操作重试。
 pub(in crate::server::core::plugin_host) fn check_mutation(id: &str) -> Result<(), String> {
-    if let Some(reason) = start_error(id) {
-        return Err(format!("插件安装事务未恢复，拒绝修改：{reason}"));
+    let root = root()?;
+    let path = journal_path(&root, id)?;
+    let _active = Active::acquire(&path)?;
+    if !path.try_exists().map_err(|error| format!("读取插件安装事务失败：{error}"))? { return Ok(()); }
+    let (journal, paths) = read_journal(&root, &path)?;
+    if journal.phase == Phase::Pending {
+        return Err("插件安装事务未恢复，拒绝修改；请重启网关恢复后重试".into());
     }
-    Ok(())
+    sync_directory(&root)?;
+    cleanup_committed(&journal, &paths)
+        .map_err(|error| format!("插件安装已提交，旧备份暂未清理，未执行本次变更；请解除文件占用或修复目录权限后重试：{error}"))
 }
 
 pub(in crate::server::core::plugin_host) fn write_atomic(path: &Path, bytes: &[u8], create: bool) -> Result<(), String> {
