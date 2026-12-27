@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -56,17 +57,19 @@ async function verifyBrowser(session, site) {
     await apk.locator('input[type="password"]').waitFor({ state: 'visible' }); await apk.locator(`img[src$="${site.logoUrl}"]:visible`).first().waitFor()
     await packaged.close()
     const context = await browser.newContext({ locale: 'en-US' })
+    await completeFixtureOnboarding(context, base)
     await installFixturePanelSession(context, base, session, env.AGENT2API_PROXY_API_KEY)
     const page = await context.newPage(); await page.goto(base + '/shifufadmin')
     await page.getByRole('heading', { name: site.displayName, exact: true }).waitFor()
     await page.locator('.nav-item[data-page="settings"]').click()
     await page.locator('#settings-nav [data-cat="display"]').click()
-    const desktop = page.locator('[data-cat="display"] fieldset').filter({ has: page.locator('input[type="file"]') })
-    await desktop.locator('input[maxlength="64"]').fill('Desktop fixture')
-    await desktop.locator('button').first().click()
+    const desktop = page.locator('[data-cat="display"] section').filter({ has: page.locator('input[type="file"]') })
+    await desktop.getByRole('textbox', { name: /^(显示名称|Display name)$/i }).fill('Desktop fixture')
+    await desktop.getByRole('button', { name: /^(保存|Save)$/i }).click()
     try { await page.getByRole('heading', { name: 'Desktop fixture', exact: true }).waitFor({ timeout: 8000 }) }
-    catch (error) { throw new Error(`Desktop save: output=${await desktop.locator('output').textContent()} serverName=${(await read()).displayName} bridge=${await page.evaluate(() => typeof window.workbuddyDesktop?.saveBranding)}`, { cause: error }) }
-    const mobile = await context.newPage(); await mobile.setViewportSize({ width: 390, height: 844 }); await mobile.goto(base + '/m#settings')
+    catch (error) { throw new Error(`Desktop save: serverName=${(await read()).displayName} bridge=${await page.evaluate(() => typeof window.workbuddyDesktop?.saveBranding)}`, { cause: error }) }
+    const mobile = await context.newPage(); await mobile.setViewportSize({ width: 390, height: 844 }); await mobile.goto(base + '/m')
+    await mobile.getByRole('button', { name: /^(设置|Settings)$/i }).click()
     const editor = mobile.locator('fieldset').filter({ has: mobile.locator('input[type="file"]') })
     await editor.locator('input[maxlength="64"]').fill('Mobile fixture'); await editor.locator('button').first().click()
     await mobile.waitForFunction(() => document.title.includes('Mobile fixture'))

@@ -127,6 +127,7 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         // 凭证（setup / login），要么凭证本身就是它们的主张（refresh 带
         // refresh cookie、logout 撤自己的会话），挂 public 由端点自理。
         .route("/api/panel/status", get(api::panel::panel_status))
+        .route("/api/panel/key/verify", get(api::panel::verify_compatibility_key))
         .route("/api/panel/branding", get(api::branding::get))
         .route("/api/panel/branding/logo", get(api::branding::logo))
         .route("/api/panel/setup", post(api::panel::panel_setup))

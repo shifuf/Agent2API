@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -37,8 +38,22 @@ async function browserCheck(session) {
       const frame=page.locator('iframe[title="Cloudflare Turnstile"]');assert.ok((await frame.getAttribute('src')).startsWith(widgetOrigin+'/'));assert.equal(await frame.getAttribute('sandbox'),'allow-scripts allow-same-origin'); await page.locator(mobile?'input[autocomplete="username"]':'#username').fill(credentials.username);await page.locator('input[type=password]:visible').fill(credentials.password)
       if(mobile) {const button=page.getByRole('button',{name:/^(log in|login|sign in|登录)$/i});try{await button.click({timeout:5000})}catch{throw Error('Simulated mobile submit control: '+JSON.stringify(await page.getByRole('button').allTextContents()))}} else await page.locator('#submit').click();for(let turn=0;turn<30&&!submitted;turn++)await wait(100);assert.equal(submitted?.captcha,token);await context.close()
     }
-    const admin=await browser.newContext({locale:'en-US',serviceWorkers:'block'});await installFixturePanelSession(admin,base,session,key)
-    for(const mobile of [false,true]) {const page=await admin.newPage();await page.goto(base+(mobile?'/m#settings':'/shifufadmin'));if(!mobile) {await page.locator('.nav-item[data-page="settings"]').click();await page.locator('#settings-nav [data-cat="security"]').click()} const editor=page.locator('[data-turnstile-editor]');await editor.waitFor();assert.equal(await editor.locator('select').inputValue(),'turnstile');assert.equal(await editor.locator('input[type=password]').inputValue(),'');await page.close()}
+    const admin=await browser.newContext({locale:'zh-CN',serviceWorkers:'block'});await installFixturePanelSession(admin,base,session,key)
+    await completeFixtureOnboarding(admin,base)
+    for (const mobile of [false, true]) {
+      const page = await admin.newPage()
+      await page.goto(base + (mobile ? '/m' : '/shifufadmin'))
+      if (mobile) await page.getByRole('button', { name: '设置', exact: true }).click()
+      else {
+        await page.locator('.nav-item[data-page="settings"]').click()
+        await page.locator('#settings-nav [data-cat="security"]').click()
+      }
+      await page.locator('[data-slot="select-trigger"]').filter({ hasText: 'Cloudflare Turnstile' }).waitFor()
+      await page.getByRole('button', { name: '配置密钥与域名', exact: true }).click()
+      const editor = page.getByRole('dialog', { name: '配置 Cloudflare Turnstile', exact: true })
+      assert.equal(await editor.locator('input[type=password]').inputValue(), '')
+      await page.close()
+    }
     await admin.close();console.log('PASS sandboxed desktop + simulated packaged mobile widget submits fixture token; admin editor hides stored secret')
   } finally {await browser.close()}
 }

@@ -697,6 +697,93 @@ mod tests {
     }
 
     #[test]
+    fn newer_wasm_declarations_preserve_package_update_validation_and_rollback() {
+        crate::test_support::isolated(concat!(module_path!(), "::newer_wasm_declarations_preserve_package_update_validation_and_rollback"), || {
+            use super::super::install::PackRegistry;
+            use super::super::packages::{PrepareFailure, prepare_detailed};
+
+            let provider = "wasm-declaration-fixture";
+            let mut pack = demo_pack_json(provider, None);
+            let legacy = json!({ "abi": 1, "requires": [], "origins": [] });
+            let old_zip = build_wasm_zip(&pack, &legacy);
+            let old = prepare_detailed(&old_zip, None, Some("0.1.0"), false)
+                .expect("prepare legacy plugin");
+            let id = old.id().to_owned();
+            let old_hash = old.sha256().to_owned();
+            old.install().expect("install legacy plugin");
+
+            pack["version"] = json!("0.2.0");
+            let mut updated = json!({
+                "abi": 1,
+                "requires": ["accounts.cas.v1", "login.forms.v1", "desktop.credentials.declarative.v1", "login.webview-capture.v1"],
+                "origins": ["https://app.example.com"],
+                "desktop_credentials": {
+                    "version": 1,
+                    "sources": [{
+                        "id": "local-session",
+                        "storage": {
+                            "kind": "json_file",
+                            "location": { "root": "home", "path": ".example-app/session.json" },
+                            "fields": ["token"]
+                        }
+                    }]
+                },
+                "webview_capture": {
+                    "version": 1,
+                    "rules": [{
+                        "method": 0,
+                        "target_origins": ["https://app.example.com"],
+                        "cookie_domains": ["example.com"],
+                        "required_cookies": ["session"]
+                    }]
+                }
+            });
+            let new_zip = build_wasm_zip(&pack, &updated);
+            assert!(matches!(
+                prepare_detailed(&new_zip, Some(&id), Some("0.2.0"), true),
+                Err(PrepareFailure::Signature(_))
+            ));
+            let new = prepare_detailed(&new_zip, Some(&id), Some("0.2.0"), false)
+                .expect("prepare plugin with desktop declarations");
+            let preview = new.preview();
+            assert_eq!(preview["previousVersion"], "0.1.0");
+            assert_eq!(preview["requires"], updated["requires"]);
+            assert_eq!(preview["origins"], updated["origins"]);
+
+            let transaction = new.install_pending().expect("stage updated plugin");
+            assert_eq!(PackRegistry::load().packs[0].version, "0.2.0");
+            transaction.rollback().expect("rollback failed activation");
+
+            updated["unexpected_capability"] = json!(true);
+            let unknown_zip = build_wasm_zip(&pack, &updated);
+            assert!(matches!(
+                prepare_detailed(&unknown_zip, Some(&id), Some("0.2.0"), false),
+                Err(PrepareFailure::Validation(message)) if message == "Wasm 权限清单格式无效"
+            ));
+            updated.as_object_mut().unwrap().remove("unexpected_capability");
+            updated["webview_capture"]["rules"][0]["cookie_domains"] = json!(["example.org"]);
+            let cross_site_zip = build_wasm_zip(&pack, &updated);
+            assert!(matches!(
+                prepare_detailed(&cross_site_zip, Some(&id), Some("0.2.0"), false),
+                Err(PrepareFailure::Validation(message)) if message.contains("必须唯一且与 target_origins 同站")
+            ));
+
+            let registry = PackRegistry::load();
+            assert_eq!(registry.packs.len(), 1);
+            assert_eq!(registry.packs[0].id, id);
+            assert_eq!(registry.packs[0].version, "0.1.0");
+            assert_eq!(registry.packs[0].sha256, old_hash);
+            assert!(registry.packs[0].enabled);
+            let directory = super::super::install::plugins_dir().join(&id);
+            assert!(!directory.join("0.2.0").exists());
+            assert_eq!(
+                std::fs::read(directory.join("0.1.0/wasm.json")).unwrap(),
+                legacy.to_string().as_bytes()
+            );
+        });
+    }
+
+    #[test]
     fn download_prepare_error_keeps_signature_prefix_for_unsigned_and_invalid_sig() {
         let wasm = json!({ "abi": 1, "requires": ["http.v1"], "origins": ["https://example.com"] });
 

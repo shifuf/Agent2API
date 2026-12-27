@@ -75,8 +75,8 @@ python -c "import sqlite3,os; p=os.path.expanduser('~/.agent2api/agent2api.db');
 
 - **桌面端**：窗口会直接进入主界面（没有管理员 = 不需要登录）。想重新设置密码，
   就打开 **设置 → 账户** —— 未注册时会提示去登录页注册；也可以直接访问
-  `http://127.0.0.1:3065/shifufadmin` 完成注册。
-- **服务端 / Docker**：在面板端口打开 `/shifufadmin`，页面会显示
+  `http://127.0.0.1:3065/shifufadmin?setup=1` 完成注册。
+- **服务端 / Docker**：在面板端口打开 `/shifufadmin?setup=1`，页面会显示
   **「首次使用：创建一个管理员账号」**，填用户名与密码即可。
 
 注册完成后，面板重新要求登录。

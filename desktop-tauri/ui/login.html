@@ -131,6 +131,11 @@
       var tip = $('mode-tip');
       var errorEl = $('error');
       var button = $('submit');
+      var keyForm = $('gateway-key-form');
+      var keyInput = $('gateway-key');
+      var keyButton = $('gateway-key-submit');
+      var keyError = $('gateway-key-error');
+      var loginSwitch = $('panel-login-switch');
       var t = function (key, params) { return window.wbI18n ? window.wbI18n.t(key, params) : key; };
       var isSetup = false;
 
@@ -141,10 +146,7 @@
       var PANEL_AUTH = 'agent2api.panelAuth';
       // 网关 Key 仍是兼容模式的管理凭证。登录页探测会话时必须复用主面板
       // web_shim 的同源存储，否则无管理员但预置 Key 的部署会被误判为未登录。
-      function readPanelKey() {
-        var storage = mobileNext ? 'agent2api.webKey.origin' : 'agent2api.webKey';
-        try { return localStorage.getItem(storage) || ''; } catch (e) { return ''; }
-      }
+      function panelKeyStorage() { return mobileNext ? 'agent2api.webKey.origin' : 'agent2api.webKey'; }
       function readPanelToken(kind) {
         try {
           var auth = JSON.parse(localStorage.getItem(PANEL_AUTH) || 'null');
@@ -264,10 +266,37 @@
         try { return new URLSearchParams(window.location.search); } catch (e) { return null; }
       })();
       var mobileNext = !desktop && initialParams && initialParams.get('next') === '/m';
+      var explicitSetup = !desktop && initialParams && initialParams.get('setup') === '1';
       function postLoginTarget() {
         if (desktop) return '/index.html';
         return mobileNext ? '/m?from=login' : '/shifufadmin?from=login';
       }
+
+      async function enterWithKey(key, remember) {
+        if (!key || !keyForm || keyForm.hidden || keyButton.disabled) return;
+        keyButton.disabled = true;
+        keyError.textContent = '';
+        try {
+          var response = await panelFetch('/api/panel/key/verify', {
+            cache: 'no-store', headers: { 'x-api-key': key },
+          });
+          if (response.status === 401) {
+            keyError.textContent = t('请输入有效且未受限的网关 Key');
+            return;
+          }
+          if (!response.ok || (await response.json())?.data?.valid !== true) throw new Error('verify');
+          if (remember) localStorage.setItem(panelKeyStorage(), key);
+          window.location.replace(postLoginTarget());
+        } catch (e) {
+          keyError.textContent = t('无法验证或保存网关 Key，请重试');
+        } finally {
+          keyButton.disabled = false;
+        }
+      }
+      if (keyForm) keyForm.addEventListener('submit', function (event) {
+        event.preventDefault();
+        void enterWithKey(keyInput.value.trim(), true);
+      });
 
       // 已登录探测：先检查 OAuth 回调参数，再探桌面壳 / 会话。
       var oauthSection = $('oauth-section');
@@ -354,10 +383,13 @@
           // Authorization 是标准头：连自定义请求头都剥的中转也会放它过去
           headers['Authorization'] = 'Bearer ' + token;
         }
-        // 有管理员后只探测会话，避免退出后被本机保存的 Key 自动带回管理页。
-        var key = isSetup && readPanelKey();
-        if (key) headers['x-api-key'] = key;
-        if (!key && !token) return;
+        if (keyForm && !keyForm.hidden) {
+          var key = '';
+          try { key = localStorage.getItem(panelKeyStorage()) || ''; } catch (e) {}
+          if (key) void enterWithKey(key, false);
+          return;
+        }
+        if ((explicitSetup && isSetup) || !token) return;
         panelFetch('/api/session', { headers: headers }).then(function (resp) {
           if (resp.ok) window.location.replace(postLoginTarget());
         }).catch(function () { /* 未登录，留在本页 */ });
@@ -392,9 +424,20 @@
           var data = result[0] && result[0].data;
           if (!data || typeof data.registered !== 'boolean') throw new Error('status');
           isSetup = !data.registered;
+          var keyMode = !desktop && isSetup && data.keyLoginRequired === true;
+          if (keyForm) keyForm.hidden = !keyMode || explicitSetup;
+          if (loginSwitch) {
+            loginSwitch.hidden = !keyMode;
+            loginSwitch.textContent = explicitSetup ? t('使用网关 Key 进入面板') : t('创建管理员账号');
+            loginSwitch.href = '/shifufadmin' + (explicitSetup
+              ? (mobileNext ? '?next=%2Fm' : '')
+              : (mobileNext ? '?setup=1&next=%2Fm' : '?setup=1'));
+          }
+          $('form').hidden = keyMode && !explicitSetup;
           tip.textContent = isSetup
             ? '首次使用：创建一个管理员账号，用于登录此面板'
             : '请输入管理员账号与密码';
+          if (keyMode && !explicitSetup) tip.textContent = t('使用网关 Key 进入面板');
           button.textContent = isSetup ? '创建账号并进入面板' : '登录';
           var passwordEl = $('password');
           if (passwordEl) {

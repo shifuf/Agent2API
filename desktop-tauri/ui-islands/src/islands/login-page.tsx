@@ -136,6 +136,14 @@ export function LoginPage() {
         <div id='error' className='mt-3 min-h-5 text-center text-[13px] whitespace-pre-wrap text-destructive' />
       </form>
 
+      <form id='gateway-key-form' method='post' hidden>
+        <Label htmlFor='gateway-key' className='mb-[5px] text-[12.5px]'>{t('网关 Key')}</Label>
+        <Input id='gateway-key' type='password' autoComplete='off' required />
+        <Button id='gateway-key-submit' type='submit' size='lg' className='mt-5 w-full'>{t('继续')}</Button>
+        <div id='gateway-key-error' role='alert' className='mt-3 text-center text-[13px] text-destructive' />
+      </form>
+      <a id='panel-login-switch' hidden className='mt-4 text-center text-[13px] text-primary underline' />
+
       <div id='oauth-section' style={{ display: 'none' }} className='mt-4'>
         <div className='relative mb-3.5 flex items-center justify-center'>
           <div className='w-full border-t border-border' />

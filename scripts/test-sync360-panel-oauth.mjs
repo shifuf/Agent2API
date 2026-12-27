@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -27,11 +28,14 @@ async function web(session) {
   });return context}
   try {
     const owner=await useContext(), other=await useContext();await installFixturePanelSession(owner,origin,session,key)
+    await completeFixtureOnboarding(owner,origin)
     await owner.route('https://github.com/login/oauth/authorize*',route=>route.fulfill({contentType:'text/html',body:'<h1>Provider consent fixture</h1>'}))
-    const page=await owner.newPage();await page.goto(origin+'/shifufadmin');await page.locator('.nav-item[data-page="settings"]').click();await page.locator('#settings-nav [data-cat="security"]').click();const editor=page.locator('[data-panel-oauth]');await editor.waitFor();assert.equal(await editor.locator('input[type="password"]').inputValue(),'')
+    const page=await owner.newPage();await page.goto(origin+'/shifufadmin');await page.locator('.nav-item[data-page="settings"]').click();await page.locator('#settings-nav [data-cat="security"]').click()
+    await page.locator('summary').filter({hasText:/已有登录配置|Existing login settings/i}).click()
+    const editor=page.locator('[data-panel-oauth]');await editor.waitFor();assert.equal(await editor.locator('input[type="password"]').inputValue(),'')
     await editor.getByRole('button',{name:/^(Bind identity|绑定身份)$/i}).click();await page.getByRole('heading',{name:'Provider consent fixture'}).waitFor();const target=new URL(page.url());const callback=origin+cb+'?state='+encodeURIComponent(target.searchParams.get('state'))+'&error=access_denied';assert.equal(new URL(target.searchParams.get('redirect_uri')).origin,origin)
     const outsider=await other.newPage();assert.equal((await outsider.goto(callback)).status(),403);assert.equal((await page.goto(callback)).status(),400);assert.equal((await page.goto(callback)).status(),403)
-    const mobile=await owner.newPage();await mobile.setViewportSize({width:390,height:844});await mobile.goto(origin+'/m#settings');const mobileEditor=mobile.locator('[data-panel-oauth]');await mobileEditor.waitFor();assert.equal(await mobileEditor.locator('input[type="password"]').inputValue(),'');await mobileEditor.locator('select').selectOption('google');assert.equal(await mobileEditor.locator('input[type="password"]').inputValue(),'')
+    const mobile=await owner.newPage();await mobile.setViewportSize({width:390,height:844});await mobile.goto(origin+'/m');await mobile.getByRole('button',{name:/^(设置|Settings)$/i}).click();const mobileEditor=mobile.locator('[data-panel-oauth]');await mobileEditor.waitFor();assert.equal(await mobileEditor.locator('input[type="password"]').inputValue(),'');await mobileEditor.locator('select').selectOption('google');assert.equal(await mobileEditor.locator('input[type="password"]').inputValue(),'')
     await other.close();await owner.close();console.log('PASS HTTPS desktop and mobile OAuth settings, browser binds via real PKCE start, foreign browser cannot consume callback, owner state used only once')
   } finally{await browser.close()}
 }

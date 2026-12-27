@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 // Isolated RouteHealth management contract; only localhost fake upstreams.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -66,6 +67,7 @@ async function recoverThroughUi({ sessionHeaders, base, adminKey, directory }) {
     for (const width of [1440, 800, 390]) {
       const mobile = width === 390
       const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, isMobile: mobile, hasTouch: mobile, locale: 'zh-CN', extraHTTPHeaders: sessionHeaders })
+      await completeFixtureOnboarding(context, base)
       await context.addInitScript(key => { localStorage.setItem('agent2api.webKey', key); localStorage.setItem('agent2api.webKey.origin', key) }, adminKey)
       const page = await context.newPage(); page.setDefaultTimeout(12000)
       if (mobile) {
@@ -74,7 +76,7 @@ async function recoverThroughUi({ sessionHeaders, base, adminKey, directory }) {
         await page.getByText('路由', { exact: true }).click()
         await page.getByRole('button', { name: '路由组', exact: true }).click()
       }
-      else { await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.nav-item[data-page="routing"]').click() }
+      else { await page.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' }); await page.locator('.nav-item[data-page="routing"]').click() }
       await page.locator('[data-routing-dashboard]').waitFor()
       await page.getByRole('button', { name: '渠道冻结', exact: true }).click()
       const dialog = page.getByRole('dialog', { name: /^渠道冻结/ })

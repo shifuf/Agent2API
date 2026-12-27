@@ -73,17 +73,11 @@ async fn panel_page(uri: &Uri, headers: &HeaderMap) -> Result<&'static str, Axum
     }
     let from_login = query.split('&').any(|pair| pair == "from=login");
     // 本机壳或显式免认证部署在尚未设置管理员时直接加载面板。
-    if from_login
-        || crate::server::access::session_valid(headers)
-        || (!crate::server::access::panel_gate() && !super::http::panel_auth_for_request().await?)
-    {
+    if from_login || crate::server::access::session_valid(headers) {
         return Ok(if mobile { "/m.html" } else { "/index.html" });
     }
-    // Unregistered headless deployments may already use API-key-only management.
-    // Keep the web shim reachable so it can prompt for their existing Key.
-    if !crate::server::access::admin_registered()
-        && !crate::server::config::current().active_api_keys().is_empty()
-    {
+    let registered = super::http::panel_auth_for_request().await?;
+    if !registered && !crate::server::access::panel_gate() {
         return Ok(if mobile { "/m.html" } else { "/index.html" });
     }
     if mobile {
@@ -1019,9 +1013,9 @@ mod tests {
     }
 
     #[test]
-    fn unregistered_api_key_deployment_keeps_panel_and_mobile_entrypoints() {
+    fn unregistered_api_key_deployment_uses_canonical_login() {
         crate::test_support::isolated(
-            concat!(module_path!(), "::unregistered_api_key_deployment_keeps_panel_and_mobile_entrypoints"),
+            concat!(module_path!(), "::unregistered_api_key_deployment_uses_canonical_login"),
             || {
                 crate::test_support::runtime().block_on(async {
                     use crate::server::{access, config};
@@ -1044,22 +1038,21 @@ mod tests {
                     assert!(!config::current().active_api_keys().is_empty());
 
                     let directory = tempfile::tempdir().expect("create UI fixture");
-                    write_fixture(directory.path(), "index.html", "management-key-mode-fixture");
-                    write_fixture(directory.path(), "m.html", "mobile-key-mode-fixture");
+                    write_fixture(directory.path(), "login.html", "login-fixture");
 
                     let admin = serve(
                         Request::builder().uri("/shifufadmin").body(Body::empty()).unwrap(),
                         Some(directory.path().to_path_buf()), None,
                     ).await;
                     assert_eq!(admin.status(), StatusCode::OK);
-                    assert!(read_text(admin).await.contains("management-key-mode-fixture"));
+                    assert!(read_text(admin).await.contains("login-fixture"));
 
                     let mobile = serve(
                         Request::builder().uri("/m").body(Body::empty()).unwrap(),
                         Some(directory.path().to_path_buf()), None,
                     ).await;
-                    assert_eq!(mobile.status(), StatusCode::OK);
-                    assert!(read_text(mobile).await.contains("mobile-key-mode-fixture"));
+                    assert_eq!(mobile.status(), StatusCode::FOUND);
+                    assert_eq!(mobile.headers()[header::LOCATION], "/shifufadmin?next=%2Fm");
                 });
             },
         );

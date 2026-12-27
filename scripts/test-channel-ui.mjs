@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
@@ -128,6 +129,7 @@ try {
   results.base = base;
   browser = await chromium.launch({ ...(browserPath ? { executablePath: browserPath } : {}), headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN' });
+  await completeFixtureOnboarding(context, base);
   await context.addInitScript(key => {
     localStorage.setItem('agent2api.webKey', key);
     localStorage.setItem('agent2api.webKey.origin', key);
@@ -135,7 +137,7 @@ try {
   desktop = await context.newPage();
   desktop.setDefaultTimeout(20000);
   attach(desktop, 'desktop');
-  await desktop.goto(base, { waitUntil: 'domcontentloaded' });
+  await desktop.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
 
   await step('desktop public catalog starts empty while upstream model management remains available', async () => {
     await nav('routing');
@@ -185,7 +187,7 @@ try {
   });
 
   await step('desktop publishes a chosen upstream model through a routing group', async () => {
-    await desktop.goto(base, { waitUntil: 'domcontentloaded' });
+    await desktop.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
     await nav('routing');
     await desktop.getByRole('button', { name: '新建路由组', exact: true }).click();
     const dialog = desktop.getByRole('dialog', { name: '新建路由组', exact: true });
@@ -227,7 +229,7 @@ try {
     const row = catalog.groups.find(row => row.group.model === 'browser-public-model');
     const model = row.group;
     await api('/api/routing/groups', { id: model.id, revision: row.revision, group: { ...model, enabled: false } }, 'PUT');
-    await desktop.goto(base, { waitUntil: 'domcontentloaded' });
+    await desktop.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
     await nav('keys');
     await desktop.getByRole('row').filter({ hasText: 'Retained browser key' }).getByRole('button', { name: '可用范围', exact: true }).click();
     await desktop.getByRole('button', { name: '选择模型', exact: true }).click();
@@ -246,7 +248,7 @@ try {
   });
 
   await step('proxy subscriptions and subscription editor are accessible', async () => {
-    await desktop.goto(base, { waitUntil: 'domcontentloaded' });
+    await desktop.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
     await nav('proxies');
     await desktop.getByRole('button', { name: '订阅管理', exact: true }).click();
     await desktop.getByRole('button', { name: '＋ 新增订阅', exact: true }).last().click();

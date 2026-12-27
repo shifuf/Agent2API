@@ -295,10 +295,13 @@ pub async fn panel_status(State(state): State<ServerState>) -> Response {
 fn panel_status_sync(state: &ServerState) -> Response {
     let current = config::current();
     let enabled = current.captcha_enabled(state.local_panel);
+    let registered = access::admin_registered();
+    let key_login_required = !registered && current.api_key_set();
     let oauth = crate::server::core::panel_oauth::PanelOauthSettings::from_raw(current.raw()).public_status_json();
     if current.raw().contains_key(config::captcha::KEY_PANEL_CAPTCHA) {
         let mut status = config::captcha::CaptchaSettings::from_config(&current).public_json(enabled);
-        status["registered"] = serde_json::json!(access::admin_registered());
+        status["registered"] = serde_json::json!(registered);
+        status["keyLoginRequired"] = serde_json::json!(key_login_required);
         status["oauth"] = oauth;
         status["oauthProviders"] = super::panel_oauth::providers(state);
         status["version"] = serde_json::json!(crate::server::core::update::CURRENT_VERSION);
@@ -312,12 +315,31 @@ fn panel_status_sync(state: &ServerState) -> Response {
         Err(_) => Default::default(),
     };
     ok_json(serde_json::json!({
-        "registered": access::admin_registered(), "version": crate::server::core::update::CURRENT_VERSION,
+        "registered": registered, "keyLoginRequired": key_login_required,
+        "version": crate::server::core::update::CURRENT_VERSION,
         "oauthProviders":super::panel_oauth::providers(state),
         "oauth": oauth,
         "turnstileWidgetOrigin": settings.widget_origin,
         "captchaEnabled":enabled, "captchaProvider":settings.provider, "turnstileSiteKey":if enabled && settings.provider == Provider::Turnstile {Some(settings.site_key)} else {None},
     }))
+}
+
+/// 兼容模式只核验请求中的 Key，沿用管理 API 对受限 Key 的拒绝规则。
+pub async fn verify_compatibility_key(headers: HeaderMap) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        !access::admin_registered()
+            && headers.contains_key("x-api-key")
+            && super::model_access::authenticate(&headers, "").is_ok_and(|key| {
+                !key.scope.as_ref().is_some_and(crate::server::core::key_scope::KeyScope::is_restricted)
+            })
+    }).await;
+    let mut response = match result {
+        Ok(true) => ok_json(serde_json::json!({ "valid": true })),
+        Ok(false) => management_error(401, "请输入有效且未受限的网关 Key"),
+        Err(_) => management_error(503, "暂时无法验证网关 Key，请重试"),
+    };
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 /// `POST /api/panel/setup` —— 首次注册管理员（只在无人注册时成功）。

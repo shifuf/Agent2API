@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -51,6 +52,7 @@ try {
   for (const width of (process.env.ROUTING_TEST_WIDTHS || '1440,800,390').split(',').map(Number)) {
     const mobile = width === 390
     const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, isMobile: mobile, hasTouch: mobile, locale: 'zh-CN' })
+    await completeFixtureOnboarding(context, base)
     await context.addInitScript(key => { localStorage.setItem('agent2api.webKey', key); localStorage.setItem('agent2api.webKey.origin', key) }, adminKey)
     const page = await context.newPage(); activePage = page; page.setDefaultTimeout(10000)
     page.on('pageerror', error => browserErrors.push(String(error)))
@@ -60,7 +62,7 @@ try {
       await page.getByText('路由', { exact: true }).click()
       await page.getByRole('button', { name: '路由组', exact: true }).click()
     }
-    else { await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.locator('.nav-item[data-page="routing"]').click() }
+    else { await page.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' }); await page.locator('.nav-item[data-page="routing"]').click() }
     await page.locator('[data-routing-dashboard]').waitFor()
     await page.getByRole('button', { name: '新建路由组', exact: true }).click()
     const dialog = page.getByRole('dialog', { name: '新建路由组', exact: true })
@@ -69,6 +71,7 @@ try {
     await dialog.getByRole('textbox', { name: '组名', exact: true }).fill('Scroll route')
     await dialog.getByRole('textbox', { name: '对外模型 ID', exact: true }).fill(`scroll-${width}`)
     const list = dialog.locator('.routing-picker-list')
+    await list.scrollIntoViewIfNeeded()
     const before = await geometry(page)
     const x = before.list.x + before.list.width / 2
     const y = Math.min(before.list.y + before.list.height / 2, before.body.bottom - 18)

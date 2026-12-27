@@ -1,3 +1,4 @@
+import { completeFixtureOnboarding } from './fixtures/onboarding.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -95,6 +96,7 @@ try {
   browser = await chromium.launch({ ...(browserPath ? { executablePath: browserPath } : {}), headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN', permissions: ['clipboard-read', 'clipboard-write'] });
   await isolateUpdateNotice(context);
+  await completeFixtureOnboarding(context, base);
   await context.addInitScript(key => {
     localStorage.setItem('agent2api.webKey', key);
     localStorage.setItem('agent2api.webKey.origin', key);
@@ -102,7 +104,7 @@ try {
   page = await context.newPage();
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => result.errors.push(String(error)));
-  await page.goto(base, { waitUntil: 'domcontentloaded' });
+  await page.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
   await page.locator('.nav-item[data-page="keys"]').click();
   await page.locator('.page[data-page="keys"].active').waitFor();
   let created;

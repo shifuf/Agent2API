@@ -4,9 +4,21 @@
 
 基线为 `42ae5a0a`。对照上游 v3.7.6（`da471ecf`、`f16e11d9`），选择性适配两类声明的严格校验及精确保留内置回调 ID 的规则。新包的桌面导入和 WebView 登录只在兼容桌面宿主上执行，服务器在登录方式列表提示不可用。保留旧回调处理、原签名与权限校验、定制路由、计价和账号授权逻辑。
 
-使用官网目录 revision 3433 的原始签名包，旧网关可预览两个历史版本，九个新版在清单校验失败，Trae 在回调 ID 校验失败。新清单兼容覆盖十个新版中的七个。MonkeyCode 国内版、国际版和 DeepSeek Web 新版需要此服务器未提供的 `crypto.pow.v1`，更新会明确报错并保留原版本。
+对照官网目录 revision 3433 核对 12 个原始签名包的 SHA-256、ID 和版本。基线网关可预览两个历史版本，九个新版在清单校验失败，Trae 在回调 ID 校验失败。定制 3.7.5 修复构建 `569147e7` 的隔离网关运行记录如下。测试使用独立临时数据目录及回环端口，通过安装接口导入原包、更新接口触发在线升级，再查询插件注册表和启动状态。
+
+| 实测结果 | 包 ID 与版本 |
+| --- | --- |
+| 从官网更新 | `agent2api-wasm-commandcode` 0.1.2-beta.1 → 0.1.3，`agent2api-wasm-kuku` 0.1.2-beta.1 → 0.1.5 |
+| 原始签名包安装 | `agent2api-wasm-workbuddy` 0.1.10，`agent2api-wasm-workbuddy-intl` 0.1.10，`agent2api-wasm-trae` 0.1.10，`agent2api-wasm-dumate` 0.1.7，`agent2api-wasm-orcaterm` 0.1.3 |
+| 因声明 `crypto.pow.v1` 拒绝安装 | `agent2api-wasm-monkeycode` 0.1.4，`agent2api-wasm-monkeycode-intl` 0.1.4，`agent2api-wasm-deepseek-web` 0.1.3 |
+
+安装接口拒绝签名被篡改的 Command Code 0.1.3 包后，Command Code 和 Kuku 的旧版仍启用且就绪。两个在线更新和五个安装完成后，运行中可读取七个插件的登录方式列表，重启后七个插件均启用且就绪。随后用官方 0.1.2-beta.1 历史签名包安装 MonkeyCode 国内版、国际版和 DeepSeek Web。新版在更新入口拒绝 crypto.pow.v1 后，三包均保留原版本、签名状态和启用状态，每次更新失败后及网关重启后均就绪。
+
+合成包回归 `newer_wasm_declarations_preserve_package_update_validation_and_rollback` 位于 `plugin_host/update.rs`，覆盖签名门槛、两类声明配对、未知字段、跨站 Cookie 域，以及回滚后的旧注册项、启用状态、SHA 和清单文件。2026-12-27 WSL Linux 隔离测试运行该用例及 26 项路由、managed policy、回调和 OAuth 回归，结果为 27 passed、0 failed。真实签名包安装与重启另由隔离网关验证。
 
 管理网页登录入口统一为 `/shifufadmin`，`/` 为公开首页。管理 API 的登录路径保持原样。
+
+外部文档联动的两份双语补丁、官网六语接入文案及只读访问记录见[待合入文档](./upstream-sync-patches/README.md)。外部仓库合入和官网模板接入待完成。
 
 ## 2026-12-25 同步上游 v3.7.5 服务器版候选
 

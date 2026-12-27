@@ -1,0 +1,30 @@
+diff --git a/docs/writing-provider-plugin.md b/docs/writing-provider-plugin.md
+--- a/docs/writing-provider-plugin.md
++++ b/docs/writing-provider-plugin.md
+@@ -11 +11,11 @@
++## 定制 3.7.5 服务器兼容说明
++
++以下行为适用于包含 Agent2API 定制修复 `569147e7` 的 3.7.5 服务器构建。
++
++- `desktop_credentials` 须声明 `desktop.credentials.declarative.v1`、`accounts.cas.v1` 和 `login.forms.v1`。`webview_capture` 须声明 `login.webview-capture.v1` 和 `login.forms.v1`，采集来源必须纳入清单的 `origins`。本机凭据读取与内嵌网页采集需要兼容桌面宿主，请为服务器提供可用的登录方式。
++- 自定义本机回调按完整 ID 避让内置配置。例如 `trae.pkce.v1` 保留给内置回调，`trae.pkce.v2` 可作为自定义 ID，仍须满足方法索引、来源、地址和端口校验。
++- 服务器拒绝安装或更新要求 `crypto.pow.v1` 的包。兼容的旧插件可保留原 `protocol: 1`、`abi: 1` 清单。安装使用新声明的包前，请先部署上面指定的服务器构建，并使用原始签名包。
++
++---
++
+ ## 1. 核心架构与安全边界
+diff --git a/docs/writing-provider-plugin.en.md b/docs/writing-provider-plugin.en.md
+--- a/docs/writing-provider-plugin.en.md
++++ b/docs/writing-provider-plugin.en.md
+@@ -11 +11,11 @@
++## Compatibility with the custom 3.7.5 server
++
++These rules apply to custom Agent2API 3.7.5 server builds containing fix `569147e7`.
++
++- Pair `desktop_credentials` with `desktop.credentials.declarative.v1`, `accounts.cas.v1` and `login.forms.v1`. Pair `webview_capture` with `login.webview-capture.v1` and `login.forms.v1`, and include capture origins in the manifest's `origins`. Local credential reads and embedded web capture require a compatible desktop host. Provide a login method that works on the server.
++- Only exact built-in callback IDs are reserved. For example, `trae.pkce.v1` is reserved and `trae.pkce.v2` can be used as a custom ID. Method indices, origins, addresses and ports still undergo validation.
++- The server rejects installation and updates for packages requiring `crypto.pow.v1`. Existing compatible plugins can keep `protocol: 1` and `abi: 1`. Install original signed packages with new declarations after deploying a server build containing the fix.
++
++---
++
+ ## 1. Architecture & Sandbox Boundaries

@@ -305,12 +305,14 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 
 ## 六、协议变更记录
 
-### 3.7.5 定制服务器版（自本次修复起）兼容上游 3.7.6 提供商清单
+### 3.7.5 定制服务器版兼容上游 3.7.6 提供商清单
+
+兼容校验适用于包含修复提交 `569147e7` 的定制服务器构建，产品版本仍显示 3.7.5。
 
 - `wasm.json` 中的 `desktop_credentials` 须与 `requires` 中的 `desktop.credentials.declarative.v1` 配对，并声明 `accounts.cas.v1` 和 `login.forms.v1`。`webview_capture` 须与 `login.webview-capture.v1` 配对，并声明 `login.forms.v1`。网关严格校验配置与来源范围。本机凭据读取和内嵌网页登录采集仅限支持它们的桌面宿主，请为服务器提供可用的替代登录方式。
 - 当前服务器不支持 `crypto.pow.v1`。声明此能力的包不能安装或更新，已安装的兼容版本可继续使用。
 - `managed_login.custom_loopback_profiles` 按完整 ID 保留内置回调。例如 `trae.pkce.v1` 属于内置配置，`trae.pkce.v2` 可作为自定义 ID。登录方式索引、授权来源、回调地址和端口仍须通过校验。
-- 旧插件继续使用 `protocol: 1`、`abi: 1`，无需修改。旧网关可能拒绝新声明，请先更新网关，再安装原始签名包。
+- 兼容的旧插件继续使用 `protocol: 1`、`abi: 1`，无需修改。旧构建可能拒绝新声明，请先部署包含上述提交的网关，再安装原始签名包。
 
 ### 2026-12（3.6.11-beta.1 之后）：脚本插件提供商支持图片生成与图片编辑通道，模型能力覆盖开放生图/修图开关
 
