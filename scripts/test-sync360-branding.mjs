@@ -54,7 +54,7 @@ async function verifyBrowser(session, site) {
     }, base)
     const apk = await packaged.newPage(); await apk.goto(base + '/m?from=login')
     await apk.getByRole('heading', { name: new RegExp(site.displayName) }).filter({ visible: true }).first().waitFor()
-    await apk.locator('input[type="password"]').waitFor({ state: 'visible' }); await apk.locator(`img[src$="${site.logoUrl}"]:visible`).first().waitFor()
+    await apk.locator('input[type="password"]:visible').waitFor(); await apk.locator(`img[src$="${site.logoUrl}"]:visible`).first().waitFor()
     await packaged.close()
     const context = await browser.newContext({ locale: 'en-US' })
     await completeFixtureOnboarding(context, base)

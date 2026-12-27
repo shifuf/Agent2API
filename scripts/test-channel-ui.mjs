@@ -1,4 +1,6 @@
 import { completeFixtureOnboarding } from './fixtures/onboarding.mjs';
+import { createFixturePanelSession, installFixturePanelSession } from './fixtures/panel-session.mjs';
+import { isolateUpdateNotice } from './fixtures/update-notice.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
@@ -56,7 +58,11 @@ const mock = http.createServer((request, response) => {
   const key = request.headers.authorization || '';
   response.setHeader('Content-Type', 'application/json');
   if (request.url?.endsWith('/models')) {
-    const ids = key.includes('key-b') ? ['upstream-b', 'shared-model'] : ['upstream-a', 'shared-model'];
+    if (key !== 'Bearer smoke-key-a' && key !== 'Bearer smoke-key-b') {
+      response.writeHead(401).end(JSON.stringify({ error: 'Expected a single fixture key' }));
+      return;
+    }
+    const ids = key === 'Bearer smoke-key-b' ? ['upstream-b', 'shared-model'] : ['upstream-a', 'shared-model'];
     response.end(JSON.stringify({ object: 'list', data: ids.map(id => ({ id, object: 'model', owned_by: 'smoke' })) }));
   } else {
     response.statusCode = 404;
@@ -72,7 +78,7 @@ await new Promise(resolve => reservation.close(resolve));
 const base = `http://127.0.0.1:${port}`;
 const env = { ...process.env, AGENT2API_PROXY_HOME: path.join(out, 'data'), AGENT2API_PROXY_API_KEY: apiKey,
   AGENT2API_HOST: '127.0.0.1', AGENT2API_PROXY_PORT: String(port), AGENT2API_UI_DIR: uiDirectory,
-  AGENT2API_SELF_UPDATE: '0', AGENT2API_WINDOWS_UPDATE: '0' };
+  AGENT2API_CAPTCHA_ENABLED: '0', AGENT2API_SELF_UPDATE: '0', AGENT2API_WINDOWS_UPDATE: '0' };
 delete env.AGENT2API_PANEL_PORT;
 delete env.AGENT2API_ADMIN_USER;
 delete env.AGENT2API_ADMIN_PASSWORD;
@@ -91,7 +97,13 @@ const api = async (url, body, method = body ? 'POST' : 'GET') => {
 const attach = (page, label) => {
   page.on('console', message => { if (message.type() === 'error') results.consoleErrors.push({ label, text: message.text() }); });
   page.on('pageerror', error => results.pageErrors.push({ label, error: String(error) }));
-  page.on('requestfailed', request => results.failedRequests.push({ label, url: request.url(), error: request.failure()?.errorText }));
+  page.on('requestfailed', request => {
+    const error = request.failure()?.errorText
+    const pathname = new URL(request.url()).pathname
+    const expectedNavigationAbort = error === 'net::ERR_ABORTED' &&
+      ['/api/panel/events', '/api/stats/summary', '/api/checkin-center', '/api/session'].includes(pathname)
+    if (!expectedNavigationAbort) results.failedRequests.push({ label, url: request.url(), error })
+  });
   page.on('response', response => { if (response.status() >= 400) results.responseErrors.push({ label, status: response.status(), url: response.url() }); });
 };
 const screenshot = async (page, name) => {
@@ -127,13 +139,12 @@ try {
   }
   assert(ready, 'Server was not ready within 60 seconds');
   results.base = base;
+  const session = await createFixturePanelSession(base, { username: 'channel-admin', password: randomUUID() + 'Aa!' });
   browser = await chromium.launch({ ...(browserPath ? { executablePath: browserPath } : {}), headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN' });
   await completeFixtureOnboarding(context, base);
-  await context.addInitScript(key => {
-    localStorage.setItem('agent2api.webKey', key);
-    localStorage.setItem('agent2api.webKey.origin', key);
-  }, apiKey);
+  await isolateUpdateNotice(context);
+  await installFixturePanelSession(context, base, session, apiKey);
   desktop = await context.newPage();
   desktop.setDefaultTimeout(20000);
   attach(desktop, 'desktop');
@@ -154,7 +165,10 @@ try {
     await desktop.locator('[data-provider="preset:openai"]').click();
     await desktop.locator('#custom-name-input').fill('Browser smoke template');
     await desktop.locator('#custom-baseurl-input').fill(upstreamBase);
-    await desktop.locator('#create-channel-0-keys').fill('smoke-key-a\nsmoke-key-b');
+    const keyGroup = desktop.locator('[data-channel-group="0"]');
+    await keyGroup.locator('#create-channel-0-keys').fill('smoke-key-a');
+    await keyGroup.getByRole('button', { name: /添加另一个密钥/ }).click();
+    await keyGroup.getByLabel('API Key', { exact: true }).nth(1).fill('smoke-key-b');
     const modelGroup = desktop.locator('[data-channel-model-group="0"]:visible');
     await modelGroup.getByRole('button', { name: '获取模型', exact: true }).click();
     const modelsPanel = desktop.locator('[data-channel-panel="models"]');
@@ -206,13 +220,15 @@ try {
     const accounts = (await api('/api/session')).accounts.accounts;
     const allowed = accounts.filter(account => account.provider === providerId && account.keyGroup?.models.includes('upstream-a')).map(account => account.id);
     assert.equal(allowed.length, 1);
-    assert.deepEqual(group.members[0].accounts, allowed, 'Only Keys permitted to use this source are selected');
+    // Dynamic account scopes resolve eligible Keys when the routing queue is built.
+    const preview = await api('/api/routing/preview', { model: group.model });
+    assert.deepEqual(preview.queue.ordered.map(account => account.id), allowed, 'Only Keys permitted to use this source are selected');
     await screenshot(desktop, 'desktop-route-published');
   });
 
   await step('gateway Key editor exposes channel and published-model restrictions', async () => {
     await nav('keys');
-    await desktop.getByRole('button', { name: '＋ 新建 Key', exact: true }).click();
+    await desktop.getByRole('button', { name: '新建 Key', exact: true }).click();
     await desktop.getByRole('button', { name: '选择渠道', exact: true }).waitFor();
     await desktop.getByRole('button', { name: '选择模型', exact: true }).click();
     const models = desktop.locator('[data-key-selection="models"]');
@@ -231,15 +247,17 @@ try {
     await api('/api/routing/groups', { id: model.id, revision: row.revision, group: { ...model, enabled: false } }, 'PUT');
     await desktop.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
     await nav('keys');
-    await desktop.getByRole('row').filter({ hasText: 'Retained browser key' }).getByRole('button', { name: '可用范围', exact: true }).click();
+    await desktop.getByRole('row').filter({ hasText: 'Retained browser key' }).getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = desktop.getByRole('heading', { name: '编辑 Key · Retained browser key', exact: true });
+    await editor.waitFor();
     await desktop.getByRole('button', { name: '选择模型', exact: true }).click();
     await desktop.getByText('以下已保存的限制当前不可用，仍会保留；可手动移除。', { exact: true }).waitFor();
     assert.equal(await desktop.locator('[data-key-selection="models"]').getByRole('checkbox', { name: 'browser-public-model', exact: true }).count(), 0);
     await desktop.keyboard.press('Escape');
     await desktop.locator('[data-key-selection="models"]').waitFor({ state: 'hidden' });
     await screenshot(desktop, 'desktop-key-unavailable-restriction');
-    await desktop.getByRole('button', { name: '保存范围', exact: true }).click();
-    await desktop.getByRole('heading', { name: /可用范围/ }).waitFor({ state: 'hidden' });
+    await desktop.getByRole('button', { name: '保存修改', exact: true }).click();
+    await editor.waitFor({ state: 'hidden' });
     const savedKey = (await api('/api/keys')).keys.find(key => key.id === created.created.id);
     assert.deepEqual(savedKey.allowedModels, ['browser-public-model']);
     assert.deepEqual(savedKey.allowedProviders, [providerId]);
@@ -259,20 +277,21 @@ try {
   });
 
   const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true, locale: 'zh-CN' });
-  await mobileContext.addInitScript(key => {
-    localStorage.setItem('agent2api.webKey', key);
-    localStorage.setItem('agent2api.webKey.origin', key);
-  }, apiKey);
+  await installFixturePanelSession(mobileContext, base, session, apiKey);
   mobile = await mobileContext.newPage();
   mobile.setDefaultTimeout(20000);
   attach(mobile, 'mobile');
-  await step('mobile legacy model link opens routing groups without overflow', async () => {
+  await step('mobile model management opens routing groups without overflow', async () => {
     await mobile.goto(base + '/m#models', { waitUntil: 'domcontentloaded' });
-    await mobile.locator('[data-screen="models"]').waitFor();
-    await mobile.getByRole('button', { name: '管理路由组', exact: true }).click();
+    await mobile.getByLabel('主导航').getByText('设置', { exact: true }).click();
+    await mobile.getByText('模型', { exact: true }).click();
+    await mobile.getByRole('heading', { name: '模型', exact: true }).waitFor();
+    await mobile.getByRole('button', { name: '路由组', exact: true }).click();
+    await mobile.getByRole('heading', { name: '路由', exact: true }).waitFor();
+    await mobile.getByText('路由组', { exact: true }).click();
     await mobile.locator('[data-routing-dashboard]').waitFor();
     await mobile.getByText('browser-public-model', { exact: true }).waitFor();
-    assert.equal(await mobile.locator('[data-screen="routing"]').count(), 1);
+    assert.equal(await mobile.locator('[data-routing-dashboard]').count(), 1);
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await screenshot(mobile, 'mobile-routing-groups');
   }, mobile);

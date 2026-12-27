@@ -159,7 +159,7 @@ Início no boot, reinício automático após travamento (`Restart=always`) e des
 http://<IP do servidor>:3065/shifufadmin
 ```
 
-1. Se já houver administrador, entre com a conta e a senha. Se não houver administrador e uma chave de gateway estiver configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões no navegador. Se nenhum dos dois estiver configurado, aparece o formulário de cadastro.
+1. Se já houver administrador, entre com a conta e a senha. Se não houver administrador e uma chave de gateway estiver configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões no navegador. Se nenhum dos dois estiver configurado, a autenticação padrão exibe o formulário de cadastro. Nesse caso, com `AGENT2API_ALLOW_NO_KEY=1`, o endereço `/shifufadmin` abre diretamente o painel de administração. Ainda é possível cadastrar o administrador em `/shifufadmin?setup=1`.
 2. Depois de entrar, crie uma API key para o cliente na página "Gateway Keys" ou use uma chave existente
 3. Aponte o `base_url` do cliente para `http://<IP do servidor>:3065/v1` e use a chave de gateway escolhida como `api_key`
 

@@ -46,7 +46,7 @@ async function browserCheck(session) {
       if (mobile) await page.getByRole('button', { name: '设置', exact: true }).click()
       else {
         await page.locator('.nav-item[data-page="settings"]').click()
-        await page.locator('#settings-nav [data-cat="security"]').click()
+        await page.locator('#settings-nav [data-cat="account"]').click()
       }
       await page.locator('[data-slot="select-trigger"]').filter({ hasText: 'Cloudflare Turnstile' }).waitFor()
       await page.getByRole('button', { name: '配置密钥与域名', exact: true }).click()
@@ -74,4 +74,14 @@ try {
   const tooLong=await request('/api/panel/login','POST',{...credentials,captcha:'x'.repeat(2050)}); assert.equal(tooLong.status,400); assert.ok(!tooLong.headers.get('set-cookie'))
   assert.equal((await request(endpoint,'PUT',{provider:'altcha'},auth)).status,200); const altcha=await (await request('/api/panel/captcha','GET')).json(); assert.ok(altcha.signature)
   assert.equal((await request('/api/captcha','PUT',{captchaWeb:false},auth)).status,200); await createFixturePanelSession(base,credentials,'login'); await inspect(home); assert.ok(!logs.includes(secret)); console.log('PASS admin-only verifier configuration, encrypted credentials, public field isolation, no ALTCHA fallback, password recovery')
-} finally {if(child.exitCode===null)child.kill();await exited;await rm(home,{recursive:true,force:true,maxRetries:3})}
+} finally {
+  if(child.exitCode===null)child.kill()
+  await exited
+  // A platform launcher may exit before its gateway child finishes draining.
+  for(let turn=0;turn<100;turn++) {
+    if(!(await fetch(base+'/health').catch(()=>null)))break
+    if(turn===99)throw new Error('Fixture gateway listener did not stop')
+    await wait(100)
+  }
+  await rm(home,{recursive:true,force:true,maxRetries:3})
+}

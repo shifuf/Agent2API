@@ -159,7 +159,7 @@ Launch at boot, automatic restart after a crash (`Restart=always`) and graceful 
 http://<server-ip>:3065/shifufadmin
 ```
 
-1. Sign in with the administrator account if one exists. With a configured gateway key and no administrator, the default is a Key form that accepts a valid unrestricted key for browser access. With neither configured, the registration form appears.
+1. Sign in with the administrator account if one exists. With a configured gateway key and no administrator, the default is a Key form that accepts a valid unrestricted key for browser access. If neither is configured, standard authentication shows the registration form. In that case, setting `AGENT2API_ALLOW_NO_KEY=1` opens the management panel directly at `/shifufadmin`. You can still register an administrator at `/shifufadmin?setup=1`.
 2. Once logged in, create a client API key on the "Gateway Keys" page or use an existing key
 3. Point your client's `base_url` at `http://<server-ip>:3065/v1` and use the selected gateway key as `api_key`
 

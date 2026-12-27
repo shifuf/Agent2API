@@ -166,7 +166,7 @@ journalctl -u agent2api -f
 http://<服务器IP>:3065/shifufadmin
 ```
 
-1. 已有管理员时用账号密码登录。尚无管理员但已配置网关 Key 时，默认显示 Key 表单，浏览器接受有效且无权限限制的 Key。管理员与 Key 均未配置时显示注册表单。
+1. 已有管理员时用账号密码登录。尚无管理员但已配置网关 Key 时，默认显示 Key 表单，浏览器接受有效且无权限限制的 Key。管理员与 Key 均未配置时，常规鉴权模式会显示注册表单。若此时设置了 `AGENT2API_ALLOW_NO_KEY=1`，`/shifufadmin` 会直接打开管理界面，仍可访问 `/shifufadmin?setup=1` 注册管理员。
 2. 登录后在「网关 Key」页创建客户端所需的 API Key，或使用已配置的 Key
 3. 客户端 `base_url` 填 `http://<服务器IP>:3065/v1`，`api_key` 填选用的网关 Key
 

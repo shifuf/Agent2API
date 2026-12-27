@@ -168,7 +168,7 @@ journalctl -u agent2api -f
 http://<伺服器IP>:3065/shifufadmin
 ```
 
-1. 已有管理員時用帳號密碼登入。尚無管理員但已設定閘道 Key 時，預設顯示 Key 表單，瀏覽器接受有效且無權限限制的 Key。管理員與 Key 均未設定時顯示註冊表單。
+1. 已有管理員時用帳號密碼登入。尚無管理員但已設定閘道 Key 時，預設顯示 Key 表單，瀏覽器接受有效且無權限限制的 Key。管理員與 Key 均未設定時，一般驗證模式會顯示註冊表單。若此時設定了 `AGENT2API_ALLOW_NO_KEY=1`，`/shifufadmin` 會直接開啟管理介面，仍可透過 `/shifufadmin?setup=1` 註冊管理員。
 2. 登入後在「閘道 Key」頁建立用戶端所需的 API Key，或使用已設定的 Key
 3. 客戶端 `base_url` 填 `http://<伺服器IP>:3065/v1`，`api_key` 填選用的閘道 Key
 

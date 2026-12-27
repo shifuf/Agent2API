@@ -30,7 +30,7 @@ async function web(session) {
     const owner=await useContext(), other=await useContext();await installFixturePanelSession(owner,origin,session,key)
     await completeFixtureOnboarding(owner,origin)
     await owner.route('https://github.com/login/oauth/authorize*',route=>route.fulfill({contentType:'text/html',body:'<h1>Provider consent fixture</h1>'}))
-    const page=await owner.newPage();await page.goto(origin+'/shifufadmin');await page.locator('.nav-item[data-page="settings"]').click();await page.locator('#settings-nav [data-cat="security"]').click()
+    const page=await owner.newPage();await page.goto(origin+'/shifufadmin');await page.locator('.nav-item[data-page="settings"]').click();await page.locator('#settings-nav [data-cat="account"]').click()
     await page.locator('summary').filter({hasText:/已有登录配置|Existing login settings/i}).click()
     const editor=page.locator('[data-panel-oauth]');await editor.waitFor();assert.equal(await editor.locator('input[type="password"]').inputValue(),'')
     await editor.getByRole('button',{name:/^(Bind identity|绑定身份)$/i}).click();await page.getByRole('heading',{name:'Provider consent fixture'}).waitFor();const target=new URL(page.url());const callback=origin+cb+'?state='+encodeURIComponent(target.searchParams.get('state'))+'&error=access_denied';assert.equal(new URL(target.searchParams.get('redirect_uri')).origin,origin)
@@ -51,4 +51,14 @@ try {
   const cookie=begin.headers.get('set-cookie');assert.ok(cookie.startsWith('__Host-'));assert.match(cookie,/HttpOnly/i);assert.match(cookie,/Secure/i);assert.match(cookie,/SameSite=Lax/i)
   const target=cb+'?state='+encodeURIComponent(state)+'&error=access_denied';assert.equal((await req(target,'GET',undefined,admin)).status,403);const owner={...admin,cookie:admin.cookie+'; '+cookie.split(';')[0]};const responses=await Promise.all([req(target,'GET',undefined,owner),req(target,'GET',undefined,owner)]);assert.deepEqual(responses.map(response=>response.status).sort(),[400,403]);for(const response of responses)assert.ok(!response.headers.get('set-cookie')?.includes(session.cookie.name+'='));
   await scan(dir);assert.ok(!logs.includes(secret));assert.ok(!logs.includes(state));await createFixturePanelSession(base,credentials,'login');console.log('PASS admin-only OAuth configuration; canonical HTTPS callback, PKCE, browser/session bound one-use state, no session on denial; password fallback')
-}finally{if(child.exitCode===null)child.kill();await exited;await rm(dir,{recursive:true,force:true,maxRetries:4})}
+}finally{
+  if(child.exitCode===null)child.kill()
+  await exited
+  // A platform launcher may exit before its gateway child finishes draining.
+  for(let turn=0;turn<100;turn++) {
+    if(!(await fetch(base+'/health').catch(()=>null)))break
+    if(turn===99)throw new Error('Fixture gateway listener did not stop')
+    await wait(100)
+  }
+  await rm(dir,{recursive:true,force:true,maxRetries:4})
+}

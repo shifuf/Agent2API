@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isolateUpdateNotice } from './fixtures/update-notice.mjs';
+import { createFixturePanelSession, installFixturePanelSession } from './fixtures/panel-session.mjs';
 
 // Real browser + API, with a fresh temporary database and synthetic credentials.
 // Build the UI/server beforehand; this script never accesses the installed data directory.
@@ -38,15 +39,17 @@ const browserPath = option('--browser') || process.env.BROWSER_EXECUTABLE || bro
 const outputRoot = path.resolve(option('--output') || path.join(os.tmpdir(), 'agent2api-key-selection-ui'));
 fs.mkdirSync(outputRoot, { recursive: true });
 const out = fs.mkdtempSync(path.join(outputRoot, 'run-'));
+const dataDirectory = path.join(out, 'data');
+fs.mkdirSync(dataDirectory, { recursive: true });
 const reservation = net.createServer();
 await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
 const port = reservation.address().port;
 await new Promise(resolve => reservation.close(resolve));
 const base = `http://127.0.0.1:${port}`;
 const adminKey = `test-admin-${randomUUID()}`;
-const env = { ...process.env, AGENT2API_PROXY_HOME: path.join(out, 'data'), AGENT2API_PROXY_API_KEY: adminKey,
+const env = { ...process.env, AGENT2API_PROXY_HOME: dataDirectory, AGENT2API_PROXY_API_KEY: adminKey,
   AGENT2API_HOST: '127.0.0.1', AGENT2API_PROXY_PORT: String(port), AGENT2API_UI_DIR: uiDirectory,
-  AGENT2API_SELF_UPDATE: '0', AGENT2API_WINDOWS_UPDATE: '0' };
+  AGENT2API_CAPTCHA_ENABLED: '0', AGENT2API_SELF_UPDATE: '0', AGENT2API_WINDOWS_UPDATE: '0' };
 for (const name of ['AGENT2API_PANEL_PORT', 'AGENT2API_ADMIN_USER', 'AGENT2API_ADMIN_PASSWORD', 'AGENT2API_ADMIN_PASSWORD_HASH']) delete env[name];
 const log = fs.openSync(path.join(out, 'server.log'), 'a');
 const server = spawn(binary, [], { cwd: path.dirname(binary), env, windowsHide: true, stdio: ['ignore', log, log] });
@@ -80,6 +83,7 @@ try {
     await pause(500);
   }
   assert(ready, 'Isolated server did not become ready');
+  const session = await createFixturePanelSession(base, { username: 'key-selection-admin', password: randomUUID() + 'Aa!' });
   const createChannel = name => api('/api/custom-providers', { name, protocol: 'chat_completions', baseUrl: 'http://127.0.0.1:1/v1',
     keyGroups: [{ id: 'test-group', name: 'Test', enabled: true, apiKeys: ['synthetic-upstream-key'], accountIds: [], models: ['upstream-a', 'upstream-b'] }] });
   const live = (await createChannel('Selectable channel')).provider.id;
@@ -97,22 +101,20 @@ try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: 'zh-CN', permissions: ['clipboard-read', 'clipboard-write'] });
   await isolateUpdateNotice(context);
   await completeFixtureOnboarding(context, base);
-  await context.addInitScript(key => {
-    localStorage.setItem('agent2api.webKey', key);
-    localStorage.setItem('agent2api.webKey.origin', key);
-  }, adminKey);
+  await installFixturePanelSession(context, base, session, adminKey);
   page = await context.newPage();
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => result.errors.push(String(error)));
   await page.goto(base + '/shifufadmin', { waitUntil: 'domcontentloaded' });
+  await page.locator('.nav-item[data-page="keys"]').waitFor();
   await page.locator('.nav-item[data-page="keys"]').click();
   await page.locator('.page[data-page="keys"].active').waitFor();
   let created;
 
   await step('selection drafts cancel without changing the Key form', async () => {
-    await page.getByRole('button', { name: '＋ 新建 Key', exact: true }).click();
+    await page.getByRole('button', { name: '新建 Key', exact: true }).click();
     await page.locator('#key-name').fill('Selection workflow key');
-    await page.getByRole('button', { name: '选择模型', exact: true }).click();
+    await page.locator('[data-key-scope="models"]').getByRole('button', { name: '选择模型', exact: true }).click();
     const picker = page.locator('[data-key-selection="models"]');
     await picker.waitFor();
     assert.equal(await picker.getByRole('checkbox', { name: 'public-a', exact: true }).count(), 1, await picker.ariaSnapshot());
@@ -121,7 +123,7 @@ try {
     await picker.getByRole('button', { name: '取消', exact: true }).click();
     await picker.waitFor({ state: 'hidden' });
     assert.equal(await page.locator('[data-key-scope="models"]').getByText('public-a', { exact: true }).count(), 0);
-    await page.getByRole('button', { name: '选择模型', exact: true }).click();
+    await page.locator('[data-key-scope="models"]').getByRole('button', { name: '选择模型', exact: true }).click();
     assert.equal(await picker.getByRole('checkbox', { name: 'public-a', exact: true }).isChecked(), false);
     await page.keyboard.press('Escape');
     await picker.waitFor({ state: 'hidden' });
@@ -129,13 +131,13 @@ try {
   });
 
   await step('search select-all clear and confirmation produce exact restrictions', async () => {
-    await page.getByRole('button', { name: '选择渠道', exact: true }).click();
+    await page.locator('[data-key-scope="channels"]').getByRole('button', { name: '选择渠道', exact: true }).click();
     const channels = page.locator('[data-key-selection="channels"]');
     await channels.getByRole('textbox', { name: '搜索渠道', exact: true }).fill('Selectable');
     await channels.getByRole('button', { name: '全选结果', exact: true }).click();
     await channels.getByRole('button', { name: '确认选择', exact: true }).click();
     await channels.waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: '选择模型', exact: true }).click();
+    await page.locator('[data-key-scope="models"]').getByRole('button', { name: '选择模型', exact: true }).click();
     const models = page.locator('[data-key-selection="models"]');
     await models.getByRole('button', { name: '全选结果', exact: true }).click();
     await models.getByRole('button', { name: '清空可选项', exact: true }).click();
@@ -145,8 +147,9 @@ try {
     await models.getByRole('button', { name: '确认选择', exact: true }).click();
     await models.waitFor({ state: 'hidden' });
     await shot('create-selection');
-    await page.locator('[data-key-editor="create"]').getByRole('button', { name: '创建', exact: true }).click();
-    await page.locator('[data-key-view]').waitFor();
+    await page.getByRole('button', { name: '创建 Key', exact: true }).click();
+    await page.getByRole('row', { name: /Selection workflow key.*Selectable channel/ }).waitFor();
+    assert.equal(await page.locator('[data-key-view]').count(), 0, 'Key details are shown in a later action on the row');
     created = (await api('/api/keys')).keys.find(key => key.name === 'Selection workflow key');
     assert(created?.key, 'Creation did not generate a usable key');
     assert.deepEqual(created.allowedProviders, [live]);
@@ -154,48 +157,49 @@ try {
   });
 
   await step('credential view masks reveals copies and hides the generated Key', async () => {
-    const view = page.locator('[data-key-view]');
-    assert.equal(await page.locator('#key-credential').getAttribute('type'), 'password');
-    await view.getByRole('button', { name: '显示', exact: true }).click();
-    assert.equal(await page.locator('#key-credential').getAttribute('type'), 'text');
-    assert.equal(await page.locator('#key-credential').inputValue(), created.key);
-    await view.getByRole('button', { name: '复制 Key', exact: true }).click();
+    const row = page.locator(`.keys-table tr[data-id="${created.id}"]`);
+    const fullKey = await row.getByRole('button', { name: /sk-a2a-/ }).getAttribute('data-copy');
+    assert.equal(fullKey, created.key);
+    await row.getByRole('button', { name: '隐藏', exact: true }).click();
+    assert.match(await row.locator('.keys-key-code').innerText(), /sk-a2a\.\.\./);
+    assert.equal(await row.locator('.keys-key-code').getAttribute('data-copy'), created.key);
+    await row.getByRole('button', { name: '复制 Key', exact: true }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), created.key);
-    await view.getByRole('button', { name: '隐藏', exact: true }).click();
-    assert.equal(await page.locator('#key-credential').getAttribute('type'), 'password');
+    await row.getByRole('button', { name: '显示', exact: true }).click();
+    assert.equal(await row.locator('.keys-key-code').innerText(), created.key);
+    assert.equal(await row.locator('.keys-key-code').getAttribute('data-copy'), created.key);
     await shot('credential-view');
-    await view.getByRole('button', { name: '完成', exact: true }).click();
-    await view.waitFor({ state: 'hidden' });
   });
 
   await step('editing names and status filtering preserve the credential and scope', async () => {
     const row = page.locator(`.keys-table tr[data-id="${created.id}"]`);
     await row.getByRole('button', { name: '编辑', exact: true }).click();
     await page.locator('#key-name').fill('Renamed key');
-    await page.locator('[data-key-editor="edit"]').getByRole('button', { name: '保存', exact: true }).click();
+    await page.getByRole('button', { name: '保存修改', exact: true }).click();
     await row.getByText('Renamed key', { exact: true }).waitFor();
     await row.getByRole('switch').click();
     await row.getByText('已停用', { exact: true }).waitFor();
     assert.equal(await row.getByRole('switch').getAttribute('aria-checked'), 'false');
-    await page.getByRole('textbox', { name: '搜索 Key', exact: true }).fill('RENAMED');
-    await page.getByRole('combobox', { name: 'Key 状态', exact: true }).click();
-    await page.getByRole('option', { name: '已启用', exact: true }).click();
-    await page.getByText('没有匹配的 Key', { exact: true }).waitFor();
-    await page.getByRole('combobox', { name: 'Key 状态', exact: true }).click();
-    await page.getByRole('option', { name: '已停用', exact: true }).click();
+    const search = page.getByRole('searchbox', { name: /搜索名称/ });
+    await search.fill('RENAMED');
+    await page.getByRole('radiogroup', { name: '筛选 Key 状态' }).getByRole('radio', { name: /启用中/ }).click();
+    await page.getByText('没有符合当前筛选条件的 Key', { exact: true }).waitFor();
+    await page.getByRole('radiogroup', { name: '筛选 Key 状态' }).getByRole('radio', { name: /已停用/ }).click();
     await row.waitFor();
     const saved = (await api('/api/keys')).keys.find(key => key.id === created.id);
     assert.equal(saved.key, created.key);
     assert.equal(saved.enabled, false);
     assert.deepEqual(saved.allowedModels, ['public-b']);
     assert.deepEqual(saved.allowedProviders, [live]);
-    await page.getByRole('button', { name: '重置筛选', exact: true }).click();
+    await search.fill('');
+    await page.getByRole('radiogroup', { name: '筛选 Key 状态' }).getByRole('radio', { name: /全部/ }).click();
   });
 
   await step('clearing available choices retains unavailable saved restrictions', async () => {
-    await page.locator(`.keys-table tr[data-id="${retained.id}"]`).getByRole('button', { name: '可用范围', exact: true }).click();
+    const retainedRow = page.locator(`.keys-table tr[data-id="${retained.id}"]`);
+    await retainedRow.getByRole('button', { name: '编辑', exact: true }).click();
     for (const [kind, trigger, hidden] of [['channels', '选择渠道', retired], ['models', '选择模型', 'obsolete-model']]) {
-      await page.getByRole('button', { name: trigger, exact: true }).click();
+      await page.locator('[data-key-scope="' + kind + '"]').getByRole('button', { name: trigger, exact: true }).click();
       const picker = page.locator(`[data-key-selection="${kind}"]`);
       await picker.locator('[data-key-hidden-restrictions]').getByText(hidden, { exact: true }).waitFor();
       assert.equal(await picker.getByRole('checkbox', { name: hidden, exact: true }).count(), 0);
@@ -204,27 +208,35 @@ try {
       await picker.waitFor({ state: 'hidden' });
     }
     await shot('hidden-restrictions');
-    await page.getByRole('button', { name: '保存范围', exact: true }).click();
-    await page.locator('[data-key-editor="scope"]').waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: '保存修改', exact: true }).click();
+    await page.locator('[data-key-editor="edit"]').waitFor({ state: 'hidden' });
     const saved = (await api('/api/keys')).keys.find(key => key.id === retained.id);
     assert.deepEqual(saved.allowedProviders, [retired]);
     assert.deepEqual(saved.allowedModels, ['obsolete-model']);
   });
 
   await step('custom Key creation still validates minimum length and keeps the supplied value', async () => {
-    await page.getByRole('button', { name: '＋ 新建 Key', exact: true }).click();
+    const create = page.getByRole('button', { name: '新建 Key', exact: true });
+    await create.click();
     await page.locator('#key-name').fill('Custom credential');
-    await page.getByText('高级选项', { exact: true }).click();
     await page.locator('#key-value').fill('short');
-    await page.getByRole('button', { name: '创建', exact: true }).click();
+    await page.getByRole('button', { name: '创建 Key', exact: true }).click();
     await page.getByRole('alert').getByText('Key 至少需要 8 个字符', { exact: true }).waitFor();
     await page.locator('#key-value').fill('custom-synthetic-test-key');
-    await page.getByRole('button', { name: '创建', exact: true }).click();
-    await page.locator('[data-key-view]').waitFor();
-    const saved = (await api('/api/keys')).keys.find(key => key.name === 'Custom credential');
+    const created = page.waitForResponse(response => response.url().endsWith('/api/keys') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: '创建 Key', exact: true }).click();
+    const response = await created;
+    assert.equal(response.status(), 200);
+    const saved = (await response.json()).data.created;
+    assert(saved, 'Custom Key was not returned by the Key API');
     assert.equal(saved.key, 'custom-synthetic-test-key');
+    await page.getByRole('dialog', { name: /Key 已创建/ }).waitFor();
+    const row = page.locator(`.keys-table tr[data-id="${saved.id}"]`);
+    await row.getByRole('button', { name: '隐藏', exact: true }).waitFor();
+    assert.equal(await row.locator('.keys-key-code').innerText(), saved.key);
   });
   assert.deepEqual(result.errors, [], 'Browser raised unhandled errors');
+  await context.close();
 } catch (error) {
   result.failure = { step: currentStep, error: String(error), stack: error.stack };
   console.error(error);
@@ -233,7 +245,15 @@ try {
   process.exitCode = 1;
 } finally {
   if (browser) await browser.close();
-  server.kill();
+  if (server.exitCode === null) {
+    server.kill();
+    await new Promise(resolve => server.once('exit', resolve));
+  }
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (!(await fetch(base + '/health').catch(() => null))) break;
+    if (attempt === 99) throw new Error('Isolated server listener did not stop');
+    await pause(100);
+  }
   fs.closeSync(log);
   fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(result, null, 2));
   console.log(`RESULTS ${path.join(out, 'results.json')}`);
