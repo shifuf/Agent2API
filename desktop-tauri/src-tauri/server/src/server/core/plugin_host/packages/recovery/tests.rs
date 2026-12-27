@@ -1,0 +1,168 @@
+use super::*;
+use crate::server::core::plugin_host::packages::prepare;
+use serde_json::json;
+use std::io::Write;
+
+fn package(id: &str, version: &str, description: &str) -> super::super::PreparedPack {
+    let pack = json!({
+        "id": id, "name": id, "version": version, "description": description, "protocol": 1,
+        "providers": [{ "id": id, "label": id, "order": 1, "default_enabled": true }],
+        "entry": { "wasm32-unknown-unknown": "plugin.wasm" }
+    });
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let mut writer = zip::ZipWriter::new(&mut cursor);
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in [
+        ("pack.json", serde_json::to_vec(&pack).unwrap()),
+        ("wasm.json", serde_json::to_vec(&json!({ "abi": 1, "requires": [], "origins": [] })).unwrap()),
+        ("plugin.wasm", b"\0asm\x01\0\0\0".to_vec()),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    writer.finish().unwrap();
+    prepare(&cursor.into_inner(), Some(id), Some(version), false).unwrap()
+}
+
+fn registered(id: &str) -> InstalledPack {
+    PackRegistry::load_checked().unwrap().packs.into_iter().find(|pack| pack.id == id).unwrap()
+}
+
+fn assert_record(actual: &InstalledPack, expected: &InstalledPack) {
+    assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(expected).unwrap());
+}
+
+#[test]
+fn uncommitted_first_install_is_removed_before_start() {
+    crate::test_support::isolated(concat!(module_path!(), "::uncommitted_first_install_is_removed_before_start"), || {
+        let id = "recovery-first";
+        let transaction = package(id, "0.1.0", "first").install_pending().unwrap();
+        assert_eq!(registered(id).version, "0.1.0");
+        drop(transaction); // 丢失进程内事务，磁盘日志仍是 pending。
+        assert!(start_error(id).is_some());
+        recover_all().unwrap();
+        assert!(PackRegistry::load_checked().unwrap().packs.is_empty());
+        assert!(!install::plugins_dir().join(id).join("0.1.0").exists());
+        assert!(start_error(id).is_none());
+        recover_all().unwrap();
+    });
+}
+
+#[test]
+fn uncommitted_cross_version_restores_flags_and_keeps_other_registry_edits() {
+    crate::test_support::isolated(concat!(module_path!(), "::uncommitted_cross_version_restores_flags_and_keeps_other_registry_edits"), || {
+        let id = "recovery-update";
+        package(id, "0.1.0", "old").install().unwrap();
+        let mut registry = PackRegistry::load_checked().unwrap();
+        registry.packs[0].enabled = false;
+        registry.packs[0].providers.insert("preserved-disabled".into(), false);
+        registry.save().unwrap();
+        let previous = registered(id);
+        let transaction = package(id, "0.2.0", "new").install_pending().unwrap();
+        assert_eq!(registered(id).version, "0.2.0");
+        // 另一个插件在本次等待激活期间被安装/修改，其条目不得被全表快照覆盖。
+        package("recovery-unrelated", "1.0.0", "unrelated").install().unwrap();
+        let other = registered("recovery-unrelated");
+        drop(transaction);
+        recover_all().unwrap();
+        assert_record(&registered(id), &previous);
+        assert_record(&registered("recovery-unrelated"), &other);
+        assert!(!install::plugins_dir().join(id).join("0.2.0").exists());
+        assert!(install::plugins_dir().join(id).join("0.1.0/pack.json").is_file());
+    });
+}
+
+#[test]
+fn same_version_recovery_can_resume_after_restoring_files() {
+    crate::test_support::isolated(concat!(module_path!(), "::same_version_recovery_can_resume_after_restoring_files"), || {
+        let id = "recovery-same";
+        package(id, "0.1.0", "old").install().unwrap();
+        let previous = registered(id);
+        let version = install::plugins_dir().join(id).join("0.1.0");
+        let previous_bytes = fs::read(version.join("pack.json")).unwrap();
+        let transaction = package(id, "0.1.0", "replacement").install_pending().unwrap();
+        assert_ne!(registered(id).sha256, previous.sha256);
+        drop(transaction);
+        let root = root().unwrap();
+        let path = journal_path(&root, id).unwrap();
+        let (journal, paths) = read_journal(&root, &path).unwrap();
+        restore_files(&journal, &paths).unwrap();
+        assert_eq!(fs::read(version.join("pack.json")).unwrap(), previous_bytes);
+        // 模拟恢复文件完成后再次中断，登记仍指向新 SHA，下一次恢复不能再删旧文件。
+        recover_all().unwrap();
+        recover_all().unwrap();
+        assert_record(&registered(id), &previous);
+        assert_eq!(fs::read(version.join("pack.json")).unwrap(), previous_bytes);
+        assert!(!path.exists());
+    });
+}
+
+#[test]
+fn committed_update_survives_restart_and_retries_backup_cleanup() {
+    crate::test_support::isolated(concat!(module_path!(), "::committed_update_survives_restart_and_retries_backup_cleanup"), || {
+        let id = "recovery-committed";
+        package(id, "0.1.0", "old").install().unwrap();
+        let mut transaction = package(id, "0.1.0", "new").install_pending().unwrap();
+        let updated = registered(id);
+        transaction.pending.mark_committed().unwrap();
+        let backup = transaction.pending.paths.backup.clone();
+        assert!(backup.is_dir());
+        drop(transaction);
+        recover_all().unwrap();
+        assert_record(&registered(id), &updated);
+        assert!(!backup.exists());
+        package(id, "0.2.0", "success").install().unwrap();
+        let committed = registered(id);
+        recover_all().unwrap();
+        assert_record(&registered(id), &committed);
+    });
+}
+
+#[test]
+fn pending_before_directory_switch_recovers_and_invalid_paths_stay_blocked() {
+    crate::test_support::isolated(concat!(module_path!(), "::pending_before_directory_switch_recovers_and_invalid_paths_stay_blocked"), || {
+        let id = "recovery-before-switch";
+        package(id, "0.1.0", "old").install().unwrap();
+        let previous = registered(id);
+        let prepared = package(id, "0.1.0", "new");
+        let registry = PackRegistry::load_checked().unwrap();
+        let pending = PendingInstall::begin(&prepared.record(&registry), &registry, &prepared.staging).unwrap();
+        install::move_dir_retrying(&pending.paths.version, &pending.paths.backup).unwrap();
+        drop(pending);
+        drop(prepared);
+        recover_all().unwrap();
+        assert_record(&registered(id), &previous);
+        let prepared = package(id, "0.2.0", "new");
+        let pending = PendingInstall::begin(&prepared.record(&registry), &registry, &prepared.staging).unwrap();
+        let path = pending.paths.journal.clone();
+        let mut invalid = serde_json::to_value(&pending.journal).unwrap();
+        drop(pending);
+        invalid["backup"] = json!("../../outside");
+        fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(recover_all().is_err());
+        assert!(start_error(id).is_some());
+        assert!(path.exists());
+        assert_record(&registered(id), &previous);
+    });
+}
+
+#[test]
+fn pending_transaction_blocks_direct_uninstall_without_touching_files() {
+    crate::test_support::isolated(concat!(module_path!(), "::pending_transaction_blocks_direct_uninstall_without_touching_files"), || {
+        let id = "recovery-uninstall-guard";
+        package(id, "0.1.0", "old").install().unwrap();
+        let prepared = package(id, "0.2.0", "pending");
+        let transaction = prepared.install_pending().unwrap();
+        let root = root().unwrap();
+        let journal = journal_path(&root, id).unwrap();
+        let version = install::plugins_dir().join(id).join("0.2.0");
+        drop(transaction);
+        let error = install::uninstall(id).expect_err("未恢复事务不能卸载");
+        assert!(error.contains("未恢复"));
+        assert!(journal.is_file());
+        assert!(version.is_dir());
+        assert_eq!(registered(id).version, "0.2.0");
+        recover_all().unwrap();
+        assert_eq!(registered(id).version, "0.1.0");
+    });
+}

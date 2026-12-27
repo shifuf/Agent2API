@@ -1,6 +1,7 @@
 //! 包在停止旧宿主之前完成解包与验签；登记失败时恢复同版本重装的原目录。
 
 pub(super) mod provenance;
+pub(super) mod recovery;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -267,7 +268,7 @@ impl PreparedPack {
     pub fn install(self) -> Result<PackSummary, String> {
         let transaction = self.install_pending()?;
         let id = transaction.id.clone();
-        transaction.commit();
+        transaction.commit()?;
         install::list_packs().into_iter().find(|pack| pack.id == id)
             .ok_or_else(|| "安装后读不到注册表条目".to_string())
     }
@@ -291,7 +292,6 @@ impl PreparedPack {
                 return Err(format!("该提供商已由独立插件「{}」接管，请先卸载对应插件", other.id));
             }
         }
-        let previous_registry = registry.clone();
         if let Some(provider) = self.manifest.providers.iter()
             .find(|provider| super::script::package_for_provider(provider.id.as_str()).is_some()) {
             return Err(format!("提供商 {} 已由脚本插件接管，请先停用对应脚本插件", provider.id));
@@ -317,30 +317,10 @@ impl PreparedPack {
         let change = change.unwrap_or_else(|| provenance::begin_file_change(&self.manifest.id));
         let ordinal = registry.packs.iter().position(|pack| pack.id == record.id).unwrap_or(registry.packs.len());
         let mut witness = self.artifact.as_ref().and_then(|artifact| provenance::begin_install(artifact.clone(), &record, ordinal, &change));
-        let version_dir = install::plugins_dir()
-            .join(&self.manifest.id)
-            .join(&self.manifest.version);
-        let parent = version_dir
-            .parent()
-            .ok_or_else(|| "插件目录无效".to_string())?;
-        std::fs::create_dir_all(parent).map_err(|error| format!("创建包目录失败：{error}"))?;
-        let backup = parent.join(format!(
-            ".previous-{}-{}",
-            crate::server::logging::now_ms(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let replaced = version_dir.exists();
-        if replaced {
-            install::move_dir_retrying(&version_dir, &backup)
-                .map_err(|error| format!("备份旧版本失败：{error}"))?;
-        }
-        if let Err(error) = install::move_dir_retrying(&self.staging, &version_dir) {
-            if replaced {
-                install::move_dir_retrying(&backup, &version_dir).map_err(|restore| {
-                    format!("落盘失败：{error}；恢复旧文件失败：{restore}；备份保留在 {}", backup.display())
-                })?;
-            }
-            return Err(format!("落盘失败：{error}"));
+        let pending = recovery::PendingInstall::begin(&record, &registry, &self.staging)?;
+        if let Err(error) = pending.replace_files() {
+            pending.rollback().map_err(|restore| format!("{error}；恢复插件安装事务失败：{restore}"))?;
+            return Err(error);
         }
         match registry.packs.iter_mut().find(|pack| pack.id == record.id) {
             Some(slot) => *slot = record,
@@ -350,60 +330,43 @@ impl PreparedPack {
         let save = match registry.save_with_witness(save) {
             Ok(save) => save,
             Err(error) => {
-                install::remove_dir_retrying(&version_dir)
-                    .map_err(|restore| format!("保存插件登记失败：{error}；移除新文件失败：{restore}；旧备份已保留"))?;
-                if replaced {
-                    install::move_dir_retrying(&backup, &version_dir).map_err(|restore| {
-                        format!("保存插件登记失败：{error}；恢复旧文件失败：{restore}；备份保留在 {}", backup.display())
-                    })?;
-                }
+                pending.rollback().map_err(|restore| format!("保存插件登记失败：{error}；恢复安装事务失败：{restore}"))?;
                 return Err(error);
             }
         };
         if let Some(witness) = &mut witness { witness.saved_by(&save); }
         Ok(InstalledTransaction {
-            id: self.manifest.id.clone(), previous_registry, version_dir,
-            backup: replaced.then_some(backup), witness, change,
+            id: self.manifest.id.clone(), pending, witness, change,
         })
     }
 }
 
 pub(super) struct InstalledTransaction {
     id: String,
-    previous_registry: PackRegistry,
-    version_dir: PathBuf,
-    backup: Option<PathBuf>,
+    pending: recovery::PendingInstall,
     witness: Option<provenance::PendingInstall>,
     change: provenance::FileChange,
 }
 
 impl InstalledTransaction {
     pub(super) fn take_start_source(&mut self) -> Option<provenance::StartSource> {
-        self.witness.as_mut()?.take_start_source(&self.version_dir)
+        self.witness.as_mut()?.take_start_source(self.pending.version_dir())
     }
 
     pub(super) fn accept_start(&mut self, receipt: provenance::StartReceipt) -> Result<(), &'static str> {
         self.witness.as_mut().ok_or("本次安装没有可信启动来源")?.accept_start(receipt)
     }
 
-    pub fn commit(mut self) {
-        if let Some(witness) = self.witness { witness.commit(&self.version_dir, &mut self.change); }
-        if let Some(backup) = self.backup {
-            if let Err(error) = install::remove_dir_retrying(&backup) {
-                crate::server::logging::log("[Plugin]", &format!("插件更新成功，但临时备份清理失败：{error}"));
-            }
+    pub fn commit(mut self) -> Result<(), String> {
+        self.pending.mark_committed()?;
+        if let Some(witness) = self.witness { witness.commit(self.pending.version_dir(), &mut self.change); }
+        if let Err(error) = self.pending.cleanup() {
+            crate::server::logging::log("[Plugin]", &format!("插件安装已提交，临时备份清理待重试：{error}"));
         }
+        Ok(())
     }
 
     pub fn rollback(self) -> Result<(), String> {
-        provenance::begin_change(&self.id);
-        // 只恢复普通安装；旧JSON记录没有重新签发见证的资格。
-        install::remove_dir_retrying(&self.version_dir)
-            .map_err(|error| format!("移除未能启动的插件文件失败，旧版本备份已保留：{error}"))?;
-        if let Some(backup) = self.backup {
-            install::move_dir_retrying(&backup, &self.version_dir)
-                .map_err(|error| format!("恢复插件文件失败，旧版本备份已保留：{error}"))?;
-        }
-        self.previous_registry.save().map_err(|error| format!("恢复插件登记失败：{error}"))
+        self.pending.rollback()
     }
 }

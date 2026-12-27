@@ -401,9 +401,14 @@ fn plugin_settings_key(provider: &str, key: &str) -> String {
 /// 没装任何插件包是**正常状态**（内置家仍然工作）。返回 `None` 时调用方
 /// 什么都不用做。
 pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
+    let mutation = super::operations::mutation_guard().await;
+    if let Err(error) = super::packages::recovery::recover_all() {
+        logging::log("[Plugin]", &format!("插件安装事务恢复未完成：{error}"));
+    }
     let registry_file = PackRegistry::load();
     for pack in &registry_file.packs { super::ownership::record_start(pack, true); }
     super::startup::configure_packs(&registry_file);
+    drop(mutation);
     let packs = async {
         let mut first: Option<(usize, Arc<Host>)> = None;
         for wasm in [true, false] {
@@ -495,6 +500,9 @@ async fn start_pack_inner(
     source: Option<super::packages::provenance::StartSource>,
     start_claim: &mut Option<super::packages::provenance::StartClaim>,
 ) -> Result<Arc<Host>, String> {
+    if let Some(reason) = super::packages::recovery::start_error(&pack.id) {
+        return Err(reason);
+    }
     // 入口路径与清单都在版本目录里。清单读不出来不致命 —— 入口路径注册表里
     // 也有一份（`InstalledPack::entry`），但**必须**复核协议版本，否则一个
     // 旧版插件会在握手时被当成新版用。
@@ -709,7 +717,6 @@ fn plugin_kind(id: &str) -> ProviderKind {
 pub fn spawn(store: AccountStore) {
     super::startup::initialize();
     crate::spawn_task(async move {
-        let _guard = super::operations::mutation_guard().await;
         let _ = start(store.clone()).await;
         super::startup::finish_boot();
         super::wasm::tasks::spawn(store);

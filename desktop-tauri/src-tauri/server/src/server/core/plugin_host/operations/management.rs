@@ -21,6 +21,9 @@ pub async fn change(id: String, change: PackChange) -> Result<Value, GatewayErro
 async fn apply(id: &str, change: PackChange) -> Result<Value, GatewayError> {
     let _mutation = mutation_guard().await;
     if active(id) { return Err(GatewayError::with_status(409, "这个插件正在下载或安装")); }
+    if let Some(reason) = plugin_host::packages::recovery::start_error(id) {
+        return Err(GatewayError::with_status(409, format!("插件安装事务未恢复，拒绝修改：{reason}")));
+    }
     let store = plugin_accounts::shared()
         .ok_or_else(|| GatewayError::with_status(503, "账号存储尚未就绪，未变更插件"))?;
     let before = PackRegistry::load();

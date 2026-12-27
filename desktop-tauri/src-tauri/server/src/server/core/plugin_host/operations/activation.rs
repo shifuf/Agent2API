@@ -80,8 +80,25 @@ pub(super) async fn install(
             // 不同事务或重复回执只取消可信绑定，不把普通已加载插件冒充安装失败。
             let _ = transaction.accept_start(receipt);
         }
-        tokio::task::spawn_blocking(move || transaction.commit()).await
-            .map_err(|error| format!("插件已加载，但提交安装事务失败：{error}"))?;
+        let committed = tokio::task::spawn_blocking(move || transaction.commit()).await
+            .map_err(|error| format!("提交安装事务任务中断：{error}"))
+            .and_then(|result| result);
+        if let Err(error) = committed {
+            // 提交标记可能已经改名成功。先停止新执行体，再按磁盘阶段决定保留新版或恢复旧版。
+            scope.stop().await.map_err(|stop| format!("提交插件安装失败：{error}；{stop}；事务现场已保留"))?;
+            switch.clear_adapters();
+            let recovery_id = id.clone();
+            tokio::task::spawn_blocking(move || packages::recovery::recover(&recovery_id)).await
+                .map_err(|task| format!("提交插件安装失败：{error}；恢复任务中断：{task}"))?
+                .map_err(|restore| format!("提交插件安装失败：{error}；恢复失败：{restore}"))?;
+            let recovery = scope.start(&store).await;
+            drop(switch);
+            scope.refresh_catalogs();
+            return Err(match recovery {
+                Ok(()) => format!("提交插件安装失败：{error}；已按磁盘事务状态恢复并加载当前登记的插件"),
+                Err(restore) => format!("提交插件安装失败：{error}；按磁盘状态恢复后加载失败：{restore}"),
+            });
+        }
         drop(switch);
         scope.refresh_catalogs();
         plugin_host::catalog::wake();

@@ -471,7 +471,7 @@ Ambas exigem reinício para valer.
 
 No desktop, é o endereço mostrado no painel de configurações acima (por exemplo `192.168.1.23`) — troque o `/v1` final por `/m`. Para Docker / servidor use o IP da rede local do host e a porta mapeada.
 
-Sem uma sessão, você será redirecionado para `/shifufadmin?next=%2Fm` e voltará à interface móvel após entrar. Se houver administrador, use a senha. Sem administrador e com uma chave configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões. Sem ambos, aparece o formulário de cadastro. Para criar um administrador, use o link de cadastro ou `/shifufadmin?setup=1&next=%2Fm`.
+Quando a autenticação é necessária, você será redirecionado para `/shifufadmin?next=%2Fm` sem uma sessão e voltará à interface móvel após entrar. Se houver administrador, use a senha. Sem administrador e com uma chave configurada, aparece por padrão o formulário de chave, que aceita uma chave válida e sem restrições de permissões. Sem ambos, a autenticação padrão exibe o formulário de cadastro. Se nenhum dos dois estiver configurado e `AGENT2API_ALLOW_NO_KEY=1` estiver definido, `/m` abre diretamente a página de administração móvel. Para criar um administrador, use o link de cadastro ou `/shifufadmin?setup=1&next=%2Fm`.
 
 ### Instalar o APK (Android)
 

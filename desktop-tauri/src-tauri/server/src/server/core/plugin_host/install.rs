@@ -394,22 +394,26 @@ impl PackRegistry {
     /// 退化成空表，用户重新安装即可 —— 报错会让整个插件功能不可用，
     /// 而它本来只是配置。
     pub fn load() -> Self {
-        let path = registry_path();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(mut registry) => {
-                for pack in &mut registry.packs {
-                    pack.normalize_single_provider();
-                }
-                registry
-            }
+        match Self::load_checked() {
+            Ok(registry) => registry,
             Err(e) => {
                 logging::log("Plugin", &format!("注册表损坏，按空表处理：{e}"));
                 Self::default()
             }
         }
+    }
+
+    pub(super) fn load_checked() -> Result<Self, String> {
+        let path = registry_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(format!("读取注册表失败：{error}")),
+        };
+        let mut registry = serde_json::from_str::<Self>(&text)
+            .map_err(|error| format!("注册表 JSON 无效：{error}"))?;
+        for pack in &mut registry.packs { pack.normalize_single_provider(); }
+        Ok(registry)
     }
 
     /// 写回注册表；见证票据先失效旧对象，文件动作不持见证锁。
@@ -443,9 +447,7 @@ impl PackRegistry {
         }
         let text =
             serde_json::to_string_pretty(self).map_err(|e| format!("序列化失败: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("写临时文件失败: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("替换注册表失败: {e}"))?;
+        super::packages::recovery::write_atomic(&path, text.as_bytes(), false)?;
         super::pack_view::clear_cache();
         super::startup::configure_packs(self);
         Ok(())
@@ -637,6 +639,7 @@ fn explain_dir_error(error: std::io::Error, subject: &Path) -> std::io::Error {
 /// 宿主进程由调用方（api 层）先关掉 —— 这里只动磁盘。Windows 上二进制被
 /// 占用时删不掉，那种情况返回明确错误（「请先停用插件再卸载」）。
 pub fn uninstall(id: &str) -> Result<(), String> {
+    super::packages::recovery::check_mutation(id)?;
     let mut registry = PackRegistry::load();
     let Some(index) = registry.packs.iter().position(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
@@ -665,6 +668,7 @@ pub fn uninstall(id: &str) -> Result<(), String> {
 
 /// 启用 / 停用整个包。
 pub fn set_pack_enabled(id: &str, enabled: bool) -> Result<(), String> {
+    super::packages::recovery::check_mutation(id)?;
     let mut registry = PackRegistry::load();
     let Some(pack) = registry.packs.iter_mut().find(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
@@ -686,6 +690,7 @@ pub fn set_pack_enabled(id: &str, enabled: bool) -> Result<(), String> {
 
 /// 启用 / 停用包内的某一家 provider。
 pub fn set_provider_enabled(id: &str, provider: &str, enabled: bool) -> Result<(), String> {
+    super::packages::recovery::check_mutation(id)?;
     let mut registry = PackRegistry::load();
     let Some(pack) = registry.packs.iter_mut().find(|pack| pack.id == id) else {
         return Err(format!("没有安装这个插件包：{id}"));
