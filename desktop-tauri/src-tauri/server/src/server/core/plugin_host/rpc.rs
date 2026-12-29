@@ -2356,6 +2356,13 @@ impl RpcAdapter {
             lease,
         ).with_conversation(if stream { conversation.take() } else { None })
             .with_workbuddy(workbuddy_failure);
+        let source = if stream {
+            source.with_idle_timeout(Duration::from_millis(
+                crate::server::config::timeout_settings().stream_idle_ms(),
+            ))
+        } else {
+            source
+        };
         let source: futures::stream::BoxStream<'static, Result<bytes::Bytes, std::io::Error>> = Box::pin(source);
         let has_tool_emulation = tool_context.is_some();
         let source = match tool_context {

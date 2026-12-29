@@ -26,6 +26,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::Stream;
@@ -33,12 +34,16 @@ use serde_json::{json, Value};
 
 use agent2api_provider_protocol as proto;
 
+use crate::server::core::upstream::stall::{self, SseActivityScanner};
 use crate::server::core::upstream::usage::RequestTelemetry;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 pub(crate) type FailureSlot = Arc<Mutex<Option<GatewayError>>>;
 pub(crate) type PrivateFailureSlot = Arc<Mutex<Option<Value>>>;
+
+const DEFAULT_DONE_GRACE: Duration = Duration::from_secs(2);
+const MAX_DONE_GRACE_DRAIN: usize = 16;
 
 use super::errors::strict;
 use super::wasm::conversation::ConversationOwner;
@@ -64,11 +69,17 @@ struct UsageSniffer {
 impl UsageSniffer {
     const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
+    fn ends_with_event_boundary(&self) -> bool {
+        self.line_bytes == 0 && self.data.is_empty() && !self.skipping_event
+    }
+
     fn feed(&mut self, bytes: &[u8], telemetry: &RequestTelemetry) {
         for &byte in bytes {
             if self.skip_lf {
                 self.skip_lf = false;
-                if byte == b'\n' { continue; }
+                if byte == b'\n' {
+                    continue;
+                }
             }
             if byte == b'\r' || byte == b'\n' {
                 self.consume_line(telemetry);
@@ -82,15 +93,21 @@ impl UsageSniffer {
                     // 超大事件只在下一个空行恢复，余段不能被误认成新事件。
                     self.skipping_event = true;
                 }
-                if !self.skipping_event { self.line.push(byte); }
+                if !self.skipping_event {
+                    self.line.push(byte);
+                }
             }
         }
     }
 
     fn finish(&mut self, telemetry: &RequestTelemetry) {
-        if self.line_bytes > 0 { self.consume_line(telemetry); }
+        if self.line_bytes > 0 {
+            self.consume_line(telemetry);
+        }
         // 流已到达 EOF，末尾缓冲事件即完整边界；避免上游 `[DONE]` 缺少尾部空行时被误判为未结束。
-        if !self.skipping_event { self.consume_data(telemetry, true); }
+        if !self.skipping_event {
+            self.consume_data(telemetry, true);
+        }
         self.line.clear();
         self.data.clear();
         self.line_bytes = 0;
@@ -109,21 +126,31 @@ impl UsageSniffer {
             }
         }
         if self.line_bytes == 0 {
-            if !self.skipping_event { self.consume_data(telemetry, true); }
+            if !self.skipping_event {
+                self.consume_data(telemetry, true);
+            }
             self.data.clear();
             self.event_bytes = 0;
             self.skipping_event = false;
         } else if !self.skipping_event {
             let line = if !self.first_line_seen {
-                self.line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.line)
-            } else { &self.line };
-            let payload = line.strip_prefix(b"data:").or_else(|| (line == b"data").then_some(&[][..]));
+                self.line
+                    .strip_prefix(b"\xef\xbb\xbf")
+                    .unwrap_or(&self.line)
+            } else {
+                &self.line
+            };
+            let payload = line
+                .strip_prefix(b"data:")
+                .or_else(|| (line == b"data").then_some(&[][..]));
             if let Some(payload) = payload {
                 let payload = payload.strip_prefix(b" ").unwrap_or(payload);
                 self.data.extend_from_slice(payload);
                 self.data.push(b'\n');
                 // 聚合器逐行识别错误；本家完整JSON行到达即可记住，不能等空行而漏过聚合早退。
-                if self.workbuddy { self.consume_data(telemetry, false); }
+                if self.workbuddy {
+                    self.consume_data(telemetry, false);
+                }
             }
         }
         self.first_line_seen = true;
@@ -139,17 +166,29 @@ impl UsageSniffer {
     }
 
     fn consume_data(&mut self, telemetry: &RequestTelemetry, complete: bool) {
-        let Ok(text) = std::str::from_utf8(&self.data) else { return };
+        let Ok(text) = std::str::from_utf8(&self.data) else {
+            return;
+        };
         if text.trim() == "[DONE]" {
             self.done |= complete;
             return;
         }
-        if ![b"usage".as_slice(), b"error".as_slice(), b"model".as_slice()]
-            .iter().any(|field| self.data.windows(field.len()).any(|window| window == *field))
-        {
+        if ![
+            b"usage".as_slice(),
+            b"error".as_slice(),
+            b"model".as_slice(),
+        ]
+        .iter()
+        .any(|field| {
+            self.data
+                .windows(field.len())
+                .any(|window| window == *field)
+        }) {
             return;
         }
-        let Ok(chunk) = serde_json::from_slice::<Value>(&self.data) else { return };
+        let Ok(chunk) = serde_json::from_slice::<Value>(&self.data) else {
+            return;
+        };
         telemetry.observe_response_model(&chunk, "plugin");
         if let Some(usage) = chunk.get("usage").filter(|value| value.is_object()) {
             telemetry.report_usage(usage);
@@ -157,7 +196,10 @@ impl UsageSniffer {
         if let Some(provider) = self.strict_provider {
             if let Some((failure, private)) = strict::stream_failure(provider, &chunk) {
                 let prior_interruption = self.failure.as_ref().is_some_and(|body| {
-                    matches!(body.get("statusCode").and_then(Value::as_u64), Some(499 | 504))
+                    matches!(
+                        body.get("statusCode").and_then(Value::as_u64),
+                        Some(499 | 504)
+                    )
                 });
                 if self.failure.is_none() || strict::stopped(&failure) && !prior_interruption {
                     self.failure = Some(private);
@@ -167,16 +209,28 @@ impl UsageSniffer {
             return;
         }
         if self.workbuddy {
-            if let Some(error) = chunk.get("error").filter(|value| crate::server::core::protocol::is_truthy(value)) {
+            if let Some(error) = chunk
+                .get("error")
+                .filter(|value| crate::server::core::protocol::is_truthy(value))
+            {
                 self.remember_workbuddy_error(super::errors::workbuddy_stream::frame(error));
             }
             return;
         }
-        if let Some(error) = chunk.get("error").filter(|value| crate::server::core::protocol::is_truthy(value)) {
-            if self.failure.is_none() { self.failure = Some(error.clone()); }
-            let message = error.get("message").and_then(Value::as_str)
-                .or_else(|| error.as_str()).filter(|text| !text.trim().is_empty())
-                .map(str::to_string).unwrap_or_else(|| "上游流式返回错误".to_string());
+        if let Some(error) = chunk
+            .get("error")
+            .filter(|value| crate::server::core::protocol::is_truthy(value))
+        {
+            if self.failure.is_none() {
+                self.failure = Some(error.clone());
+            }
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "上游流式返回错误".to_string());
             telemetry.note_error(&message);
         }
     }
@@ -196,7 +250,10 @@ mod model_evidence_tests {
         }
         telemetry.note_attempt_started("plugin-b", "b");
         let snapshot = telemetry.snapshot();
-        assert_eq!(snapshot.attempts_detail[0].response_models, vec!["plugin-model"]);
+        assert_eq!(
+            snapshot.attempts_detail[0].response_models,
+            vec!["plugin-model"]
+        );
         assert_eq!(snapshot.attempts_detail[0].response_model_source, "plugin");
         assert!(snapshot.attempts_detail[1].response_models.is_empty());
     }
@@ -236,6 +293,11 @@ pub(crate) struct RpcStream {
     workbuddy_tail: Option<WorkbuddyTail>,
     workbuddy_synthetic: bool,
     settling: Option<futures::future::BoxFuture<'static, ()>>,
+    idle_timeout: Option<Duration>,
+    idle_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    done_grace: Duration,
+    done_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    activity: SseActivityScanner,
 }
 
 impl RpcStream {
@@ -267,13 +329,17 @@ impl RpcStream {
             }
         });
         let mut queue = VecDeque::new();
+        let mut activity = SseActivityScanner::new();
         let mut usage = UsageSniffer {
             strict_provider: strict::applies(provider).then_some(provider),
             workbuddy: provider == "workbuddy" && host.options.wasm.is_some(),
             ..UsageSniffer::default()
         };
         if let Some(bytes) = pending {
-            if usage.workbuddy { let _ = credit.send(bytes.len() + proto::FRAME_OVERHEAD_BYTES); }
+            if usage.workbuddy {
+                let _ = credit.send(bytes.len() + proto::FRAME_OVERHEAD_BYTES);
+            }
+            activity.feed(&bytes);
             usage.feed(&bytes, &telemetry);
             queue.push_back(Bytes::from(bytes));
         }
@@ -296,6 +362,202 @@ impl RpcStream {
             workbuddy_tail: None,
             workbuddy_synthetic: false,
             settling: None,
+            idle_timeout: None,
+            idle_sleep: None,
+            done_grace: DEFAULT_DONE_GRACE,
+            done_sleep: None,
+            activity,
+        }
+    }
+
+    pub(super) fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
+        if !self.usage.done && !self.ended && !self.raw {
+            self.idle_sleep = Some(Box::pin(tokio::time::sleep(timeout)));
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_done_grace(mut self, grace: Duration) -> Self {
+        self.done_grace = grace;
+        self
+    }
+
+    fn clear_timers(&mut self) {
+        self.idle_sleep = None;
+        self.done_sleep = None;
+    }
+
+    fn reset_idle_timer(&mut self) {
+        if self.raw || self.ended || self.usage.done {
+            return;
+        }
+        if let Some(timeout) = self.idle_timeout {
+            let deadline = tokio::time::Instant::now() + timeout;
+            match self.idle_sleep.as_mut() {
+                Some(sleep) => sleep.as_mut().reset(deadline),
+                None => self.idle_sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+        }
+    }
+
+    fn sync_done_grace(&mut self) {
+        if self.raw
+            || self.ended
+            || !self.usage.done
+            || !self.usage.ends_with_event_boundary()
+            || self.done_sleep.is_some()
+            || self.workbuddy_tail.is_some()
+            || self.workbuddy_error().is_some()
+        {
+            return;
+        }
+        self.idle_sleep = None;
+        self.done_sleep = Some(Box::pin(tokio::time::sleep(self.done_grace)));
+    }
+
+    fn finish_idle_timeout(&mut self) {
+        let timeout = self.idle_timeout.unwrap_or_default();
+        self.clear_timers();
+        self.close_conversation();
+        let boundary_suffix: &[u8] = if self.usage.line_bytes > 0 {
+            b"\n\n"
+        } else if self.usage.data.is_empty() {
+            b""
+        } else {
+            b"\n"
+        };
+        let needs_boundary = !boundary_suffix.is_empty();
+        let was_done = self.usage.done && !needs_boundary;
+        self.usage.finish(&self.telemetry);
+        self.usage.done = was_done;
+        self.capture_frame_failure();
+        let message = format!("{}({}秒)", stall::IDLE_TIMEOUT_PREFIX, timeout.as_secs());
+        if let Some(provider) = self.usage.strict_provider {
+            self.finish_strict_error_with_boundary(
+                strict::fatal(provider, 504, "upstream_timeout"),
+                needs_boundary,
+            );
+            return;
+        }
+        let code = if self.workbuddy {
+            "timeout"
+        } else {
+            "upstream_timeout"
+        };
+        self.capture_failure(GatewayError::with_status(504, message.clone()).with_code(code));
+        self.ended = true;
+        self.telemetry.note_error(&message);
+        if !self.usage.done {
+            if needs_boundary {
+                self.pending.push_back(Bytes::from_static(boundary_suffix));
+            }
+            self.pending
+                .push_back(crate::server::core::upstream::sse::sse_frame(&json!({
+                    "error": { "message": message, "type": "proxy_error" }
+                })));
+            self.pending
+                .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+    }
+
+    fn finish_done_grace(&mut self) {
+        self.clear_timers();
+        // Keep post-[DONE] draining finite so a plugin cannot hold the response open forever.
+        for _ in 0..MAX_DONE_GRACE_DRAIN {
+            match self.events.try_recv() {
+                Ok(StreamEvent::Head(_)) => {}
+                Ok(StreamEvent::Chunk(bytes)) => {
+                    let _ = self.credit.send(bytes.len() + proto::FRAME_OVERHEAD_BYTES);
+                    let was_boundary = self.usage.ends_with_event_boundary();
+                    let active = self.activity.feed(&bytes);
+                    self.usage.feed(&bytes, &self.telemetry);
+                    self.capture_frame_failure();
+                    self.telemetry.note_transport_frame();
+                    if self.workbuddy {
+                        self.wait_workbuddy_tail();
+                        if self.workbuddy_tail.is_some() || self.settling.is_some() {
+                            self.pending.push_back(Bytes::from(bytes));
+                            return;
+                        }
+                    }
+                    if active || self.usage.done && !was_boundary {
+                        self.pending.push_back(Bytes::from(bytes));
+                    }
+                }
+                Ok(StreamEvent::Done(Ok(_))) => {
+                    self.close_conversation();
+                    self.usage.finish(&self.telemetry);
+                    self.capture_frame_failure();
+                    if self.workbuddy {
+                        self.start_settlement();
+                    }
+                    self.ended = true;
+                    return;
+                }
+                Ok(StreamEvent::Done(Err(error))) => {
+                    self.handle_done_err(error);
+                    return;
+                }
+                Ok(StreamEvent::Failed(message)) => {
+                    self.handle_failed(&message);
+                    return;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    self.finish_with_error("插件流在收尾信号之前中断");
+                    return;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+        let boundary: &[u8] = if self.usage.line_bytes > 0 {
+            b"\n\n"
+        } else if self.usage.data.is_empty() {
+            b""
+        } else {
+            b"\n"
+        };
+        if self.usage.done && !boundary.is_empty() {
+            self.pending.push_back(Bytes::from_static(boundary));
+        }
+        self.close_conversation();
+        self.usage.finish(&self.telemetry);
+        self.capture_frame_failure();
+        if self.workbuddy {
+            self.start_settlement();
+        }
+        self.ended = true;
+    }
+
+    fn handle_failed(&mut self, message: &str) {
+        self.clear_timers();
+        self.close_conversation();
+        if let Some(provider) = self.usage.strict_provider {
+            self.usage.finish(&self.telemetry);
+            self.capture_frame_failure();
+            self.finish_strict_error(strict::fatal(provider, 502, "runtime_stream_interrupted"));
+        } else {
+            self.finish_with_error(message);
+        }
+    }
+
+    fn handle_done_err(&mut self, error: proto::WireError) {
+        self.clear_timers();
+        self.close_conversation();
+        if self.workbuddy || self.usage.strict_provider.is_some() {
+            self.usage.finish(&self.telemetry);
+            self.capture_frame_failure();
+        }
+        if let Some(provider) = self.usage.strict_provider {
+            let failure =
+                super::rpc::rpc_error(provider, error, proto::methods::gateway::CONVERSATION);
+            self.finish_strict_error(failure);
+        } else {
+            let failure =
+                super::rpc::rpc_error("", error.clone(), proto::methods::gateway::CONVERSATION);
+            self.capture_final_failure(failure);
+            self.finish_with_error(&error.message);
         }
     }
 
@@ -303,32 +565,57 @@ impl RpcStream {
         self.workbuddy = owner.is_some();
         self.workbuddy_owner = owner;
         // constructor中已嗅探pending首块，此时补同一处理，不允许首块绕过记账。
-        if self.workbuddy { self.capture_frame_failure(); self.wait_workbuddy_tail(); }
+        if self.workbuddy {
+            self.capture_frame_failure();
+            self.wait_workbuddy_tail();
+        }
+        self.sync_done_grace();
         self
     }
 
     fn start_settlement(&mut self) {
-        if !self.workbuddy || self.settling.is_some() || self.workbuddy_owner.is_none() { return; }
+        if !self.workbuddy || self.settling.is_some() || self.workbuddy_owner.is_none() {
+            return;
+        }
         if self.telemetry.is_cancelled() {
             self.capture_failure(crate::server::core::upstream::cancellation::cancelled_error());
         }
-        let error = self.failure.as_ref().and_then(|slot| slot.lock().ok().and_then(|value| value.clone()));
-        if error.is_none() { return; }
-        if let (Some(error), Some(owner), Some(slot)) = (error, self.workbuddy_owner.take(), self.failure.clone()) {
+        let error = self
+            .failure
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|value| value.clone()));
+        if error.is_none() {
+            return;
+        }
+        if let (Some(error), Some(owner), Some(slot)) =
+            (error, self.workbuddy_owner.take(), self.failure.clone())
+        {
             self.settling = Some(owner.settle(error, slot));
         }
     }
 
     fn workbuddy_error(&self) -> Option<GatewayError> {
-        self.failure.as_ref().and_then(|slot| slot.lock().ok().and_then(|error| error.clone()))
+        self.failure
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|error| error.clone()))
     }
 
     fn wait_workbuddy_tail(&mut self) {
-        if !self.workbuddy || self.workbuddy_owner.is_none() || self.workbuddy_tail.is_some()
-            || self.workbuddy_error().is_none() { return; }
-        if self.ended { self.start_settlement(); return; }
+        if !self.workbuddy
+            || self.workbuddy_owner.is_none()
+            || self.workbuddy_tail.is_some()
+            || self.workbuddy_error().is_none()
+        {
+            return;
+        }
+        if self.ended {
+            self.start_settlement();
+            return;
+        }
         self.workbuddy_tail = Some(WorkbuddyTail {
-            until: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(1))), events: 0, bytes: 0,
+            until: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(1))),
+            events: 0,
+            bytes: 0,
         });
     }
 
@@ -343,15 +630,21 @@ impl RpcStream {
 
     fn poll_workbuddy_tail(&mut self, context: &mut Context<'_>) -> Poll<()> {
         loop {
-            let Some(tail) = &mut self.workbuddy_tail else { return Poll::Ready(()); };
+            let Some(tail) = &mut self.workbuddy_tail else {
+                return Poll::Ready(());
+            };
             if self.telemetry.is_cancelled() {
-                self.capture_failure(crate::server::core::upstream::cancellation::cancelled_error());
+                self.capture_failure(
+                    crate::server::core::upstream::cancellation::cancelled_error(),
+                );
                 self.finish_workbuddy_tail();
                 return Poll::Ready(());
             }
             // 宿主WASM分片最多64KiB；读下一片前预留完整一片，尾部不会越过256KiB。
-            if tail.until.as_mut().poll(context).is_ready() || tail.events >= 16
-                || tail.bytes.saturating_add(64 * 1024) > 256 * 1024 {
+            if tail.until.as_mut().poll(context).is_ready()
+                || tail.events >= 16
+                || tail.bytes.saturating_add(64 * 1024) > 256 * 1024
+            {
                 self.finish_workbuddy_tail();
                 return Poll::Ready(());
             }
@@ -359,16 +652,20 @@ impl RpcStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(event) => event,
             };
-            if let Some(tail) = &mut self.workbuddy_tail { tail.events += 1; }
+            if let Some(tail) = &mut self.workbuddy_tail {
+                tail.events += 1;
+            }
             match event {
                 Some(StreamEvent::Chunk(bytes)) => {
                     let _ = self.credit.send(bytes.len() + proto::FRAME_OVERHEAD_BYTES);
-                    if let Some(tail) = &mut self.workbuddy_tail { tail.bytes = tail.bytes.saturating_add(bytes.len()); }
+                    if let Some(tail) = &mut self.workbuddy_tail {
+                        tail.bytes = tail.bytes.saturating_add(bytes.len());
+                    }
                     self.usage.feed(&bytes, &self.telemetry);
                     self.capture_frame_failure();
                     self.pending.push_back(Bytes::from(bytes));
                 }
-                Some(StreamEvent::Head(_)) => {},
+                Some(StreamEvent::Head(_)) => {}
                 Some(StreamEvent::Done(Err(error))) => {
                     self.capture_failure(super::errors::workbuddy_stream::control(error));
                     self.finish_workbuddy_tail();
@@ -379,8 +676,10 @@ impl RpcStream {
                     return Poll::Ready(());
                 }
                 Some(StreamEvent::Failed(_)) | None => {
-                    self.capture_failure(GatewayError::with_status(502, "WorkBuddy流在错误终态确认前中断")
-                        .with_code("runtime_stream_interrupted"));
+                    self.capture_failure(
+                        GatewayError::with_status(502, "WorkBuddy流在错误终态确认前中断")
+                            .with_code("runtime_stream_interrupted"),
+                    );
                     self.finish_workbuddy_tail();
                     return Poll::Ready(());
                 }
@@ -393,7 +692,9 @@ impl RpcStream {
         self
     }
 
-    fn close_conversation(&mut self) { drop(self.conversation.take()); }
+    fn close_conversation(&mut self) {
+        drop(self.conversation.take());
+    }
 
     pub(super) fn raw(mut self) -> Self {
         self.raw = true;
@@ -411,8 +712,13 @@ impl RpcStream {
                 return;
             }
             // 已确认的取消/超时/清理失败不能被更早的额度帧覆盖。
-            if slot.is_none() || self.usage.strict_provider.is_some() && strict::stopped(&error)
-                && !slot.as_ref().is_some_and(|prior| matches!(prior.status_code, 499 | 504)) {
+            if slot.is_none()
+                || self.usage.strict_provider.is_some()
+                    && strict::stopped(&error)
+                    && !slot
+                        .as_ref()
+                        .is_some_and(|prior| matches!(prior.status_code, 499 | 504))
+            {
                 *slot = Some(error);
             }
         }
@@ -428,15 +734,23 @@ impl RpcStream {
 
     fn capture_frame_failure(&self) {
         if self.workbuddy {
-            if let Some(error) = &self.usage.workbuddy_failure { self.capture_failure(error.clone()); }
+            if let Some(error) = &self.usage.workbuddy_failure {
+                self.capture_failure(error.clone());
+            }
             return;
         }
-        let Some(error) = &self.usage.failure else { return };
+        let Some(error) = &self.usage.failure else {
+            return;
+        };
         if let Some(provider) = self.usage.strict_provider {
-            if let Some((failure, private)) = strict::stream_failure(provider, &json!({ "error": error })) {
+            if let Some((failure, private)) =
+                strict::stream_failure(provider, &json!({ "error": error }))
+            {
                 if let Some(slot) = &self.private_failure {
                     let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if slot.is_none() || strict::stopped(&failure) { *slot = Some(private); }
+                    if slot.is_none() || strict::stopped(&failure) {
+                        *slot = Some(private);
+                    }
                 }
                 self.capture_failure(failure);
             }
@@ -447,6 +761,7 @@ impl RpcStream {
 
     /// 排上「错误帧 + [DONE]」收尾。
     fn finish_with_error(&mut self, message: &str) {
+        self.clear_timers();
         self.close_conversation();
         self.usage.finish(&self.telemetry);
         self.capture_frame_failure();
@@ -457,14 +772,18 @@ impl RpcStream {
         }
         if self.workbuddy {
             if self.workbuddy_error().is_none() {
-                self.capture_failure(GatewayError::with_status(502, message).with_code("runtime_stream_interrupted"));
+                self.capture_failure(
+                    GatewayError::with_status(502, message).with_code("runtime_stream_interrupted"),
+                );
             }
             self.ended = true;
             self.workbuddy_synthetic = !self.usage.done;
             self.start_settlement();
             return;
         }
-        self.capture_failure(GatewayError::with_status(502, message).with_code("runtime_stream_interrupted"));
+        self.capture_failure(
+            GatewayError::with_status(502, message).with_code("runtime_stream_interrupted"),
+        );
         self.ended = true;
         logging::console_line("[Model]", &format!("❌ {message}"));
         self.telemetry.note_error(message);
@@ -472,25 +791,41 @@ impl RpcStream {
             // 插件自己已经收尾过了：再写一条会让客户端收到两个终止信号
             return;
         }
-        self.pending.push_back(crate::server::core::upstream::sse::sse_frame(&json!({
+        self.pending
+            .push_back(crate::server::core::upstream::sse::sse_frame(&json!({
             "error": {
                 "message": message,
                 "type": "proxy_error",
             }
         })));
         if self.failure.is_none() {
-            self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+            self.pending
+                .push_back(Bytes::from_static(b"data: [DONE]\n\n"));
         }
     }
     fn finish_strict_error(&mut self, failure: GatewayError) {
+        self.finish_strict_error_with_boundary(failure, false);
+    }
+
+    fn finish_strict_error_with_boundary(&mut self, failure: GatewayError, needs_boundary: bool) {
+        self.clear_timers();
         self.close_conversation();
-        let failure = self.failure.as_ref().and_then(|slot| {
+        let failure = self
+            .failure
+            .as_ref()
+            .and_then(|slot| {
             let guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.as_ref().filter(|prior| matches!(prior.status_code, 499 | 504)).cloned()
-        }).unwrap_or(failure);
+                guard
+                    .as_ref()
+                    .filter(|prior| matches!(prior.status_code, 499 | 504))
+                    .cloned()
+            })
+            .unwrap_or(failure);
         if strict::stopped(&failure) {
             if let Some(slot) = &self.private_failure {
-                slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+                slot.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
             }
         }
         self.capture_failure(failure.clone());
@@ -498,7 +833,18 @@ impl RpcStream {
         logging::console_line("[Model]", &failure.message);
         self.telemetry.note_error(&failure.message);
         if !self.usage.done {
-            self.pending.push_back(crate::server::core::upstream::sse::sse_frame(&failure.payload()));
+            if needs_boundary {
+                let boundary: &[u8] = if self.usage.line_bytes > 0 {
+                    b"\n\n"
+                } else {
+                    b"\n"
+                };
+                self.pending.push_back(Bytes::from_static(boundary));
+            }
+            self.pending
+                .push_back(crate::server::core::upstream::sse::sse_frame(
+                    &failure.payload(),
+                ));
         }
     }
 }
@@ -509,21 +855,27 @@ impl Stream for RpcStream {
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
         loop {
-            if this.workbuddy_tail.is_some() && this.poll_workbuddy_tail(context).is_pending() { return Poll::Pending; }
+            if this.workbuddy_tail.is_some() && this.poll_workbuddy_tail(context).is_pending() {
+                return Poll::Pending;
+            }
             if let Some(settling) = &mut this.settling {
-                if settling.as_mut().poll(context).is_pending() { return Poll::Pending; }
+                if settling.as_mut().poll(context).is_pending() {
+                    return Poll::Pending;
+                }
                 this.settling = None;
             }
             if this.workbuddy_synthetic {
                 this.workbuddy_synthetic = false;
                 if let Some(error) = this.workbuddy_error() {
-                    this.pending.push_back(super::errors::workbuddy_stream::stream_frame(&error));
+                    this.pending
+                        .push_back(super::errors::workbuddy_stream::stream_frame(&error));
                 }
             }
             if let Some(frame) = this.pending.pop_front() {
                 return Poll::Ready(Some(Ok(frame)));
             }
             if this.ended {
+                this.clear_timers();
                 this.close_conversation();
                 return Poll::Ready(None);
             }
@@ -535,7 +887,9 @@ impl Stream for RpcStream {
                         return Poll::Ready(Some(Ok(Bytes::from(bytes))));
                     }
                     Poll::Ready(Some(StreamEvent::Done(Ok(_)))) => {
-                        this.close_conversation(); this.ended = true; return Poll::Ready(None);
+                        this.close_conversation();
+                        this.ended = true;
+                        return Poll::Ready(None);
                     }
                     Poll::Ready(Some(StreamEvent::Head(_))) => continue,
                     event => {
@@ -550,18 +904,65 @@ impl Stream for RpcStream {
                     }
                 }
             }
+            this.sync_done_grace();
+            if this
+                .done_sleep
+                .as_mut()
+                .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+            {
+                this.finish_done_grace();
+                continue;
+            }
             match this.events.poll_recv(context) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if this
+                        .done_sleep
+                        .as_mut()
+                        .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                    {
+                        this.finish_done_grace();
+                        continue;
+                    }
+                    if this
+                        .idle_sleep
+                        .as_mut()
+                        .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                    {
+                        this.finish_idle_timeout();
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
                 // 通道关了却没有 `Done`：宿主被清表（进程没了 / 主动关停）。
                 // 不合成错误的话，客户端会把截断当成正常结束。
                 Poll::Ready(None) => this.finish_with_error("插件流在收尾信号之前中断"),
                 // 重复的 head（插件协议违规）：消费者只认第一条，后续丢弃。
                 // 不报错是因为它不影响正文 —— 一条多余的控制帧不该毁掉整条流。
-                Poll::Ready(Some(StreamEvent::Head(_))) => {}
+                Poll::Ready(Some(StreamEvent::Head(_))) => {
+                    if this
+                        .idle_sleep
+                        .as_mut()
+                        .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                    {
+                        this.finish_idle_timeout();
+                        continue;
+                    }
+                }
                 Poll::Ready(Some(StreamEvent::Chunk(bytes))) => {
                     // 归还等量额度：载荷 + 帧开销（与插件侧计费口径逐字一致，
                     // 差一个常量就会让窗口缓慢泄漏或溢出）
                     let _ = this.credit.send(bytes.len() + proto::FRAME_OVERHEAD_BYTES);
+                    if this
+                        .idle_sleep
+                        .as_mut()
+                        .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                    {
+                        this.finish_idle_timeout();
+                        continue;
+                    }
+                    let was_done = this.usage.done;
+                    let was_boundary = this.usage.ends_with_event_boundary();
+                    let active = this.activity.feed(&bytes);
                     this.usage.feed(&bytes, &this.telemetry);
                     this.capture_frame_failure();
                     this.telemetry.note_transport_frame();
@@ -572,21 +973,64 @@ impl Stream for RpcStream {
                             continue;
                         }
                     }
+                    if this.usage.done && this.usage.ends_with_event_boundary() {
+                        this.sync_done_grace();
+                        if was_done && was_boundary && !active {
+                            continue;
+                        }
+                    } else if active {
+                        if this
+                            .idle_sleep
+                            .as_mut()
+                            .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                        {
+                            this.finish_idle_timeout();
+                            continue;
+                        }
+                        this.reset_idle_timer();
+                    } else if this
+                        .idle_sleep
+                        .as_mut()
+                        .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                    {
+                        this.finish_idle_timeout();
+                        continue;
+                    }
                     return Poll::Ready(Some(Ok(Bytes::from(bytes))));
                 }
                 Poll::Ready(Some(StreamEvent::Failed(message))) => {
+                    this.clear_timers();
                     this.close_conversation();
                     if let Some(provider) = this.usage.strict_provider {
                         this.usage.finish(&this.telemetry);
                         this.capture_frame_failure();
-                        this.finish_strict_error(strict::fatal(provider, 502, "runtime_stream_interrupted"));
-                    } else { this.finish_with_error(&message); }
+                        this.finish_strict_error(strict::fatal(
+                            provider,
+                            502,
+                            "runtime_stream_interrupted",
+                        ));
+                    } else {
+                        this.finish_with_error(&message);
+                    }
                 }
                 Poll::Ready(Some(StreamEvent::Done(Ok(_)))) => {
+                    this.clear_timers();
                     this.close_conversation();
+                    let boundary: &[u8] = if this.usage.line_bytes > 0 {
+                        b"\n\n"
+                    } else if this.usage.data.is_empty() {
+                        b""
+                    } else {
+                        b"\n"
+                    };
                     this.usage.finish(&this.telemetry);
                     this.capture_frame_failure();
-                    if this.workbuddy { this.start_settlement(); }
+                    if this.workbuddy {
+                        this.start_settlement();
+                    }
+                    if this.usage.done && !boundary.is_empty() {
+                        this.pending.push_back(Bytes::from_static(boundary));
+                    }
                     // 插件正常结束。它本该自己写 `[DONE]`；漏了就在这里补上
                     // —— 少一个终止帧会让客户端一直等（连接挂着不关）。
                     if !this.usage.done {
@@ -594,11 +1038,13 @@ impl Stream for RpcStream {
                             this.finish_with_error("辅助程序流缺少真实 [DONE]，未补成功终态");
                             continue;
                         }
-                        this.pending.push_back(Bytes::from_static(b"\n\ndata: [DONE]\n\n"));
+                        this.pending
+                            .push_back(Bytes::from_static(b"\n\ndata: [DONE]\n\n"));
                     }
                     this.ended = true;
                 }
                 Poll::Ready(Some(StreamEvent::Done(Err(error)))) => {
+                    this.clear_timers();
                     this.close_conversation();
                     if this.workbuddy || this.usage.strict_provider.is_some() {
                         this.usage.finish(&this.telemetry);
@@ -607,15 +1053,29 @@ impl Stream for RpcStream {
                     if let Some(provider) = this.usage.strict_provider {
                         if let Some((_, private)) = strict::private_control(&error) {
                             if let Some(slot) = &this.private_failure {
-                                let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                                if slot.is_none() { *slot = Some(private); }
+                                let mut slot =
+                                    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(private);
+                                }
                             }
                         }
-                        let failure = super::rpc::rpc_error(provider, error, proto::methods::gateway::CONVERSATION);
+                        let failure = super::rpc::rpc_error(
+                            provider,
+                            error,
+                            proto::methods::gateway::CONVERSATION,
+                        );
                         this.finish_strict_error(failure);
                     } else {
-                        let failure = if this.workbuddy { super::errors::workbuddy_stream::control(error.clone()) }
-                            else { super::rpc::rpc_error("", error.clone(), proto::methods::gateway::CONVERSATION) };
+                        let failure = if this.workbuddy {
+                            super::errors::workbuddy_stream::control(error.clone())
+                        } else {
+                            super::rpc::rpc_error(
+                                "",
+                                error.clone(),
+                                proto::methods::gateway::CONVERSATION,
+                            )
+                        };
                         this.capture_final_failure(failure);
                         this.finish_with_error(&error.message);
                     }
@@ -676,7 +1136,12 @@ fn frame_failure(error: &Value) -> GatewayError {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or(raw_code)
-        .or_else(|| error.get("type").and_then(Value::as_str).map(str::to_string));
+        .or_else(|| {
+            error
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
     failure.upstream_code = error
         .get("upstreamCode")
         .or_else(|| error.get("upstream_code"))
@@ -725,7 +1190,10 @@ mod tests {
         });
         let parsed = frame_failure(&wrapped);
         assert_eq!(parsed.status_code, 403);
-        assert_eq!(parsed.code.as_deref(), Some("antigravity_verification_required"));
+        assert_eq!(
+            parsed.code.as_deref(),
+            Some("antigravity_verification_required")
+        );
 
         let explicit = json!({
             "message": "Antigravity 要求完成官方账号验证，请在官方页面处理后重试",
@@ -736,7 +1204,10 @@ mod tests {
         });
         let parsed2 = frame_failure(&explicit);
         assert_eq!(parsed2.status_code, 403);
-        assert_eq!(parsed2.code.as_deref(), Some("antigravity_verification_required"));
+        assert_eq!(
+            parsed2.code.as_deref(),
+            Some("antigravity_verification_required")
+        );
     }
 
     #[test]
@@ -751,7 +1222,11 @@ mod tests {
             let mut sniffer = UsageSniffer::default();
             sniffer.feed(payload, &telemetry);
             sniffer.finish(&telemetry);
-            assert!(sniffer.done, "EOF 处应识别无尾空行的 [DONE]: {:?}", String::from_utf8_lossy(payload));
+            assert!(
+                sniffer.done,
+                "EOF 处应识别无尾空行的 [DONE]: {:?}",
+                String::from_utf8_lossy(payload)
+            );
         }
 
         // 跨分片且无尾部换行同样应识别为已完成
@@ -771,7 +1246,144 @@ mod tests {
             let mut sniffer = UsageSniffer::default();
             sniffer.feed(payload, &telemetry);
             sniffer.finish(&telemetry);
-            assert!(!sniffer.done, "缺少真实 [DONE] 时不应标记 done: {:?}", String::from_utf8_lossy(payload));
+            assert!(
+                !sniffer.done,
+                "缺少真实 [DONE] 时不应标记 done: {:?}",
+                String::from_utf8_lossy(payload)
+            );
         }
+    }
+
+    fn new_stream() -> (tokio::sync::mpsc::UnboundedSender<StreamEvent>, RpcStream) {
+        let host = Arc::new(Host::new(
+            super::super::HostOptions::new("unused-stream-test-plugin"),
+            Arc::new(super::super::tests::TestCallbacks),
+        ));
+        let lease = host.activity.acquire().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            tx,
+            RpcStream::with_pending(
+                "demo",
+                host,
+                1,
+                rx.into(),
+                None,
+                Arc::new(RequestTelemetry::new()),
+                None,
+                None,
+                lease,
+            ),
+        )
+    }
+
+    async fn drain(stream: RpcStream) -> String {
+        use futures::StreamExt;
+        let mut stream = Box::pin(stream);
+        let mut output = Vec::new();
+        while let Some(item) = stream.next().await {
+            output.extend_from_slice(&item.unwrap());
+        }
+        String::from_utf8(output).unwrap()
+    }
+
+    #[tokio::test]
+    async fn plugin_stream_idle_timeout_handles_queued_payload() {
+        let (tx, stream) = new_stream();
+        let stream = stream.with_idle_timeout(Duration::from_millis(30));
+        tx.send(StreamEvent::Chunk(b"data: partial".to_vec()))
+            .unwrap();
+        let mut stream = Box::pin(stream);
+        let first = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut output = first.to_vec();
+        while let Some(item) = tokio::time::timeout(
+            Duration::from_millis(250),
+            futures::StreamExt::next(&mut stream),
+        )
+        .await
+        .unwrap()
+        {
+            output.extend_from_slice(&item.unwrap());
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(stall::IDLE_TIMEOUT_PREFIX));
+        assert!(
+            output.starts_with("data: partial"),
+            "timeout output {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_stream_idle_timeout_wins_over_late_done() {
+        let (tx, stream) = new_stream();
+        let stream = stream.with_idle_timeout(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(StreamEvent::Chunk(b"data: [DONE]\n\n".to_vec()))
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_millis(250), drain(stream))
+            .await
+            .unwrap();
+        assert!(output.contains(stall::IDLE_TIMEOUT_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn done_grace_waits_for_complete_sse_boundary() {
+        let (tx, mut stream) = new_stream();
+        stream = stream.with_done_grace(Duration::from_millis(25));
+        tx.send(StreamEvent::Chunk(b"data: [DONE]\n".to_vec()))
+            .unwrap();
+        let first = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tokio::time::timeout(
+            Duration::from_millis(40),
+            futures::StreamExt::next(&mut stream),
+        )
+        .await
+        .is_err());
+        tx.send(StreamEvent::Chunk(b"\n".to_vec())).unwrap();
+        tx.send(StreamEvent::Done(Ok(Value::Null))).unwrap();
+        let rest = tokio::time::timeout(Duration::from_millis(250), drain(stream))
+            .await
+            .unwrap();
+        let output = format!("{}{}", String::from_utf8(first.to_vec()).unwrap(), rest);
+        assert!(
+            output.contains("data: [DONE]\n\n"),
+            "done output {output:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn done_grace_preserves_queued_terminal_error() {
+        let (tx, mut stream) = new_stream();
+        let failure: FailureSlot = Arc::new(Mutex::new(None));
+        stream.failure = Some(failure.clone());
+        stream = stream.with_done_grace(Duration::from_millis(25));
+        tx.send(StreamEvent::Chunk(b"data: [DONE]\n\n".to_vec()))
+            .unwrap();
+        let _ = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.send(StreamEvent::Done(Err(proto::WireError::with_code(
+            "queued terminal error",
+            "runtime_post_check_failed",
+        ))))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = drain(stream).await;
+        assert_eq!(
+            failure
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|error| error.message.as_str()),
+            Some("queued terminal error")
+        );
     }
 }
