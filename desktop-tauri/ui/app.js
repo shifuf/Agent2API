@@ -1236,6 +1236,10 @@ function render() {
   renderTopbarStatus();
 }
 
+function renderModels() {
+  window.wbModelsPanel?.render();
+  if (currentPage === 'gateway') void window.wbModelsPanel?.load();
+}
 
 
 /** 账号列表由 accounts-view 模块负责（含优先级/禁用/代理徽章与行内面板） */

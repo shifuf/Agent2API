@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 
 const source = await readFile(new URL('../desktop-tauri/src-tauri/server/src/web_shim.rs', import.meta.url), 'utf8')
+const appSource = await readFile(new URL('../desktop-tauri/ui/app.js', import.meta.url), 'utf8')
 const start = source.indexOf('  function emitNetworkStatus(')
 const end = source.indexOf('\n  function call(', start)
 assert.ok(start >= 0 && end > start)
@@ -92,3 +93,38 @@ assert.deepEqual(clearedNotifications[1], { stored: false, expiry: 0 })
 authContext.clearPanelAuth()
 assert.equal(clearedNotifications.length, 2)
 console.log('PASS: clearing panel authentication is idempotent and listeners observe cleared state')
+
+const snapshotStart = appSource.indexOf('function renderModels()')
+const snapshotEnd = appSource.indexOf('\n// 在途请求可能早于插件操作', snapshotStart)
+assert.ok(snapshotStart >= 0 && snapshotEnd > snapshotStart)
+let modelRenderCount = 0
+let modelLoadCount = 0
+const snapshotContext = vm.createContext({
+  state: null,
+  stateError: '',
+  lastSessionRev: '',
+  currentPage: 'gateway',
+  persistedProviderIcons: null,
+  window: {
+    wbAccountsView: { refreshCaches: () => {}, render: () => {} },
+    wbModelsPanel: {
+      render: () => { modelRenderCount += 1 },
+      load: () => { modelLoadCount += 1 },
+    },
+  },
+  applyAccounts: next => { snapshotContext.state = { ...snapshotContext.state, accounts: next } },
+  renderGateway: () => {},
+  renderProxyStatus: () => {},
+  renderTopbarStatus: () => {},
+  renderAccountsView: () => {},
+  publishRefreshStatus: () => {},
+  markInitialLoadSettled: () => {},
+})
+vm.runInContext(appSource.slice(snapshotStart, snapshotEnd), snapshotContext)
+assert.equal(snapshotContext.applySessionSnapshot({
+  rev: 'fixture-session-revision',
+  accounts: { accounts: [{ id: 'fixture-account' }] },
+}), true)
+assert.equal(modelRenderCount, 1, 'a session snapshot should redraw the models island through its public bridge')
+assert.equal(modelLoadCount, 1, 'a gateway session snapshot should refresh the model catalog')
+console.log('PASS: applying a management session snapshot redraws and refreshes the models island through its bridge')
