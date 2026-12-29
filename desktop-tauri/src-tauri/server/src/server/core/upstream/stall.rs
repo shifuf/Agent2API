@@ -28,6 +28,64 @@ use futures::{Future, Stream};
 /// 空闲超时错误文案的前缀（见模块头的「触发后的形状」）
 pub const IDLE_TIMEOUT_PREFIX: &str = "流式响应空闲超时";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LineState {
+    #[default]
+    LineStart,
+    LeadingSpace,
+    Comment,
+    Content,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SseActivityScanner {
+    state: LineState,
+}
+
+impl SseActivityScanner {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut active = false;
+        for &byte in bytes {
+            match self.state {
+                LineState::LineStart => match byte {
+                    b'\r' | b'\n' => {}
+                    b' ' | b'\t' => self.state = LineState::LeadingSpace,
+                    b':' => self.state = LineState::Comment,
+                    _ => {
+                        self.state = LineState::Content;
+                        active = true;
+                    }
+                },
+                LineState::LeadingSpace => match byte {
+                    b'\r' | b'\n' => self.state = LineState::LineStart,
+                    b' ' | b'\t' => {}
+                    _ => {
+                        self.state = LineState::Content;
+                        active = true;
+                    }
+                },
+                LineState::Comment => {
+                    if byte == b'\r' || byte == b'\n' {
+                        self.state = LineState::LineStart;
+                    }
+                }
+                LineState::Content => {
+                    if byte == b'\r' || byte == b'\n' {
+                        self.state = LineState::LineStart;
+                    } else {
+                        active = true;
+                    }
+                }
+            }
+        }
+        active
+    }
+}
+
 /// 给一条上游字节流装上空闲守卫（`idle` 取设置页「流式响应空闲超时」）。
 ///
 /// 入参 / 出参都是 `BoxStream<Result<Bytes, io::Error>>`：两个调用点
@@ -41,6 +99,7 @@ pub fn idle_guard(
         inner,
         idle,
         sleep: Box::pin(tokio::time::sleep(idle)),
+        scanner: SseActivityScanner::new(),
         done: false,
     })
 }
@@ -50,6 +109,7 @@ struct IdleGuard {
     idle: Duration,
     /// 到点即触发；每收到一块数据就重置（见模块头）
     sleep: Pin<Box<tokio::time::Sleep>>,
+    scanner: SseActivityScanner,
     /// 已收尾（超时触发或上游结束）—— 之后的 poll 一律返回 None
     done: bool,
 }
@@ -61,14 +121,24 @@ impl Stream for IdleGuard {
         if self.done {
             return Poll::Ready(None);
         }
+        if self.sleep.as_mut().poll(cx).is_ready() {
+            self.done = true;
+            return Poll::Ready(Some(Err(std::io::Error::other(format!(
+                "{IDLE_TIMEOUT_PREFIX}({}秒)",
+                self.idle.as_secs()
+            )))));
+        }
         match self.inner.as_mut().poll_next(cx) {
-            // 收到数据：重置计时器再原样下发（先重置后返回，保证这一块数据
-            // 的「处理后空闲」也被计入下一轮）
-            Poll::Ready(Some(item)) => {
-                let deadline = tokio::time::Instant::now() + self.idle;
-                self.sleep.as_mut().reset(deadline);
-                Poll::Ready(Some(item))
+            Poll::Ready(Some(Ok(bytes))) => {
+                if self.scanner.feed(&bytes) {
+                    let deadline = tokio::time::Instant::now() + self.idle;
+                    self.sleep.as_mut().reset(deadline);
+                    Poll::Ready(Some(Ok(bytes)))
+                } else {
+                    Poll::Ready(Some(Ok(bytes)))
+                }
             }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
             Poll::Ready(None) => {
                 self.done = true;
                 Poll::Ready(None)
@@ -85,5 +155,25 @@ impl Stream for IdleGuard {
                 Poll::Pending => Poll::Pending,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SseActivityScanner;
+
+    #[test]
+    fn split_comments_do_not_count_as_stream_activity() {
+        let mut scanner = SseActivityScanner::new();
+        assert!(!scanner.feed(b": keep"));
+        assert!(!scanner.feed(b"alive\n\n"));
+        assert!(!scanner.feed(b"   \r\n"));
+    }
+
+    #[test]
+    fn payload_lines_count_as_stream_activity() {
+        let mut scanner = SseActivityScanner::new();
+        assert!(scanner.feed(b"data: hello\n\n"));
+        assert!(!scanner.feed(b": ping\n"));
     }
 }
