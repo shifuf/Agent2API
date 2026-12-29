@@ -8,6 +8,7 @@ import { BrandLogo } from '../../ui-shared/brand-logo'
 import { CheckinVerificationNotice } from './islands/checkin-verification-notice'
 import { DeepLinkImportDialog } from './islands/deep-link-import-dialog'
 import { TaskCaptchaNotice } from './islands/task-captcha-notice'
+import { SidebarStatus } from './islands/port-panel'
 import { ConnectionBanner } from './connection-banner'
 import { setConnectionRecoveredHandler } from './connection-status'
 import { RemoteCompatBanner, RemoteCompatBlockDialog } from './remote-compat-notice'
@@ -210,7 +211,7 @@ function Frame() {
       if (item?.dataset.page) host().wbApp?.showPage(item.dataset.page)
     }}><Navigation collapsed={isCollapsed} /></NavList>
     <SidebarFooter className='sidebar-foot'>
-      <div className='sidebar-status' id='sidebar-status' title={t('本地网关监听状态')} />
+      <SidebarStatus />
     </SidebarFooter>
   </Sidebar>
   return <TooltipProvider delay={180}>

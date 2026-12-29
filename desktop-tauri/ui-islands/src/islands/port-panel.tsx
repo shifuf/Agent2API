@@ -40,18 +40,10 @@ import { API_ENDPOINTS } from '../../../ui-shared/docs-api-endpoints'
  *
  * ── 形态：常驻状态条 + 按需弹窗，两块（本文件与其它面板岛不同的地方）──
  *
- * 第一块 `#sidebar-status` 是**常驻**的：它就在页面骨架里，永远可见，
- * 所以这里在模块加载时当场挂一个 React root 上去、之后一直活着。
+ * 第一块状态条随侧栏渲染，宽窄屏切换时由同一棵 React 树处理挂载和卸载。
  * 第二块「更换端口」是**按需**的：只在端口冲突时点开，所以照 conc-dialog /
  * request-clear-modal 的手法「点击时建宿主、关闭即卸」，不再依赖 index.html
  * 里的 #port-modal* 静态节点（那些 id 一个都不读）。
- *
- * ── 为什么状态条直接挂在 .sidebar-status 上、不套宿主 ─────────
- * `.sidebar-status` 的子元素按 flex column 排（见 layout.css），`.status-line`
- * 与 `.status-actions` 的间距、窄侧栏下的换行都靠这层父子关系。中间插一层
- * wrapper 会多出一个盒子，flex 子项变成 wrapper，间距规则全部错位。所以这里
- * 清空它原有的静态子节点后直接 createRoot 到它本身 —— 它是 root 容器，
- * React 不碰它的属性，那个 title（悬停提示）由组件按状态改写。
  *
  * ── 共享状态为什么走「外部 store」而不是组件 state ─────────────
  * `sync()` 会被 app.js 从 React 之外调用（20 秒轮询、切页、首屏），它拿到的
@@ -210,7 +202,7 @@ let snapshot: PortSnapshot = {
   gatewayBase: gatewayBaseFor(0, `http://127.0.0.1:${FALLBACK_PORT}`),
 }
 
-/** 快照的订阅者（当前只有状态条那一个 root） */
+/** 订阅网关状态快照的组件 */
 const subscribers = new Set<() => void>()
 
 function getSnapshot(): PortSnapshot {
@@ -393,11 +385,8 @@ const END_LABELS: Record<EndPhase, string> = {
  * 管理 API**（端口冲突时管理 API 全打不通，那时 state 是 null，只有这份状态
  * 能说清发生了什么）。历史上这里混用过 /api/session 的 upstreamConfigured
  * （= 有没有可用账号），于是「没有账号」被说成「网关没就绪」。
- *
- * props.container 是那个 .sidebar-status 元素本身（root 容器）：
- * 它的 title（悬停显示完整说明）由这里按状态改写。
  */
-function SidebarStatus({ container }: { container: HTMLElement }) {
+export function SidebarStatus() {
   const { backend, gatewayBase } = React.useSyncExternalStore(subscribe, getSnapshot)
   const [phase, setPhase] = React.useState<EndPhase>('idle')
 
@@ -452,11 +441,6 @@ function SidebarStatus({ container }: { container: HTMLElement }) {
     ]
     return () => { for (const unsubscribe of subscriptions) if (typeof unsubscribe === 'function') unsubscribe() }
   }, [])
-
-  // title 写在 root 容器上（React 不管容器的属性）；完整说明不截断
-  React.useEffect(() => {
-    container.title = title
-  }, [container, title])
 
   /**
    * 出口一：结束占用端口的进程。
@@ -532,7 +516,7 @@ function SidebarStatus({ container }: { container: HTMLElement }) {
   }
 
   return (
-    <>
+    <div className='sidebar-status' id='sidebar-status' title={title}>
       <div className='status-line' role={hasServerSettings() ? 'button' : undefined} tabIndex={hasServerSettings() ? 0 : undefined} onClick={hasServerSettings() ? openServerSettings : undefined} onKeyDown={e => { if(hasServerSettings() && (e.key === 'Enter' || e.key === ' ')) {e.preventDefault();openServerSettings()} }}>
         <StatusDot variant={dotVariant} />
         <span className='txt'>{text}</span>
@@ -550,35 +534,9 @@ function SidebarStatus({ container }: { container: HTMLElement }) {
           </Button>
         </div>
       ) : null}
-    </>
+    </div>
   )
 }
-
-/** 侧栏状态条的 React root：常驻（页面生命周期内不卸），只挂一次 */
-let sidebarRoot: ReturnType<typeof createRoot> | null = null
-let sidebarContainer: HTMLElement | null = null
-
-/**
- * 把状态条挂到页面骨架里的 `#sidebar-status` 上。
- *
- * 直接挂在这个 div 上（不套宿主）的理由见文件头。两处细节：
- *   · createRoot 不会替我们清掉容器里的静态子节点，先 replaceChildren()
- *     ——否则旧骨架那两条会与 React 子树并存；属性（title）不动。
- *   · 节点不在（页面骨架变了 / 本 bundle 被别的页面复用）就静默跳过：
- *     契约方法照常注册，顶栏徽标与文档页地址不受状态条缺席影响。
- */
-function mountSidebarStatus(): void {
-  const container = document.getElementById('sidebar-status')
-  if (sidebarContainer === container) return
-  sidebarRoot?.unmount()
-  sidebarRoot = null
-  sidebarContainer = container
-  if (!container) return
-  container.replaceChildren()
-  sidebarRoot = createRoot(container)
-  sidebarRoot.render(<SidebarStatus container={container} />)
-}
-window.addEventListener('wb:shell-layout', mountSidebarStatus)
 
 /* ─── 第二块：「更换端口」弹窗（按需建、关闭即卸）── */
 
@@ -779,19 +737,6 @@ async function openPortModal(): Promise<void> {
   document.body.append(modalHost)
   modalRoot = createRoot(modalHost)
   modalRoot.render(<PortModal status={status} onClose={unmountPortModal} />)
-}
-
-/* ─── 注册：契约 + 挂载 ─────────────────────── */
-
-/**
- * 挂载时机：本 bundle 在 body 末尾同步加载（见 index.html），骨架已经解析完。
- * readyState 判断只是兜底 —— 万一将来把 <script> 挪进 <head>，也不会因为
- * 找不到 #sidebar-status 而整块状态条失踪。
- */
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', mountSidebarStatus, { once: true })
-} else {
-  mountSidebarStatus()
 }
 
 bindConnectionEvents()
