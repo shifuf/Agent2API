@@ -147,6 +147,8 @@ export type PresetRecord = {
   hint?: string
   /** Base URL 输入框的占位提示（自建面板没有固定地址时给一句「填你自己的站点」） */
   placeholder?: string
+  /** Cloudflare 等模板需填入账户地址，但可预填提供商名称。 */
+  keepName?: boolean
   quirks?: CustomProviderRecord['quirks']
   /** 客户端形态伪装：随创建写进提供商记录（OpenCode Zen 用它过免费档的三道校验） */
   clientEmulation?: string

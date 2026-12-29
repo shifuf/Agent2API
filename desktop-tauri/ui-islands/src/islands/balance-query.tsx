@@ -1,5 +1,5 @@
 /**
- * Agent2API · 自定义提供商的**余额查询方案**界面元数据（六种，与后端
+ * Agent2API · 自定义提供商的**余额查询方案**界面元数据（与后端
  * `providers::custom::balance` 的 `Scheme` 一一对应）。
  *
  * 它**不是岛**（不向 window 注册任何接口）：只是被几个岛（账号设置弹窗、
@@ -13,8 +13,8 @@
  * 后端只认「五个字段键」这一层契约（`custom_accounts::BALANCE_QUERY_FIELDS`）。
  *
  * ── 什么不用补 ──────────────────────────────────────────────
- * 四条只用**账号自己的 API Key**（sub2api / DeepSeek / OpenCode Go / 智谱国际
- * 站）—— 它们的 `fields` 是空数组，界面只显示一句方案说明（用户「DeepSeek 不用
+ * 只用**账号自己的 API Key** 的方案（如 DeepSeek / OpenCode Go / OpenRouter）
+ * 的 `fields` 是空数组，界面只显示一句方案说明（用户「DeepSeek 不用
  * 额外填东西」的口径）；新增账号与「查询设置」两处都照这个数组渲染，不写死分支。
  *
  * ── 两个调用点的绑定方式不同（说清楚免得改坏）────────────────
@@ -37,6 +37,7 @@ export type BalanceScheme =
   | 'new_api'
   | 'deepseek'
   | 'opencode'
+  | 'openrouter'
   | 'sensenova'
   | 'zhipu'
   | 'zhipu_coding'
@@ -119,6 +120,12 @@ export const BALANCE_SCHEME_SPECS: Record<BalanceScheme, BalanceSchemeSpec> = {
     label: 'OpenCode Go',
     endpoint: '{base}/v1/usage',
     note: t('用这条账号的 API Key 查询订阅用量，不需要额外配置；读数展开成 5 小时 / 每周 / 每月三个窗口。'),
+    fields: [],
+  },
+  openrouter: {
+    label: 'OpenRouter',
+    endpoint: '{base}/credits',
+    note: t('用这条账号的 API Key 查询，不需要额外配置。'),
     fields: [],
   },
   sensenova: {

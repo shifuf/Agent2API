@@ -1,4 +1,4 @@
-//! 自定义提供商的**余额查询**：七种方案的编排（认证、打哪个地址、读成什么）。
+//! 自定义提供商的**余额查询**：认证、请求地址与响应解析。
 //!
 //! ── 为什么自定义家也要有余额查询 ─────────────────────────────
 //! 内置家各有一条自己的余额链路（`providers/*/balance.rs`），而自定义家
@@ -14,27 +14,28 @@
 //! 手工新建的家没有这个键，也就没有余额查询 —— 猜域名只会把别人的接口
 //! 当成它的打。
 //!
-//! ── 七种方案（移植来源 OmniProxy `server/src/utils/providerBalance.ts`；国际站为自研补充）──
+//! ── 查询方案（移植来源 OmniProxy `server/src/utils/providerBalance.ts`；国际站为自研补充）──
 //! | 方案 | 打哪里 | 认证 | 主读数 |
 //! |---|---|---|---|
 //! | `sub2api` | `{base}/v1/usage` | 账号 API Key（Bearer） | 剩余额度（`quota.limit/used`，单位默认 USD） |
 //! | `new_api` | `/api/user/self`、`/api/subscription/self`、`/api/status` | **控制台访问令牌**（仅前两者） | 钱包和有效订阅按扣费偏好及站点口径换算 |
 //! | `deepseek` | `{base}/user/balance` | 账号 API Key（Bearer） | `balance_infos[].total_balance`（多币种） |
 //! | `opencode` | `{base}/v1/usage` | 账号 API Key（Bearer） | rolling / weekly / monthly 三窗口剩余百分比 |
+//! | `openrouter` | `{base}/credits` 和 `{base}/key` | 账号 API Key（Bearer） | 账户余额和密钥限额（美元） |
 //! | `sensenova` | `platform.sensenova.cn` 控制面（与 base 无关） | **控制台账号密码**换 JWT（见 `sensenova_auth`） | 通用池 / Flash-Lite 池各 5 小时 / 7 天窗口剩余百分比 + 活动返赠 |
 //! | `zhipu` | `bigmodel.cn` 控制台（与 base 无关） | **控制台令牌** | 账户余额（人民币元） |
 //! | `zhipu_zai` | `api.z.ai` 控制面（与 base 无关） | 账号 API Key 铸 **SIGN 签名**（见 `zhipu_sign_jwt`） | 账户余额（美元） |
 //!
-//! 前四个打的是**用户填的 base**；后三个打的是**各自的控制台域**（余额记在
+//! 前五个打的是**用户填的 base**；后三个打的是**各自的控制台域**（余额记在
 //! 控制台账户上，与推理端点不是同一个站点）—— 这是这一层唯一容易搞错的地方。
 //! 智谱两站同一条账户报告接口，但鉴权（控制台令牌 vs API Key 签名）与币种
 //! （人民币 vs 美元）都不同，所以是两个方案而不是一个方案的两个参数。
 //!
 //! ── 凭证存哪（与内置家的区别）────────────────────────────────
-//! 内置家的查询凭证多数就是转发凭证（token 一把通用）；这七家里有三家
+//! 内置家的查询凭证多数就是转发凭证（token 一把通用）；自定义方案里有三家
 //! 要**另一份**凭证（NewAPI 的访问令牌、商汤的控制台账号密码、智谱国内站的
 //! 控制台令牌），落在账号记录的 `balanceQuery` 键里（见 `custom_accounts`）。
-//! sub2api / deepseek / opencode / zhipu_zai 四家用账号自己的 API Key，
+//! sub2api / deepseek / opencode / openrouter / zhipu_zai 等用账号自己的 API Key，
 //! 不需要额外配置 —— 与用户「DeepSeek 不用额外填东西」的口径一致。
 //!
 //! ── 出口与超时 ──────────────────────────────────────────────
@@ -56,8 +57,9 @@ use crate::server::core::account_store::AccountStore;
 use crate::server::core::auth_http::{looks_like_html, send_raw_with_policy, ApiResponse};
 use crate::server::core::custom_providers::{
     self, BALANCE_SCHEME_DEEPSEEK, BALANCE_SCHEME_NEW_API, BALANCE_SCHEME_OPENCODE,
-    BALANCE_SCHEME_SENSENOVA, BALANCE_SCHEME_SUB2API, BALANCE_SCHEME_ZHIPU,
-    BALANCE_SCHEME_ZHIPU_CODING, BALANCE_SCHEME_ZHIPU_ZAI, BALANCE_SCHEME_ZHIPU_ZAI_CODING,
+    BALANCE_SCHEME_OPENROUTER, BALANCE_SCHEME_SENSENOVA, BALANCE_SCHEME_SUB2API,
+    BALANCE_SCHEME_ZHIPU, BALANCE_SCHEME_ZHIPU_CODING, BALANCE_SCHEME_ZHIPU_ZAI,
+    BALANCE_SCHEME_ZHIPU_ZAI_CODING,
 };
 use crate::server::core::egress;
 use crate::server::core::proxies::ResolvedProxy;
@@ -65,9 +67,9 @@ use crate::server::core::providers::adapter::usage_not_configured;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 
-use super::balance_new_api as new_api;
-use super::balance_parse as parse;
 use super::balance_new_api;
+use super::balance_openrouter as openrouter;
+use super::balance_parse as parse;
 use super::balance_zhipu_coding as zhipu_coding;
 use super::sensenova_auth;
 
@@ -96,6 +98,7 @@ pub enum Scheme {
     NewApi,
     DeepSeek,
     Opencode,
+    Openrouter,
     Sensenova,
     Zhipu,
     ZhipuCoding,
@@ -111,6 +114,7 @@ impl Scheme {
             BALANCE_SCHEME_NEW_API => Some(Scheme::NewApi),
             BALANCE_SCHEME_DEEPSEEK => Some(Scheme::DeepSeek),
             BALANCE_SCHEME_OPENCODE => Some(Scheme::Opencode),
+            BALANCE_SCHEME_OPENROUTER => Some(Scheme::Openrouter),
             BALANCE_SCHEME_SENSENOVA => Some(Scheme::Sensenova),
             BALANCE_SCHEME_ZHIPU => Some(Scheme::Zhipu),
             BALANCE_SCHEME_ZHIPU_CODING => Some(Scheme::ZhipuCoding),
@@ -127,6 +131,7 @@ impl Scheme {
             Scheme::NewApi => "NewAPI",
             Scheme::DeepSeek => "DeepSeek",
             Scheme::Opencode => "OpenCode Go",
+            Scheme::Openrouter => "OpenRouter",
             Scheme::Sensenova => "商汤日日新",
             Scheme::Zhipu => "智谱",
             Scheme::ZhipuCoding => "智谱 Coding",
@@ -141,6 +146,7 @@ impl Scheme {
             Scheme::Sub2api
             | Scheme::DeepSeek
             | Scheme::Opencode
+            | Scheme::Openrouter
             | Scheme::ZhipuCoding
             | Scheme::ZhipuZai
             | Scheme::ZhipuZaiCoding => "账号自己的 API Key",
@@ -244,6 +250,9 @@ pub async fn query_usage(store: &AccountStore, account_id: &str) -> Result<Value
                 let url = build_url(&base_url, Api::Usage)?;
                 let payload = get_json(&url, &bearer(&key), proxy, system_proxy, &what("用量")).await?;
                 parse::parse_opencode(&payload).ok_or_else(|| invalid_response(label))
+            }
+            Scheme::Openrouter => {
+                query_openrouter(&credential, &base_url, proxy, system_proxy, label).await
             }
             Scheme::NewApi => query_new_api_with_policy(&base_url, &query, proxy, system_proxy, label).await,
             Scheme::Zhipu => query_zhipu(&query, proxy, system_proxy, label).await,
@@ -490,6 +499,45 @@ async fn query_sensenova(
     parse::parse_sensenova(&payload).ok_or_else(|| invalid_response(label))
 }
 
+/// OpenRouter：账户余额（`{base}/credits`）+ 可选单密钥限额（`{base}/key`）。
+///
+/// 个人账号或管理员 Key 可直接读 `/credits`；组织普通成员或受限工作区 Key 访问
+/// `/credits` 可能返回 HTTP 403，此时自动回退展示 `/key` 返回的单密钥限额与用量。
+async fn query_openrouter(
+    credential: &CustomCredential,
+    base_url: &str,
+    proxy: Option<&ResolvedProxy>,
+    system_proxy: bool,
+    label: &str,
+) -> Result<Value, GatewayError> {
+    let key = require_api_key(credential, Scheme::Openrouter, label)?;
+    let headers = bearer(&key);
+    let credits_url = build_url(base_url, Api::OpenRouterCredits)?;
+    let key_url = build_url(base_url, Api::OpenRouterKey)?;
+    let credits_what = format!("{label} 余额");
+    let key_what = format!("{label} 密钥额度");
+    let (credits_res, key_res) = tokio::join!(
+        get_json(&credits_url, &headers, proxy, system_proxy, &credits_what),
+        get_json(&key_url, &headers, proxy, system_proxy, &key_what),
+    );
+    match credits_res {
+        Ok(credits_payload) => {
+            let key_payload = key_res.ok();
+            openrouter::parse_openrouter(Some(&credits_payload), key_payload.as_ref())
+                .ok_or_else(|| invalid_response(label))
+        }
+        Err(credits_err) if credits_err.status_code == 403 => {
+            if let Ok(key_payload) = key_res {
+                if let Some(report) = openrouter::parse_openrouter(None, Some(&key_payload)) {
+                    return Ok(report);
+                }
+            }
+            Err(credits_err)
+        }
+        Err(credits_err) => Err(credits_err),
+    }
+}
+
 /// 这一家的余额接口在 base 上追加哪段路径（源实现 `buildQueryUri` /
 /// `buildNewApiUri` 的同一套判定）。
 ///
@@ -507,6 +555,10 @@ enum Api {
     /// `{base}/api/status`（NewAPI 站点状态，公开接口）
     NewApiStatus,
     NewApiSubscription,
+    /// `{base}/credits`（OpenRouter 账户余额）
+    OpenRouterCredits,
+    /// `{base}/key`（OpenRouter 单密钥限额与用量）
+    OpenRouterKey,
 }
 
 /// base + 目标接口 → 完整地址（base 非法时报 400，文案指向「提供商设置」）。
@@ -530,7 +582,8 @@ fn build_url(base_url: &str, api: Api) -> Result<String, GatewayError> {
     if url.host_str().unwrap_or("").is_empty() {
         return Err(invalid());
     }
-    if matches!(api, Api::NewApiSelf | Api::NewApiStatus | Api::NewApiSubscription)
+    if matches!(api, Api::NewApiSelf | Api::NewApiStatus | Api::NewApiSubscription
+        | Api::OpenRouterCredits | Api::OpenRouterKey)
         && (!matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some()) {
         return Err(invalid());
     }
@@ -563,6 +616,8 @@ fn build_url(base_url: &str, api: Api) -> Result<String, GatewayError> {
         Api::NewApiSelf => append_api_path(&mut parts, &["api", "user", "self"]),
         Api::NewApiStatus => append_api_path(&mut parts, &["api", "status"]),
         Api::NewApiSubscription => append_api_path(&mut parts, &["api", "subscription", "self"]),
+        Api::OpenRouterCredits => append_openrouter_path(&mut parts, "credits"),
+        Api::OpenRouterKey => append_openrouter_path(&mut parts, "key"),
     }
     url.set_path(&format!("/{}", parts.join("/")));
     url.set_query(None);
@@ -590,6 +645,22 @@ fn append_api_path(parts: &mut Vec<String>, suffix: &[&str]) {
     } else {
         parts.extend(suffix.iter().map(|part| (*part).to_string()));
     }
+}
+
+fn append_openrouter_path(parts: &mut Vec<String>, leaf: &str) {
+    if last_eq_ci(parts, leaf) {
+        return;
+    }
+    if last_eq_ci(parts, "credits") || last_eq_ci(parts, "key") {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        parts.push("api".to_string());
+        parts.push("v1".to_string());
+    } else if last_eq_ci(parts, "api") {
+        parts.push("v1".to_string());
+    }
+    parts.push(leaf.to_string());
 }
 
 fn last_eq_ci(parts: &[String], expected: &str) -> bool {
@@ -726,7 +797,7 @@ fn describe_payload_error(payload: &Option<Value>) -> String {
     }
 }
 
-/// 账号 API Key（sub2api / deepseek / opencode 三家用它查余额）
+/// 读取当前账号用于查询余额的 API Key。
 fn require_api_key(
     credential: &CustomCredential,
     scheme: Scheme,
@@ -791,6 +862,36 @@ mod tests {
         assert_eq!(
             build_url("https://freesharenow.com/api/user/self", Api::NewApiSubscription).unwrap(),
             "https://freesharenow.com/api/subscription/self"
+        );
+    }
+
+    #[test]
+    fn build_url_resolves_openrouter_credits_and_key_paths() {
+        assert!(build_url("https://user@openrouter.ai/api/v1", Api::OpenRouterCredits).is_err());
+        assert!(build_url("ftp://openrouter.ai/api/v1", Api::OpenRouterKey).is_err());
+        assert_eq!(
+            build_url("https://openrouter.ai/api/v1", Api::OpenRouterCredits).unwrap(),
+            "https://openrouter.ai/api/v1/credits"
+        );
+        assert_eq!(
+            build_url("https://openrouter.ai/api/v1/", Api::OpenRouterKey).unwrap(),
+            "https://openrouter.ai/api/v1/key"
+        );
+        assert_eq!(
+            build_url("https://openrouter.ai", Api::OpenRouterCredits).unwrap(),
+            "https://openrouter.ai/api/v1/credits"
+        );
+        assert_eq!(
+            build_url("https://openrouter.ai/api", Api::OpenRouterCredits).unwrap(),
+            "https://openrouter.ai/api/v1/credits"
+        );
+        assert_eq!(
+            build_url("https://openrouter.ai/api/v1/credits", Api::OpenRouterKey).unwrap(),
+            "https://openrouter.ai/api/v1/key"
+        );
+        assert_eq!(
+            build_url("https://proxy.example.com/v1", Api::OpenRouterCredits).unwrap(),
+            "https://proxy.example.com/v1/credits"
         );
     }
 

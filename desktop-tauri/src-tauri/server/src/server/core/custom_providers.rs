@@ -241,7 +241,7 @@ pub const CLIENT_EMULATION_OPENCODE: &str = "opencode";
 ///
 /// ── 为什么读侧还要按 baseUrl 兜底识别 ────────────────────────
 /// 这个键是本轮新加的：存量记录（同一次升级前从预置卡建的）没有它，而它们的
-/// baseUrl 恰好是官方固定域名的那几家（DeepSeek / OpenCode Go / 智谱 /
+/// baseUrl 恰好是官方固定域名的那几家（DeepSeek / OpenCode Go / OpenRouter / 智谱 /
 /// 商汤）**可以可靠认出**，于是读侧按域名补一次，让它们升级后直接能用。
 /// 自建上游（sub2api / NewAPI 的域名千奇百怪）没有兜底，必须重建一次或手改
 /// 记录 —— 这两个方案的凭证本来就要用户自己填，多填一次不算门槛。
@@ -263,6 +263,9 @@ pub const BALANCE_SCHEME_ZHIPU_ZAI: &str = "zhipu_zai";
 /// 智谱国际站（z.ai）**Coding 套餐**（`api.z.ai/api/anthropic` 或 `/api/coding/...`）：
 /// 走 `api.z.ai/api/monitor/usage/quota/limit`，直接用账号自己的 API Key 查询套餐余量。
 pub const BALANCE_SCHEME_ZHIPU_ZAI_CODING: &str = "zhipu_zai_coding";
+/// OpenRouter（`openrouter.ai/api/v1`）：直接用账号自己的 API Key 打 `{base}/credits`
+/// 查询账户总充值与总消耗（美元），并兼容 `/key` 单密钥限额补充与受限 Key 回退。
+pub const BALANCE_SCHEME_OPENROUTER: &str = "openrouter";
 
 /// 全部合法方案（校验与读侧归一共用；顺序不影响行为）
 pub const BALANCE_SCHEMES: &[&str] = &[
@@ -275,6 +278,7 @@ pub const BALANCE_SCHEMES: &[&str] = &[
     BALANCE_SCHEME_ZHIPU_CODING,
     BALANCE_SCHEME_ZHIPU_ZAI,
     BALANCE_SCHEME_ZHIPU_ZAI_CODING,
+    BALANCE_SCHEME_OPENROUTER,
 ];
 
 /// 拉取上游模型清单的总超时（毫秒）。清单接口是一次性的管理动作，
@@ -530,6 +534,9 @@ fn infer_balance_scheme(base_url: &str) -> Option<&'static str> {
     }
     if matches("sensenova.cn") {
         return Some(BALANCE_SCHEME_SENSENOVA);
+    }
+    if matches("openrouter.ai") {
+        return Some(BALANCE_SCHEME_OPENROUTER);
     }
     None
 }
@@ -2375,6 +2382,15 @@ mod reasoning_compat_tests {
         assert_eq!(infer_preset_model_protocol(&provider, "text-embedding-004"), None);
         assert_eq!(infer_preset_model_protocol(&provider, "gemini-embedding-001"), None);
         assert_eq!(infer_preset_model_protocol(&provider, "gemini-2.5-pro"), None);
+    }
+
+    #[test]
+    fn openrouter_balance_inference_respects_explicit_disable_and_host_boundary() {
+        let mut provider = json!({ "baseUrl": "https://openrouter.ai/api/v1" });
+        assert_eq!(item_of(provider.as_object().unwrap())["balanceScheme"], "openrouter");
+        provider["balanceScheme"] = json!("");
+        assert_eq!(item_of(provider.as_object().unwrap())["balanceScheme"], "");
+        assert_eq!(infer_balance_scheme("https://otheropenrouter.ai/api/v1"), None);
     }
 
     #[test]

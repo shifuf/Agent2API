@@ -7,7 +7,7 @@ use crate::server::core::custom_providers;
 use crate::server::core::key_scope::{self, KeyScope};
 use crate::server::core::models::{list_item, model_id};
 
-/// 余额查询：九种方案（sub2api / NewAPI / DeepSeek / OpenCode Go / 商汤日日新 /
+/// 余额查询：十种方案（sub2api / NewAPI / DeepSeek / OpenCode Go / OpenRouter / 商汤日日新 /
 /// 智谱 / 智谱 Coding / 智谱 z.ai 国际 / 智谱 Coding z.ai 国际）的编排。方案由提供商记录的 `balanceScheme` 决定
 /// （预置卡写入），查询凭证按账号存（`balanceQuery`）—— 详见各文件模块头。
 pub mod balance;
@@ -18,6 +18,8 @@ pub mod balance_parse;
 pub mod balance_new_api;
 /// 智谱 / z.ai Coding 套餐余量（`/api/monitor/usage/quota/limit`）解析
 pub mod balance_zhipu_coding;
+/// OpenRouter 账户余额（`/api/v1/credits`）与单密钥限额（`/api/v1/key`）解析
+pub mod balance_openrouter;
 mod quota;
 pub mod emulation;
 pub mod forward;

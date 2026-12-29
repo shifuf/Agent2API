@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useProviderIcon } from '../provider-icon'
+import { providerPresetIconOf } from '../add-provider-metadata'
 import { BUILTIN_PROVIDER_ICONS } from '../../../../ui-shared/provider-icons'
 import type { RequestIdentity } from '../../../../ui-shared/model-api-key'
 
@@ -23,7 +24,6 @@ const EXTRA_PROVIDER_ICONS: Readonly<Record<string, string>> = {
   newapi: 'assets/providers/newapi.png',
   sub2api: 'assets/providers/sub2api.png',
   nvidia: 'assets/providers/nvidia.png',
-  'volcengine-ark': 'assets/providers/volcengine-ark.png',
   mistral: 'assets/providers/mistral-color.svg',
   stepfun: 'assets/providers/stepfun-color.svg',
   huggingface: 'assets/providers/huggingface.png',
@@ -236,7 +236,7 @@ export function ProviderIcon({
     : (BUILTIN_PROVIDER_ICONS[providerId]
       || BUILTIN_PROVIDER_ICONS[normalized]
       || EXTRA_PROVIDER_ICONS[normalized]
-      || '')
+      || (normalized.startsWith('custom-') ? providerPresetIconOf(normalized) : ''))
   const { src, onError } = useProviderIcon(isLocalDirect ? '' : providerId, fallback)
 
   if (src) {

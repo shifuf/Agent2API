@@ -370,7 +370,8 @@ export function CustomProviderBlock({
     activeCreatePreset = presetKey
     if (!restoreDraft) {
       const previous = createFieldDrafts.get(presetKey)
-      setDraftValue(NAME_ID, previous?.name ?? (preset?.baseUrl ? preset.name : ''))
+      const defaultName = preset?.baseUrl || preset?.keepName ? preset.name : ''
+      setDraftValue(NAME_ID, previous?.name ?? defaultName)
       setDraftValue(BASEURL_ID, previous?.baseUrl ?? preset?.baseUrl ?? '')
       setProtocol(previous?.protocol || preset?.protocol || options[0].value)
       setDraftValue(PROTOCOL_ID, previous?.protocol || preset?.protocol || options[0].value)
