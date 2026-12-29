@@ -446,7 +446,24 @@ impl RpcStream {
         } else {
             "upstream_timeout"
         };
-        self.capture_failure(GatewayError::with_status(504, message.clone()).with_code(code));
+        let timeout_failure = GatewayError::with_status(504, message.clone()).with_code(code);
+        if self.workbuddy {
+            // WorkBuddy keeps its first established failure, including an earlier timeout or
+            // cancellation. The settlement future can then classify and finish that attempt.
+            if self.workbuddy_error().is_none() {
+                self.capture_failure(timeout_failure);
+            }
+            self.ended = true;
+            if !self.usage.done {
+                if needs_boundary {
+                    self.pending.push_back(Bytes::from_static(boundary_suffix));
+                }
+                self.workbuddy_synthetic = true;
+            }
+            self.start_settlement();
+            return;
+        }
+        self.capture_failure(timeout_failure);
         self.ended = true;
         self.telemetry.note_error(&message);
         if !self.usage.done {
@@ -867,8 +884,10 @@ impl Stream for RpcStream {
             if this.workbuddy_synthetic {
                 this.workbuddy_synthetic = false;
                 if let Some(error) = this.workbuddy_error() {
-                    this.pending
-                        .push_back(super::errors::workbuddy_stream::stream_frame(&error));
+                    let started = super::errors::workbuddy_stream::started(error);
+                    this.pending.push_back(
+                        super::errors::workbuddy_stream::stream_frame(&started),
+                    );
                 }
             }
             if let Some(frame) = this.pending.pop_front() {
@@ -1255,6 +1274,12 @@ mod tests {
     }
 
     fn new_stream() -> (tokio::sync::mpsc::UnboundedSender<StreamEvent>, RpcStream) {
+        new_stream_with_telemetry(Arc::new(RequestTelemetry::new()))
+    }
+
+    fn new_stream_with_telemetry(
+        telemetry: Arc<RequestTelemetry>,
+    ) -> (tokio::sync::mpsc::UnboundedSender<StreamEvent>, RpcStream) {
         let host = Arc::new(Host::new(
             super::super::HostOptions::new("unused-stream-test-plugin"),
             Arc::new(super::super::tests::TestCallbacks),
@@ -1269,7 +1294,7 @@ mod tests {
                 1,
                 rx.into(),
                 None,
-                Arc::new(RequestTelemetry::new()),
+                telemetry,
                 None,
                 None,
                 lease,
@@ -1328,6 +1353,81 @@ mod tests {
             .await
             .unwrap();
         assert!(output.contains(stall::IDLE_TIMEOUT_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn workbuddy_idle_timeout_settles_attempt_and_emits_error_frame() {
+        let telemetry = Arc::new(RequestTelemetry::new());
+        telemetry.note_attempt(Some("wb-1"), "wb-1", "workbuddy");
+        telemetry.note_attempt_started("workbuddy", "wb-1");
+        telemetry.note_upstream_model("model");
+        let owner = workbuddy::Owner::prepare(
+            &crate::server::core::account_store::AccountStore::with_db(None),
+            "wb-1",
+            "model",
+            telemetry.clone(),
+        )
+        .await;
+        let (tx, mut stream) = new_stream_with_telemetry(telemetry.clone());
+        let failure: FailureSlot = Arc::new(Mutex::new(None));
+        stream.failure = Some(failure.clone());
+        stream = stream
+            .with_workbuddy(Some(owner))
+            .with_idle_timeout(Duration::from_millis(100));
+        tx.send(StreamEvent::Chunk(b"data: partial".to_vec()))
+            .unwrap();
+        let first = futures::StreamExt::next(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(110)).await;
+
+        let rest = tokio::time::timeout(Duration::from_millis(500), drain(stream))
+            .await
+            .unwrap();
+        drop(tx);
+        let output = format!("{}{}", String::from_utf8(first.to_vec()).unwrap(), rest);
+
+        assert!(
+            output.starts_with("data: partial\n\n"),
+            "timeout boundary {output:?}"
+        );
+        assert!(output.contains("\"status\":504"), "timeout output {output:?}");
+        assert!(output.contains("\"type\":\"upstream_error\""));
+        assert!(output.ends_with("\n\n"), "error event boundary {output:?}");
+        assert!(!output.contains("plugin_response_started"));
+        let settled = failure.lock().unwrap().clone().unwrap();
+        assert_eq!(settled.status_code, 504);
+        assert_eq!(settled.code.as_deref(), Some("timeout"));
+        let attempt = telemetry.snapshot().attempts_detail.pop().unwrap();
+        assert_eq!(attempt.status, Some(504));
+        assert!(attempt.finished_at.is_some());
+        assert!(attempt
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains(stall::IDLE_TIMEOUT_PREFIX)));
+    }
+
+    #[test]
+    fn workbuddy_idle_timeout_preserves_existing_failure_slot() {
+        for prior in [
+            GatewayError::with_status(499, "cancelled first").with_code("cancelled"),
+            GatewayError::with_status(504, "earlier timeout").with_code("timeout"),
+            GatewayError::with_status(429, "provider failure first").with_code("quota"),
+        ] {
+            let (_, mut stream) = new_stream();
+            let failure: FailureSlot = Arc::new(Mutex::new(Some(prior.clone())));
+            stream.failure = Some(failure.clone());
+            stream.workbuddy = true;
+            stream.idle_timeout = Some(Duration::from_secs(1));
+
+            stream.finish_idle_timeout();
+
+            let preserved = failure.lock().unwrap().clone().unwrap();
+            assert_eq!(preserved.status_code, prior.status_code);
+            assert_eq!(preserved.code, prior.code);
+            assert_eq!(preserved.message, prior.message);
+        }
     }
 
     #[tokio::test]
