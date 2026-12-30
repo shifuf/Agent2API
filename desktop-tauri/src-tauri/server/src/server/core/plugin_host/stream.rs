@@ -425,6 +425,9 @@ impl RpcStream {
             b"\n\n"
         } else if self.usage.data.is_empty() {
             b""
+        } else if self.usage.skip_lf {
+            // The first LF completes CRLF, so the second one closes the event.
+            b"\n\n"
         } else {
             b"\n"
         };
@@ -1363,10 +1366,13 @@ mod tests {
 
     #[tokio::test]
     async fn qwenwork_strict_idle_timeout_keeps_sse_boundaries() {
-        for input in [
-            b"data: partial".as_slice(),
-            b"data: partial\n".as_slice(),
-            b"data: partial\n\n".as_slice(),
+        for (input, boundary) in [
+            (b"data: partial".as_slice(), "data: partial\n\n"),
+            (b"data: partial\n".as_slice(), "data: partial\n\n"),
+            (b"data: partial\n\n".as_slice(), "data: partial\n\n"),
+            (b"data: partial\r".as_slice(), "data: partial\r\n\n"),
+            (b"data: partial\r\n".as_slice(), "data: partial\r\n\n"),
+            (b"data: partial\r\r".as_slice(), "data: partial\r\r"),
         ] {
             let telemetry = Arc::new(RequestTelemetry::new());
             let (tx, mut stream) = new_stream_for_provider("qwenwork", telemetry);
@@ -1386,7 +1392,9 @@ mod tests {
             let output = format!("{}{}", String::from_utf8(first.to_vec()).unwrap(), rest);
 
             assert!(
-                output.starts_with("data: partial\n\n"),
+                output
+                    .strip_prefix(boundary)
+                    .is_some_and(|tail| tail.starts_with("data: ")),
                 "strict timeout split an SSE event for input {input:?}: {output:?}"
             );
             assert!(output.contains("\"type\":\"proxy_error\""));
