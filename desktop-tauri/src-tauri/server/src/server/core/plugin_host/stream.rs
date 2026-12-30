@@ -1409,8 +1409,8 @@ mod tests {
             .is_some_and(|message| message.contains(stall::IDLE_TIMEOUT_PREFIX)));
     }
 
-    #[test]
-    fn workbuddy_idle_timeout_preserves_existing_failure_slot() {
+    #[tokio::test]
+    async fn workbuddy_idle_timeout_preserves_existing_failure_slot() {
         for prior in [
             GatewayError::with_status(499, "cancelled first").with_code("cancelled"),
             GatewayError::with_status(504, "earlier timeout").with_code("timeout"),
