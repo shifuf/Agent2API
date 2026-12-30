@@ -9,12 +9,13 @@
 | SSE 注释心跳识别 | 在上游 `stall.rs` 增加跨分片行状态扫描，只有有效 SSE 载荷重置空闲期限。空白行和注释心跳按 SSE 约定忽略。 | 统一通过已有 `stall::IDLE_TIMEOUT_PREFIX` 与设置页毫秒值，不增加配置字段或数据库迁移。
 | CatPaw 内容块兼容 | 采纳 `30ca610e` 对消息和内容块元数据的宽容校验。 | 保留定制消息翻译、调用证据、工具参数和结果匹配边界。该改动已由 beta 主会话先行合入，本专用树确认无文件重叠。
 | 管理页模型岛刷新 | 修复会话快照刷新入口，补回 `renderModels()` 桥接，对 Gateway 页同步加载模型目录。 | 继续由页面 island 自己加载与渲染，不修改模型权限、来源模型映射或定价。
+| WorkBuddy 超时结算补正 | 独立审查 a92 修复提交 `a92ae744` 时发现，适配 `fd24ea73` 的 idle timeout 没有进入 WorkBuddy Owner settlement。保留插件 SSE 空闲超时与错误终态适配，并补齐原流错误处理顺序。 | 仅在 WorkBuddy timeout 分支保留首个 failure slot；无先行错误时记录 504 `timeout`。先补齐 partial SSE 行/事件边界，再启动并等待 Owner settlement，随后输出带 `status` / `type` 的下游错误终态帧。settlement 继续沿用 504 stopped、不作账号冷却处罚和取消优先语义；`plugin_response_started` 只作用于下游投影，不覆盖内部失败槽。新增 Owner/attempt 结算、错误帧、providerCode 与旧失败保留回归。
 
 管理 API 鉴权与 `/shifufadmin` 页面回归保持，路由组、账号和 Key 权限、倍率、代理订阅及数据库 schema 53 均未在本批功能改动范围内。Docker 文件未改动。上游管理安全入口、debug traffic、FIFO 排队、账号筛选、积分过期报表、语音转写、完整鉴权重构、上游模型管理改造与数据库 schema 54 迁移均暂缓，避免覆盖定制服务器语义或扩展本步范围。提供商模板、定价图标及 OpenRouter 余额由主会话 beta 另行适配。
 
-定向验证使用 WSL Linux 与隔离 `CARGO_TARGET_DIR=/tmp/agent2api-kettu-v379-a6d806b5`。插件流 6 项与上游 SSE scanner 2 项在编译最新源码后通过，所有 8 项单独设置 15 秒 timeout 再通过；管理网页面板传输测试 4 项通过，`git diff --check` 通过。首次在工作树 Cargo 目标上冷编译造成测试排队后已终止，确认隔离目标目录的实际产物和测试二进制，并改用隔离产物完成验证。独立审查覆盖流式超时、收尾队列、CatPaw 校验边界与管理页模型岛。全库测试、Docker 构建和合并后综合回归由主会话执行。
+定向验证使用 WSL Linux 与隔离 `CARGO_TARGET_DIR=/tmp/agent2api-kettu-v379-a6d806b5`。此前插件流 6 项与上游 SSE scanner 2 项在编译当时源码后通过，所有 8 项单独设置 15 秒 timeout 再通过；管理网页面板传输测试 4 项通过，`git diff --check` 通过。上述结果早于 WorkBuddy settlement 补正 a92，不作为其新增回归的验证证据。a92 的 Owner/attempt settlement、错误帧、providerCode 与首因保留测试等待主会话在 beta 统一构建后执行；本轮不并行启动 Cargo。首次在工作树 Cargo 目标上冷编译造成测试排队后已终止，后续确认隔离目标目录产物并使用隔离构建。独立审查覆盖流式超时、收尾队列、CatPaw 校验边界与管理页模型岛。全库测试、Docker 构建和合并后综合回归由主会话执行。
 
-本步未修改六处产品版本号、Docker 构建文件或数据库迁移文件。实际提交包含插件流 timeout / DONE 收尾、SSE activity scanner、管理页 models island 刷新桥及对应回归测试。
+本步未修改六处产品版本号、Docker 构建文件或数据库迁移文件。前序提交包含插件流 timeout / DONE 收尾、SSE activity scanner、管理页 models island 刷新桥及对应回归测试；a92 补正与本次审查断言仅改 `stream.rs`，本次同步账本明确更新 settlement 兼容语义和验证状态。
 # 定制版上游同步约定
 
 ## 2026-12-28 同步上游 v3.7.7 服务器版候选
