@@ -1,4 +1,18 @@
-# 定制版上游同步约定
+## 2026-12-31 同步上游 v3.7.10 定制服务器适配
+
+本轮固定上游正式标签 `v3.7.10`，指向 `7e204c5749bc699d58e9113817ff4c511289e652`。相对 `v3.7.9` 的功能提交为 `25593394897571ddf6554b2d6fa5760b9c774b44`。当前定制 beta 集成基线为 `039a51db71e0fb315ea591ffc1ca04ee3209b7dc`。本轮只选择与服务器管理网页、远程 Agent 配置和 Magpie 插件目录相关的功能，未整体覆盖上游生成资源或移动端文件。
+
+| 范围 | 来源与选择依据 | 定制兼容处理 |
+| --- | --- | --- |
+| Agent 思考档位 | 采用 `25593394` 对配置目录保存、预览、使用配置和 Codex 配置输出的改动。 | 编辑保存与使用配置保留客户端逐模型自定义 `reasoning_levels`，主动“同步模型目录”才按网关目录全量刷新。远程管理只同步受当前网关 Key 允许的目录，并保留定制版 KeyListModes、过期 Key 过滤和目录权限校验。 |
+| Magpie 插件分类 | 采用 `25593394` 将推荐分类并入官方分类。 | 服务端计数统一为官方/社区，仍返回 `magpieRecommended: 0` 兼容旧客户端。管理页将旧缓存 `publisher: recommended` 和旧 `magpieRecommended` 标志映射为官方，显式第三方仍优先。 |
+| 管理网页与词典 | 由当前定制源码重建 `desktop-tauri/ui/**` 和 `desktop-tauri/ui/i18n/**`。 | 未直接采用上游哈希分包，未恢复服务器维护范围之外的 `desktop-tauri/mobile/src/core/plugin-updater.ts`。 |
+
+定制路由组、账号与 Key 权限、倍率、代理订阅、数据库 schema 53、Docker 文件和服务端路由入口没有对应的 v3.7.10 改动，继续沿用当前实现。六处产品版本在发布阶段统一更新到 `3.7.10`，本轮功能验证阶段保持原版本号。
+
+本轮验证在最终集成源码上完成：`cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --no-run` 退出 0；Agent 思考档位新增回归 2 项通过；`npm run ui:islands` 退出 0；`npm --prefix desktop-tauri/i18n run build` 退出 0；`npm --prefix desktop-tauri/i18n run check` 通过；Magpie 脚本目录测试 `node --test desktop-tauri/ui-shared/plugins.test.mjs` 为 3/3；旧发布者映射定向断言为 4/4；生成后的 `ui/islands/ui.js` 26 个 chunk 引用全部存在；`git diff --check` 通过。`plugins-rows` Vitest 在首次依赖缺失时未启动，补齐 ui-kit 依赖后仍因 worker 超时未执行测试，不能计入通过数。
+
+GitHub 源码仓库可用 Git 凭据执行推送预检，但 `Agent2Builder/agent2api-releases` 返回 403，标准多平台构建、镜像和 Release 无法由当前凭据启动。目标服务器 `175.178.69.4` 当前没有可用 SSH 登录凭据，生产备份与容器切换尚未执行。# 定制版上游同步约定
 
 ## 2026-12-30 同步上游 v3.7.9 服务器版候选
 
