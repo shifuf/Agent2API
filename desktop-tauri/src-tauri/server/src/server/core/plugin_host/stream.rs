@@ -437,7 +437,7 @@ impl RpcStream {
         if let Some(provider) = self.usage.strict_provider {
             self.finish_strict_error_with_boundary(
                 strict::fatal(provider, 504, "upstream_timeout"),
-                needs_boundary,
+                boundary_suffix,
             );
             return;
         }
@@ -821,10 +821,14 @@ impl RpcStream {
         }
     }
     fn finish_strict_error(&mut self, failure: GatewayError) {
-        self.finish_strict_error_with_boundary(failure, false);
+        self.finish_strict_error_with_boundary(failure, b"");
     }
 
-    fn finish_strict_error_with_boundary(&mut self, failure: GatewayError, needs_boundary: bool) {
+    fn finish_strict_error_with_boundary(
+        &mut self,
+        failure: GatewayError,
+        boundary: &'static [u8],
+    ) {
         self.clear_timers();
         self.close_conversation();
         let failure = self
@@ -850,12 +854,7 @@ impl RpcStream {
         logging::console_line("[Model]", &failure.message);
         self.telemetry.note_error(&failure.message);
         if !self.usage.done {
-            if needs_boundary {
-                let boundary: &[u8] = if self.usage.line_bytes > 0 {
-                    b"\n\n"
-                } else {
-                    b"\n"
-                };
+            if !boundary.is_empty() {
                 self.pending.push_back(Bytes::from_static(boundary));
             }
             self.pending
@@ -1280,6 +1279,13 @@ mod tests {
     fn new_stream_with_telemetry(
         telemetry: Arc<RequestTelemetry>,
     ) -> (tokio::sync::mpsc::UnboundedSender<StreamEvent>, RpcStream) {
+        new_stream_for_provider("demo", telemetry)
+    }
+
+    fn new_stream_for_provider(
+        provider: &'static str,
+        telemetry: Arc<RequestTelemetry>,
+    ) -> (tokio::sync::mpsc::UnboundedSender<StreamEvent>, RpcStream) {
         let host = Arc::new(Host::new(
             super::super::HostOptions::new("unused-stream-test-plugin"),
             Arc::new(super::super::tests::TestCallbacks),
@@ -1289,7 +1295,7 @@ mod tests {
         (
             tx,
             RpcStream::with_pending(
-                "demo",
+                provider,
                 host,
                 1,
                 rx.into(),
@@ -1353,6 +1359,42 @@ mod tests {
             .await
             .unwrap();
         assert!(output.contains(stall::IDLE_TIMEOUT_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn qwenwork_strict_idle_timeout_keeps_sse_boundaries() {
+        for input in [
+            b"data: partial".as_slice(),
+            b"data: partial\n".as_slice(),
+            b"data: partial\n\n".as_slice(),
+        ] {
+            let telemetry = Arc::new(RequestTelemetry::new());
+            let (tx, mut stream) = new_stream_for_provider("qwenwork", telemetry);
+            let failure: FailureSlot = Arc::new(Mutex::new(None));
+            stream.failure = Some(failure.clone());
+            stream = stream.with_idle_timeout(Duration::from_millis(100));
+            tx.send(StreamEvent::Chunk(input.to_vec())).unwrap();
+            let first = futures::StreamExt::next(&mut stream)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            let rest = tokio::time::timeout(Duration::from_millis(250), drain(stream))
+                .await
+                .unwrap();
+            drop(tx);
+            let output = format!("{}{}", String::from_utf8(first.to_vec()).unwrap(), rest);
+
+            assert!(
+                output.starts_with("data: partial\n\n"),
+                "strict timeout split an SSE event for input {input:?}: {output:?}"
+            );
+            assert!(output.contains("\"type\":\"proxy_error\""));
+            assert!(output.contains("\"code\":\"upstream_timeout\""));
+            let settled = failure.lock().unwrap().clone().unwrap();
+            assert_eq!(settled.status_code, 504);
+            assert_eq!(settled.code.as_deref(), Some("upstream_timeout"));
+        }
     }
 
     #[tokio::test]
