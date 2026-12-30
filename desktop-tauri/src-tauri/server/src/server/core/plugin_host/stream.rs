@@ -1394,8 +1394,9 @@ mod tests {
         );
         assert!(output.contains("\"status\":504"), "timeout output {output:?}");
         assert!(output.contains("\"type\":\"upstream_error\""));
+        assert!(output.contains("\"providerCode\":null"));
+        assert!(!output.contains("\"providerCode\":\"plugin_response_started\""));
         assert!(output.ends_with("\n\n"), "error event boundary {output:?}");
-        assert!(!output.contains("plugin_response_started"));
         let settled = failure.lock().unwrap().clone().unwrap();
         assert_eq!(settled.status_code, 504);
         assert_eq!(settled.code.as_deref(), Some("timeout"));
