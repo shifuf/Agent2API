@@ -1,6 +1,6 @@
 ## 2026-12-30 同步上游 v3.7.9 服务器版候选
 
-本轮固定基线为 `origin/beta@79edf720`（产品版本 3.7.7），审查上游 v3.7.7（`ea45a84f`）、v3.7.8（`8e1fc766`）及 v3.7.9（`179edcc7`）。候选只在本地 beta 集成工作树实施，不改变六处产品版本号，不推送、不打 tag、不创建 Release。主会话 beta 已先合入原始插件提交，工作树 HEAD `0eb2f9d6` 与 `79edf720` 源码树一致；本候选采用功能适配提交，不作整体上游合并。
+本轮固定基线为 `origin/beta@79edf720`（产品版本 3.7.7），审查上游 v3.7.7（`ea45a84f`）、v3.7.8（`8e1fc766`）及 v3.7.9（`179edcc7`）。候选只在本地 beta 集成工作树实施，不改变六处产品版本号，不推送、不打 tag、不创建 Release。本候选以 `79edf720` 为共同祖先，代码候选包含 9 个本地适配提交，最终测试所对源码 HEAD 为 `6204b30c`；以功能适配为主，没有整体合并上游分支。
 
 | 接入范围 | 来源与判断 | 定制兼容 |
 | --- | --- | --- |
@@ -10,13 +10,13 @@
 | CatPaw 内容块兼容 | 采纳 `30ca610e` 对消息和内容块元数据的宽容校验。 | 保留定制消息翻译、调用证据、工具参数和结果匹配边界。该改动已由 beta 主会话先行合入，本专用树确认无文件重叠。
 | 管理页模型岛刷新 | 修复会话快照刷新入口，补回 `renderModels()` 桥接，对 Gateway 页同步加载模型目录。 | 继续由页面 island 自己加载与渲染，不修改模型权限、来源模型映射或定价。
 | WorkBuddy 超时结算补正 | 独立审查 a92 修复提交 `a92ae744` 时发现，适配 `fd24ea73` 的 idle timeout 没有进入 WorkBuddy Owner settlement。保留插件 SSE 空闲超时与错误终态适配，并补齐原流错误处理顺序。 | 仅在 WorkBuddy timeout 分支保留首个 failure slot；无先行错误时记录 504 `timeout`。先补齐 partial SSE 行/事件边界，再启动并等待 Owner settlement，随后输出带 `status` / `type` 的下游错误终态帧。settlement 继续沿用 504 stopped、不作账号冷却处罚和取消优先语义；`plugin_response_started` 只作用于下游投影，不覆盖内部失败槽。新增 Owner/attempt 结算、错误帧、providerCode 与旧失败保留回归。
-| strict provider 超时边界修复 | 对上游 `fd24ea73` 的 SSE idle-timeout 适配再做审查补正，a8 修复提交 `a8a2344e`。`UsageSniffer::finish()` 会清空待处理行状态，因此 strict 错误收尾必须沿用 finish 前算出的实际边界字节。 | 仅调整 strict provider 合成 504 `upstream_timeout` 错误帧前的 SSE 分隔。半行补 `\n\n`，已有一条换行的数据行补一条换行构成事件边界，已有完整边界不重复补齐；保留原 strict failure slot 与错误投影。新增 qwenwork 三种输入回归覆盖公开 `proxy_error` / `upstream_timeout` 和 504 failure slot。a8 之后尚无针对该新测试的构建或通过结果，等待 beta 集成树复测；此前 WorkBuddy 等 41 项通过记录早于 a8，不作为此修复的验证证据。
+| strict provider 超时边界修复 | 对上游 `fd24ea73` 的 SSE idle-timeout 适配再做审查补正，a8 修复提交 `a8a2344e`。`UsageSniffer::finish()` 会清空待处理行状态，因此 strict 错误收尾必须沿用 finish 前算出的实际边界字节。 | 仅调整 strict provider 合成 504 `upstream_timeout` 错误帧前的 SSE 分隔。半行补 `\n\n`，已有一条换行的数据行补一条换行构成事件边界，已有完整边界不重复补齐；保留原 strict failure slot 与错误投影。新增 qwenwork 三种输入回归覆盖公开 `proxy_error` / `upstream_timeout` 和 504 failure slot。该回归在最终集成树运行 1 项并通过，确认三种输入的 SSE 分隔、公开错误和 504 failure slot。
 
 管理 API 鉴权与 `/shifufadmin` 页面回归保持，路由组、账号和 Key 权限、倍率、代理订阅及数据库 schema 53 均未在本批功能改动范围内。Docker 文件未改动。上游管理安全入口、debug traffic、FIFO 排队、账号筛选、积分过期报表、语音转写、完整鉴权重构、上游模型管理改造与数据库 schema 54 迁移均暂缓，避免覆盖定制服务器语义或扩展本步范围。提供商模板、定价图标及 OpenRouter 余额由主会话 beta 另行适配。
 
-定向验证使用 WSL Linux 与隔离 `CARGO_TARGET_DIR=/tmp/agent2api-kettu-v379-a6d806b5`。此前插件流 6 项与上游 SSE scanner 2 项在编译当时源码后通过，所有 8 项单独设置 15 秒 timeout 再通过；管理网页面板传输测试 4 项通过，`git diff --check` 通过。上述结果早于 WorkBuddy settlement 补正 a92，不作为其新增回归的验证证据。beta 后续对 a92、cb2a1c84 完成隔离测试编译、定向 41 项（41 passed、0 failed、3 ignored）与服务端 dev build；两项 WorkBuddy timeout 回归和网关冒烟通过。此证据仍早于 strict SSE 边界修复 a8，不能作为新增 qwenwork strict 回归的通过证据。qwenwork strict 半行/换行回归待主会话在 beta 集成树统一复测；本独立树按资源约束不启动 Cargo。3 个官方 CatPaw fixture 需原始签名包与独立隔离条件，是否单独补测按 beta 验证安排记录。首次在工作树 Cargo 目标上冷编译造成测试排队后已终止，后续确认隔离目标目录产物并使用隔离构建。独立审查覆盖流式超时、收尾队列、CatPaw 校验边界与管理页模型岛。全库测试、Docker 构建和合并后综合回归由主会话执行。
+最终验证在 WSL Linux 使用隔离 `CARGO_TARGET_DIR=/tmp/agent2api-kettu-v379-a6d806b5`，针对代码 HEAD `6204b30c` 执行。`cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --no-run` 退出 0；新增 `qwenwork_strict_idle_timeout_keeps_sse_boundaries` 定向回归 1 passed、0 failed；服务端库测试 1697 passed、0 failed、31 ignored；`cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --bin agent2api-server` 退出 0。管理网页面板传输测试 `node scripts/test-web-management-transport.mjs` 的 4 组断言通过，`git diff --check origin/beta...HEAD` 与 `git diff --check HEAD` 通过。Cargo 输出了 manifest 与 Rust warning，编译和测试命令均未失败。31 个 ignored 用例按仓库条件标记未计入通过数，其中官方签名 CatPaw ZIP fixture 需要独立测试代理目录，本轮未执行这些 fixture。较早的 8 项插件流/scanner、管理页回归与 41 项 beta 结果各自仍仅作为先前提交的历史证据，不替代本次最终树全库结果。
 
-本步未修改六处产品版本号、Docker 构建文件或数据库迁移文件。前序提交包含插件流 timeout / DONE 收尾、SSE activity scanner、管理页 models island 刷新桥及对应回归测试；a92 补正、其 providerCode 断言及 a8 strict 边界修复均仅改 `stream.rs`。本次同步账本更新 WorkBuddy settlement 与 strict SSE 边界的兼容语义和各自验证状态。
+最终核对六处版本声明（根 package、桌面 package、Tauri Cargo package、Tauri 配置、server Cargo package、mobile package）均为 `3.7.7`，mobile lockfile 顶层和根 package 均为 `3.7.7`。代码候选保留 9 个功能适配提交，本次验收账本作为单独本地提交；工作树存在既有未跟踪 `.deja/` 与 `vendor/`。适配差异未涉及 Docker 构建文件或数据库 schema/迁移路径。上游流式、CatPaw 兼容、管理网页面刷新以及 WorkBuddy / strict timeout 修复均通过最终树测试；此范围内路由组、账号与 Key 权限、倍率、代理订阅保持现状。没有推送分支、打 tag 或创建 Release。
 # 定制版上游同步约定
 
 ## 2026-12-28 同步上游 v3.7.7 服务器版候选
