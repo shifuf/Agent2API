@@ -10,9 +10,10 @@
 
 定制路由组、账号与 Key 权限、倍率、代理订阅、数据库 schema 53、Docker 文件和服务端路由入口没有对应的 v3.7.10 改动，继续沿用当前实现。六处产品版本在发布阶段统一更新到 `3.7.10`，本轮功能验证阶段保持原版本号。
 
-本轮验证在最终集成源码上完成：`cargo test --manifest-path desktop-tauri/src-tauri/Cargo.toml -p agent2api-server --no-run` 退出 0；Agent 思考档位新增回归 2 项通过；`npm run ui:islands` 退出 0；`npm --prefix desktop-tauri/i18n run build` 退出 0；`npm --prefix desktop-tauri/i18n run check` 通过；Magpie 脚本目录测试 `node --test desktop-tauri/ui-shared/plugins.test.mjs` 为 3/3；旧发布者映射定向断言为 4/4；生成后的 `ui/islands/ui.js` 26 个 chunk 引用全部存在；`git diff --check` 通过。`plugins-rows` Vitest 在首次依赖缺失时未启动，补齐 ui-kit 依赖后仍因 worker 超时未执行测试，不能计入通过数。
+本轮验证结果：服务端测试编译退出 0；Agent 思考档位新增回归 2 项通过；管理网页构建与 i18n 词典构建、检查通过；Magpie 脚本目录测试 3/3、旧发布者映射断言 4/4、plugins-rows Vitest 6/6；生成的 UI 26 个分包引用全部存在。测试使用 Vitest 5.1.2 和 Node.js v24.15.0。
 
-GitHub 源码仓库可用 Git 凭据执行推送预检，但 `Agent2Builder/agent2api-releases` 返回 403，标准多平台构建、镜像和 Release 无法由当前凭据启动。目标服务器 `175.178.69.4` 当前没有可用 SSH 登录凭据，生产备份与容器切换尚未执行。# 定制版上游同步约定
+
+管理网页发布构建须包含最终服务端代码及内嵌资源版本。此 fork 的部署镜像按源码 revision 单独构建并通过容器切换验收。
 
 ## 2026-12-30 同步上游 v3.7.9 服务器版候选
 
