@@ -196,6 +196,60 @@ pub const FILE_NAME: &str = "agent2api.db";
 /// 自动把超限 `-wal` 裁回 64 MiB 以内，无需在运行期做阻塞式停摆回收。
 pub const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
+/// Decode SQLite's dynamic storage types used for `kv.value`.
+pub(crate) fn decode_kv_value_ref(
+    value: rusqlite::types::ValueRef<'_>,
+) -> Result<Option<String>, String> {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => std::str::from_utf8(bytes)
+            .map(|text| Some(text.to_owned()))
+            .map_err(|error| format!("kv value is not valid UTF-8: {error}")),
+        ValueRef::Integer(number) => Ok(Some(number.to_string())),
+        ValueRef::Real(number) => Ok(Some(number.to_string())),
+    }
+}
+
+/// Convert valid UTF-8 BLOB values in `kv` to TEXT, leaving arbitrary binary blobs intact.
+pub(crate) fn heal_kv_utf8_blobs(conn: &Connection) -> Result<usize, String> {
+    let updates = {
+        let mut statement = conn
+            .prepare("SELECT key, value FROM kv WHERE typeof(value) = 'blob'")
+            .map_err(|error| format!("query kv BLOB rows failed: {error}"))?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .map_err(|error| format!("read kv BLOB rows failed: {error}"))?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (key, bytes) = row.map_err(|error| format!("read kv BLOB row failed: {error}"))?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                updates.push((key, text.to_owned()));
+            }
+        }
+        updates
+    };
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let transaction = conn
+        .unchecked_transaction()
+        .map_err(|error| format!("begin kv BLOB repair failed: {error}"))?;
+    let mut fixed = 0;
+    for (key, text) in updates {
+        fixed += transaction
+            .execute(
+                "UPDATE kv SET value=?1 WHERE key=?2 AND typeof(value)='blob'",
+                rusqlite::params![text, key],
+            )
+            .map_err(|error| format!("repair kv BLOB value failed: {error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit kv BLOB repair failed: {error}"))?;
+    Ok(fixed)
+}
+
 static QUERY_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn query_cache_generation() -> u64 {
@@ -270,6 +324,17 @@ impl Db {
         let mut conn = Connection::open(path).map_err(|error| format!("打开数据库失败: {error}"))?;
         apply_pragmas(&conn)?;
         schema::migrate(&conn).map_err(|error| format!("建表/升级 schema 失败: {error}"))?;
+        match heal_kv_utf8_blobs(&conn) {
+            Ok(fixed) if fixed > 0 => crate::server::logging::console_line(
+                "[Storage]",
+                &format!("已修复 kv 表中的 {fixed} 条 UTF-8 BLOB 配置值"),
+            ),
+            Ok(_) => {}
+            Err(error) => crate::server::logging::console_line(
+                "[Storage]",
+                &format!("修复 kv UTF-8 BLOB 类型失败，保留原值: {error}"),
+            ),
+        }
         // 图片字节只在本次运行中可用；保留提交编号和原到期时间，阻止重启后的重复扣费。
         let cleanup = conn.transaction().map_err(|error| format!("清理临时图片结果失败: {error}"))?;
         cleanup.execute_batch("DELETE FROM tool_image_files; UPDATE tool_image_jobs SET result=NULL, state='expired', reserved_bytes=0, error='服务已重启，结果不再可用；未重新提交' WHERE state!='expired';")

@@ -172,6 +172,7 @@
   "支付宝": "Alipay",
   "支付宝收款码": "Código QR de pagamento do Alipay",
   "支持作者": "Apoiar o autor",
+  "插件由社区作者维护，欢迎自愿支持开发": "Este plugin é mantido por um autor da comunidade. O apoio voluntário é bem-vindo.",
   "收尾中": "Finalizando",
   "收起更新日志": "Ocultar notas da versão",
   "数据升级失败：{error}（旧数据仍在原处，下次启动会自动重试）": "Falha na migração de dados: {error} (os dados antigos continuam no lugar; a próxima inicialização tentará novamente de forma automática)",

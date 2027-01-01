@@ -161,6 +161,8 @@ pub mod panel;
 pub mod panel_events;
 pub mod panel_oauth;
 pub mod pipeline;
+pub mod hermes;
+mod queued_sse;
 mod stream_wait;
 mod live_progress;
 mod record_persist;

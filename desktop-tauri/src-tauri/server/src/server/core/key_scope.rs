@@ -274,6 +274,86 @@ impl KeyScope {
         }
     }
 
+    /// Checks all public spellings that identify this same model route.
+    pub fn allows_model_equivalents(&self, candidates: &[&str]) -> bool {
+        if self.allowed_models.is_empty() {
+            return self.allowed_routing_groups.is_empty() || self.list_modes.routing_groups.is_deny();
+        }
+        let matched = candidates
+            .iter()
+            .any(|name| !name.trim().is_empty() && self.allowed_models.contains(&normalize_one(name)));
+        match self.list_modes.models {
+            ListMode::Allow => matched,
+            ListMode::Deny => !matched,
+        }
+    }
+
+    /// Allow an explicitly provider-directed public model name when the key
+    /// permits any of that provider/model's established aliases.
+    pub fn allows_requested_model(&self, model: &str) -> bool {
+        let resolver = crate::server::core::providers::catalog::PublicModelResolver::build();
+        if let Some((provider, inner_model)) = resolver.split(model) {
+            if !self.allows_provider(&provider) { return false; }
+            let canonical = resolver.model_id(&provider, &inner_model).unwrap_or(inner_model);
+            let mut equivalents = provider_model_equivalents(model, &provider, &canonical);
+            for public_name in resolver.model_names_for(&provider, &canonical) {
+                equivalents.extend(provider_model_name_equivalents(
+                    &public_name,
+                    &provider,
+                    &crate::server::core::providers::label_of(&provider),
+                ));
+            }
+            equivalents.sort_by_key(|name| name.to_ascii_lowercase());
+            equivalents.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+            let refs: Vec<&str> = equivalents.iter().map(String::as_str).collect();
+            return self.allows_model_equivalents(&refs);
+        }
+        if self.allowed_models.is_empty() {
+            return self.allows_model(model);
+        }
+        let providers = resolver.providers_for_model(model);
+        let candidates = providers.into_iter()
+            .filter(|provider| self.allows_provider(provider))
+            .filter_map(|provider| {
+                let canonical = resolver.provider_model_id(&provider, model)?;
+                Some(provider_model_equivalents(model, &provider, &canonical))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return self.allows_model(model);
+        }
+        let refs = candidates.iter().flat_map(|items| items.iter().map(String::as_str)).collect::<Vec<_>>();
+        self.allows_model_equivalents(&refs)
+    }
+
+    /// Check a catalog row for one known provider, including its public name
+    /// aliases. A directed name for another provider is never considered.
+    pub fn allows_provider_model(&self, provider: &str, model: &str) -> bool {
+        if !self.allows_provider(provider) {
+            return false;
+        }
+        let resolver = crate::server::core::providers::catalog::PublicModelResolver::build();
+        let Some(inner) = resolver.catalog_model_id_for_provider(provider, model) else {
+            return false;
+        };
+        let mut names = resolver.model_names_for(provider, &inner);
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(model)) {
+            names.push(model.to_string());
+        }
+        let mut equivalents = Vec::new();
+        for name in names {
+            equivalents.extend(provider_model_name_equivalents(
+                &name,
+                provider,
+                &crate::server::core::providers::label_of(provider),
+            ));
+        }
+        equivalents.sort_by_key(|name| name.to_ascii_lowercase());
+        equivalents.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        let refs: Vec<&str> = equivalents.iter().map(String::as_str).collect();
+        self.allows_model_equivalents(&refs)
+    }
+
     /// 允许通过路由组入口调用？
     ///
     /// - 路由组名单与模型名单均为空时放行全部；
@@ -463,6 +543,21 @@ pub fn allows_model(scope: Option<&KeyScope>, model: &str) -> bool {
     scope.map_or(true, |scope| scope.allows_model(model))
 }
 
+/// Allow a catalog row using the aliases tied to its exact provider/model pair.
+pub fn allows_model_equivalents(scope: Option<&KeyScope>, candidates: &[&str]) -> bool {
+    scope.map_or(true, |scope| scope.allows_model_equivalents(candidates))
+}
+
+/// White-list check for an explicitly provider-directed public model name.
+pub fn allows_requested_model(scope: Option<&KeyScope>, model: &str) -> bool {
+    scope.map_or(true, |scope| scope.allows_requested_model(model))
+}
+
+/// White-list check for a model row owned by a known provider.
+pub fn allows_provider_model(scope: Option<&KeyScope>, provider: &str, model: &str) -> bool {
+    scope.map_or(true, |scope| scope.allows_provider_model(provider, model))
+}
+
 /// 同上，提供商维度
 pub fn allows_provider(scope: Option<&KeyScope>, provider: &str) -> bool {
     scope.map_or(true, |scope| scope.allows_provider(provider))
@@ -486,6 +581,216 @@ pub fn allows_model_or_group(scope: Option<&KeyScope>, model: &str) -> bool {
     if let Some(group) = crate::server::config::routing_profiles().group_for_model(model) {
         scope.allows_routing_group(&group.id, &group.model)
     } else {
-        scope.allows_model(model)
+        scope.allows_requested_model(model)
+    }
+}
+
+/// Build the finite set of established public names for one directed model.
+/// Every candidate remains bound to the supplied provider and inner model.
+pub fn provider_model_equivalents(model: &str, provider: &str, inner_model: &str) -> Vec<String> {
+    let label = crate::server::core::providers::label_of(provider);
+    provider_model_equivalents_with_label(model, provider, &label, inner_model)
+}
+
+/// Check the model permission for one advertised row, whether directed or bare.
+/// The row's provider identity scopes every spelling to the same upstream model.
+pub fn allows_catalog_model(scope: Option<&KeyScope>, provider: &str, model: &str) -> bool {
+    if scope.is_none() {
+        return true;
+    }
+    if crate::server::config::routing_profiles().group_for_exact_model(model).is_some() {
+        return false;
+    }
+    allows_provider_model(scope, provider, model)
+}
+
+fn provider_model_equivalents_with_label(
+    model: &str,
+    provider: &str,
+    label: &str,
+    inner_model: &str,
+) -> Vec<String> {
+    let mut equivalents = Vec::with_capacity(7);
+    let mut push = |candidate: String| {
+        let candidate = candidate.trim();
+        if !candidate.is_empty()
+            && !equivalents
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+        {
+            equivalents.push(candidate.to_string());
+        }
+    };
+    push(model.to_string());
+    let inner = inner_model.trim();
+    let provider = provider.trim();
+    let label = label.trim();
+    if !inner.is_empty() {
+        equivalents.extend(provider_model_name_equivalents(inner, provider, label));
+    }
+    equivalents
+}
+
+/// Public catalog names resolved to this provider and canonical model may each be
+/// presented as a bare model or a model/provider pair in either direction.
+fn provider_model_name_equivalents(model: &str, provider: &str, label: &str) -> Vec<String> {
+    let model = model.trim();
+    let provider = provider.trim();
+    let label = label.trim();
+    if model.is_empty() {
+        return Vec::new();
+    }
+
+    let mut equivalents = vec![model.to_string()];
+    let mut push = |candidate: String| {
+        if !candidate.is_empty()
+            && !equivalents
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            equivalents.push(candidate);
+        }
+    };
+    if !provider.is_empty() {
+        push(format!("{model}/{provider}"));
+        push(format!("{provider}/{model}"));
+    }
+    if !label.is_empty() {
+        push(format!("{model}/{label}"));
+        push(format!("{label}/{model}"));
+        let hermes_label = crate::server::core::hermes_models::collapse_whitespace_hyphen(label);
+        if !hermes_label.is_empty() {
+            push(format!("{model}/{hermes_label}"));
+            push(format!("{hermes_label}/{model}"));
+        }
+    }
+    equivalents
+}
+
+#[cfg(test)]
+mod equivalent_model_tests {
+    use super::*;
+
+    fn scope(names: &[&str], mode: ListMode) -> KeyScope {
+        let names = names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        KeyScope::from_lists_with_modes(
+            &[], &[], &[], &names,
+            KeyListModes { models: mode, ..KeyListModes::default() },
+        )
+    }
+
+    #[test]
+    fn aliases_match_only_the_same_provider_and_model() {
+        let equivalents = provider_model_equivalents_with_label(
+            "sn-deepseek-v4-1-flash-1214/WorkBuddy 国内版",
+            "workbuddy", "WorkBuddy 国内版", "sn-deepseek-v4-1-flash-1214",
+        );
+        let refs: Vec<&str> = equivalents.iter().map(String::as_str).collect();
+        assert!(scope(&["sn-deepseek-v4-1-flash-1214"], ListMode::Allow).allows_model_equivalents(&refs));
+        let allowed = scope(&["sn-deepseek-v4-1-flash-1214/workbuddy"], ListMode::Allow);
+        assert!(allowed.allows_model_equivalents(&refs));
+
+        let other_provider = provider_model_equivalents_with_label(
+            "sn-deepseek-v4-1-flash-1214/Other Provider",
+            "other-provider", "Other Provider", "sn-deepseek-v4-1-flash-1214",
+        );
+        let other_refs: Vec<&str> = other_provider.iter().map(String::as_str).collect();
+        assert!(!allowed.allows_model_equivalents(&other_refs));
+
+        let other_model = provider_model_equivalents_with_label(
+            "WorkBuddy 国内版/claude-opus-4-6",
+            "workbuddy", "WorkBuddy 国内版", "claude-opus-4-6",
+        );
+        let other_model_refs: Vec<&str> = other_model.iter().map(String::as_str).collect();
+        assert!(!allowed.allows_model_equivalents(&other_model_refs));
+    }
+
+    #[test]
+    fn directed_catalog_allow_and_deny_use_the_same_provider_model_equivalents() {
+        let model = "sn-deepseek-v4-1-flash-1214";
+        let allow = scope(&[model], ListMode::Allow);
+        assert!(allow.allows_model_equivalents(&provider_model_equivalents_with_label(
+            model, "workbuddy", "WorkBuddy 国内版", model
+        ).iter().map(String::as_str).collect::<Vec<_>>()));
+        let deny = scope(&[model], ListMode::Deny);
+        assert!(!deny.allows_model_equivalents(&provider_model_equivalents_with_label(
+            "WorkBuddy-国内版/sn-deepseek-v4-1-flash-1214",
+            "workbuddy", "WorkBuddy 国内版", model
+        ).iter().map(String::as_str).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn deny_mode_blocks_when_any_established_alias_is_denied() {
+        let scope = scope(&["provider/model"], ListMode::Deny);
+        assert!(!scope.allows_model_equivalents(&["provider/model", "model/provider"]));
+        assert!(scope.allows_model_equivalents(&["other/model", "model/other"]));
+    }
+
+    #[test]
+    fn catalog_model_permissions_keep_custom_provider_and_model_scope() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::catalog_model_permissions_keep_custom_provider_and_model_scope"),
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::server::db::Db::open(&dir.path().join("agent2api.db")).unwrap();
+                crate::server::config::init(Some(db));
+                assert!(crate::server::config::set_routing(crate::server::config::RoutingPatch {
+                    provider_prefixed_models: Some(true), ..Default::default()
+                }));
+                let provider = crate::server::core::custom_providers::create(&serde_json::json!({
+                    "name": "Team Model",
+                    "protocol": crate::server::core::custom_providers::PROTOCOL_CHAT_COMPLETIONS,
+                    "baseUrl": "https://team.example/v1"
+                })).unwrap();
+                let provider_id = provider["id"].as_str().unwrap().to_string();
+                crate::server::core::custom_providers::set_models(&provider_id,
+                    serde_json::json!([{"id":"gpt-6.1-sol","enabled":true}]),
+                    serde_json::json!([{"alias":"friendly-sol","target":"gpt-6.1-sol","enabled":true}])).unwrap();
+
+                let scoped = KeyScope::from_lists_with_modes(
+                    &[provider_id.clone()], &[], &[], &["gpt-6.1-sol".into()], KeyListModes::default());
+                assert!(scoped.allows_provider_model(&provider_id, "Team-Model/friendly-sol"));
+                assert!(!scoped.allows_provider_model("different-provider", "Team-Model/friendly-sol"));
+
+                let wrong_model = KeyScope::from_lists_with_modes(
+                    &[provider_id.clone()], &[], &[], &["another-model".into()], KeyListModes::default());
+                assert!(!wrong_model.allows_provider_model(&provider_id, "Team-Model/friendly-sol"));
+
+                let deny_alias = KeyScope::from_lists_with_modes(
+                    &[], &[], &[], &["Team Model/friendly-sol".into()],
+                    KeyListModes { models: ListMode::Deny, ..KeyListModes::default() });
+                assert!(!deny_alias.allows_requested_model(&format!("friendly-sol/{provider_id}")));
+            },
+        );
+    }
+
+    #[test]
+    fn slash_routing_group_name_keeps_group_scope_precedence() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::slash_routing_group_name_keeps_group_scope_precedence"),
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::server::db::Db::open(&dir.path().join("agent2api.db")).unwrap();
+                crate::server::config::init(Some(db));
+                assert!(crate::server::config::set_routing(crate::server::config::RoutingPatch {
+                    provider_prefixed_models: Some(true), ..Default::default()
+                }));
+                let group = crate::server::config::RoutingGroup {
+                    id: "route-with-slash".into(), name: "Slash Route".into(), model: "custom-one/model".into(),
+                    kind: crate::server::config::RoutingGroupKind::Chat, description: String::new(), owned_by: None, matchers: Vec::new(),
+                    strategy: "order".into(), sticky: "off".into(), priority: None, members: Vec::new(), enabled: true, auto: false, hidden: false,
+                    match_patterns: Vec::new(), pick: String::new(), sink: None, first_token: 0, patience: -1, rules: Vec::new(), classifier: String::new(),
+                    classifier_timeout: 8, effort: String::new(), context: -1, levels: Vec::new(), family: String::new(), unlists: false,
+                };
+                let expected = crate::server::config::routing_groups::revision(None);
+                let group_id = group.id.clone();
+                crate::server::config::routing_groups::save(&group_id, Some(group), &expected).unwrap();
+                let scope = scope(&["unrelated-model"], ListMode::Allow);
+                assert!(!allows_model_or_group(Some(&scope), "custom-one/model"));
+                let unrestricted_groups = KeyScope::from_lists_with_modes(&[], &[], &["route-with-slash".into()], &[],
+                    KeyListModes { routing_groups: ListMode::Allow, ..KeyListModes::default() });
+                assert!(allows_model_or_group(Some(&unrestricted_groups), "custom-one/model"));
+            },
+        );
     }
 }

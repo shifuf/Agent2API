@@ -19,10 +19,10 @@ use crate::server::core::models::model_id;
 use crate::server::core::providers::adapter::adapter_by_id;
 use crate::server::core::providers::{kind_from_id, kind_id, ProviderKind};
 
-pub(crate) use routing::entry_id_in_manifest;
+pub(crate) use routing::{entry_id_in_manifest, PublicModelResolver};
 pub use routing::{
     direct_wire_target_for_provider, effective_upstream_model, forwarding_providers,
-    model_blocked_everywhere, providers_for_model, source_wire_target_for_provider,
+    advertised_directed_model, model_blocked_everywhere, provider_model_id, providers_for_model, source_wire_target_for_provider,
     split_provider_prefixed_model, wire_target_for_provider, ChatRoutingIndex, WireTarget,
 };
 pub use view::{

@@ -26,9 +26,11 @@ import type { PluginNotes } from './plugins-notes'
 import type { CollectorScope } from './plugins-rail'
 import type { PluginSortKey } from './plugins-toolbar'
 import { api, errorMessage, openAppUpdate, toast } from './plugins-shared'
+import { PluginFundingStrip, resolvePluginFunding } from '../../../ui-shared/plugins-details'
 import { ScriptRepository } from '../../../ui-shared/plugins-script-catalog'
 import { openExternal } from './update-shared'
 import { t } from '../i18n'
+import type { PluginFundingLink } from '../../../ui-shared/plugins'
 
 export type CollectorAllowedRoot = {
   base: string
@@ -74,6 +76,8 @@ export type StoreCollectorEntry = {
   downloads?: number
   stars?: number
   repository?: string | null
+  funding?: PluginFundingLink[]
+  fundingHidden?: boolean | null
   homepage?: string | null
   page?: string | null
   notes?: string | null
@@ -987,6 +991,11 @@ export function LocalCollectorsSection({
                       </div>
                     ) : null}
                   </div>
+                  <PluginFundingStrip
+                    funding={resolvePluginFunding(targetStore?.funding, null, targetStore?.fundingHidden)}
+                    onOpenExternal={openExternal}
+                    t={t}
+                  />
                 </DialogBody>
                 <DialogFooter className='flex items-center gap-2'>
                   {notesPayload && onOpenNotes ? (

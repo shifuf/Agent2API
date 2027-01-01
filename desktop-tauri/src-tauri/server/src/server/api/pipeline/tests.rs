@@ -217,6 +217,61 @@ fn isolated_state() -> (tempfile::TempDir, ServerState) {
 }
 
 #[test]
+fn chat_request_scope_accepts_a_hermes_alias_only_for_its_authorized_provider() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::chat_request_scope_accepts_a_hermes_alias_only_for_its_authorized_provider"),
+        || {
+            let (_dir, _state) = isolated_state();
+            assert!(config::set_routing(config::RoutingPatch {
+                provider_prefixed_models: Some(true),
+                ..Default::default()
+            }));
+            let provider = crate::server::core::custom_providers::create(&json!({
+                "name": "Team Model",
+                "protocol": crate::server::core::custom_providers::PROTOCOL_CHAT_COMPLETIONS,
+                "baseUrl": "https://team.example/v1"
+            }))
+            .unwrap();
+            let provider_id = provider["id"].as_str().unwrap().to_string();
+            crate::server::core::custom_providers::set_models(
+                &provider_id,
+                json!([{"id":"gpt-6.1-sol","enabled":true}]),
+                json!([{"alias":"friendly-sol","target":"gpt-6.1-sol","enabled":true}]),
+            )
+            .unwrap();
+            let other_provider = crate::server::core::custom_providers::create(&json!({
+                "name": "Other Model",
+                "protocol": crate::server::core::custom_providers::PROTOCOL_CHAT_COMPLETIONS,
+                "baseUrl": "https://other.example/v1"
+            }))
+            .unwrap();
+            let other_provider_id = other_provider["id"].as_str().unwrap();
+            crate::server::core::custom_providers::set_models(
+                other_provider_id,
+                json!([{"id":"gpt-6.1-sol","enabled":true}]),
+                json!([{"alias":"friendly-sol","target":"gpt-6.1-sol","enabled":true}]),
+            )
+            .unwrap();
+
+            let scope = crate::server::core::key_scope::KeyScope::from_lists_with_modes(
+                &[provider_id.clone()],
+                &[],
+                &[],
+                &["gpt-6.1-sol".into()],
+                crate::server::core::api_keys::KeyListModes::default(),
+            );
+            let allowed_name = format!("friendly-sol/{provider_id}");
+            let other_provider_name = format!("friendly-sol/{other_provider_id}");
+            let other_model_name = format!("Team-Model/claude-opus-4-6");
+
+            assert!(super::request_model_allowed(Some(&scope), super::ResolveKind::Chat, &allowed_name));
+            assert!(!super::request_model_allowed(Some(&scope), super::ResolveKind::Chat, &other_provider_name));
+            assert!(!super::request_model_allowed(Some(&scope), super::ResolveKind::Chat, &other_model_name));
+        },
+    );
+}
+
+#[test]
 fn model_length_over_limit_is_rejected_with_400() {
     crate::test_support::isolated(
         concat!(module_path!(), "::model_length_over_limit_is_rejected_with_400"),

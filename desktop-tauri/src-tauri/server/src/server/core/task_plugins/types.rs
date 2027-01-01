@@ -13,6 +13,7 @@ use crate::server::core::plugin_host::PackInstallSource;
 use crate::server::core::update::CURRENT_VERSION;
 
 pub const HEADER_MARKER: &str = "@agent2api-task-plugin";
+const PERSISTED_FUNDING_MARKER: &str = "@agent2api-task-funding";
 pub const TASK_SCRIPT_TARGET: &str = "task-script";
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 pub const MAX_FIELDS: usize = 64;
@@ -120,6 +121,9 @@ pub struct TaskPlugin {
     pub enabled: bool,
     #[serde(default)]
     pub icon: String,
+    /// 从源脚本声明头读取的赞助链接值，展示时还会经过平台白名单校验。
+    #[serde(default)]
+    pub funding: Vec<super::super::plugin_host::third_party::funding::FundingLink>,
     #[serde(default = "default_cron")]
     pub default_cron: String,
     #[serde(default = "default_tz")]
@@ -298,9 +302,15 @@ pub fn validate_and_normalize_plugin(mut plugin: TaskPlugin) -> Result<TaskPlugi
     if !(1..=300).contains(&plugin.default_timeout) {
         return Err("默认超时时间必须在 1–300 秒之间".to_string());
     }
-    if plugin.script_body.len() > MAX_SCRIPT_BYTES {
+    let funding_storage_overhead = serde_json::to_string(&plugin.funding)
+        .map(|value| value.len() + 64)
+        .unwrap_or(64);
+    if plugin.script_body.len().saturating_add(funding_storage_overhead) > MAX_SCRIPT_BYTES {
         return Err("脚本代码超过 256 KB 上限".to_string());
     }
+    plugin.funding = crate::server::core::plugin_host::third_party::funding::parse_funding_value(
+        serde_json::to_value(&plugin.funding).ok().as_ref(),
+    );
     if plugin.domains.len() > MAX_DOMAINS {
         return Err(format!("域名白名单最多声明 {MAX_DOMAINS} 项"));
     }
@@ -429,6 +439,7 @@ pub fn serialize_single_file(plugin: &TaskPlugin) -> String {
         "version": plugin.version,
         "description": plugin.description,
         "icon": plugin.icon,
+        "funding": plugin.funding,
         "defaultCron": plugin.default_cron,
         "defaultTimezone": plugin.default_timezone,
         "defaultTimeout": plugin.default_timeout,
@@ -443,6 +454,87 @@ pub fn serialize_single_file(plugin: &TaskPlugin) -> String {
     });
     let pretty = serde_json::to_string_pretty(&header).unwrap_or_else(|_| "{}".to_string());
     format!("/* {HEADER_MARKER}\n{pretty}\n*/\n\n{}", plugin.script_body.trim_start())
+}
+
+/// Recover allowlisted funding metadata from an older persisted script body.
+pub fn funding_from_script_body(
+    script_body: &str,
+) -> Vec<super::super::plugin_host::third_party::funding::FundingLink> {
+    let Some(start) = script_body.find("/*") else {
+        return Vec::new();
+    };
+    let after_open = &script_body[start + 2..];
+    let Some(end) = after_open.find("*/") else {
+        return Vec::new();
+    };
+    let block = after_open[..end].trim();
+    let Some(json_text) = block.strip_prefix(HEADER_MARKER).map(str::trim) else {
+        return Vec::new();
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(json_text) else {
+        return Vec::new();
+    };
+    crate::server::core::plugin_host::third_party::funding::parse_funding_value(meta.get("funding"))
+}
+
+/// Store funding metadata in a bounded source comment to keep it across restarts without a
+/// database migration. The marker is stripped before returning executable source to the UI.
+pub fn persist_funding_in_script_body(
+    script_body: &str,
+    funding: &[super::super::plugin_host::third_party::funding::FundingLink],
+) -> String {
+    if funding.is_empty() {
+        return script_body.to_string();
+    }
+    if script_body.starts_with(&format!("/* {PERSISTED_FUNDING_MARKER} ")) {
+        return script_body.to_string();
+    }
+    let json = serde_json::to_string(funding).unwrap_or_else(|_| "[]".to_string());
+    format!("/* {PERSISTED_FUNDING_MARKER} {json} */\n{script_body}")
+}
+
+pub fn restore_funding_from_script_body(
+    stored: &str,
+) -> (
+    String,
+    Vec<super::super::plugin_host::third_party::funding::FundingLink>,
+) {
+    let Some(after_open) = stored.strip_prefix("/* ") else {
+        return (stored.to_string(), funding_from_script_body(stored));
+    };
+    let Some(marker_payload) = after_open.strip_prefix(PERSISTED_FUNDING_MARKER) else {
+        return (stored.to_string(), funding_from_script_body(stored));
+    };
+    let Some((raw_json, rest)) = marker_payload.trim_start().split_once(" */") else {
+        return (stored.to_string(), funding_from_script_body(stored));
+    };
+    let value = serde_json::from_str::<Value>(raw_json).ok();
+    let funding =
+        crate::server::core::plugin_host::third_party::funding::parse_funding_value(value.as_ref());
+    (rest.strip_prefix('\n').unwrap_or(rest).to_string(), funding)
+}
+
+#[cfg(test)]
+mod funding_header_tests {
+    use super::*;
+
+    #[test]
+    fn funding_header_is_allowlisted_and_legacy_body_defaults_empty() {
+        let raw = format!(
+            "/* {HEADER_MARKER}\n{{\"id\":\"task-demo\",\"name\":\"Demo\",\"funding\":[\"https://github.com/sponsors/demo\",\"https://example.com/other\"]}}\n*/\nexport async function onSchedule() {{ return {{ message: 'ok' }} }}",
+        );
+        let plugin = parse_single_file(&raw, "local").expect("valid task declaration");
+        assert_eq!(plugin.funding.len(), 1);
+        assert_eq!(plugin.funding[0].url, "https://github.com/sponsors/demo");
+        assert!(funding_from_script_body("export async function onSchedule() {}").is_empty());
+        let persisted = persist_funding_in_script_body(&plugin.script_body, &plugin.funding);
+        let (restored_body, restored_funding) = restore_funding_from_script_body(&persisted);
+        assert_eq!(restored_body, plugin.script_body);
+        assert_eq!(restored_funding, plugin.funding);
+        let serialized = serialize_single_file(&plugin);
+        assert!(serialized.contains("https://github.com/sponsors/demo"));
+        assert!(!serialized.contains("@agent2api-task-funding"));
+    }
 }
 
 /// 从 JSON 对象中提取可选 `minAppVersion` / `min_app_version`。
@@ -554,6 +646,9 @@ pub(crate) fn parse_single_file_for_version(
         .or_else(|| meta.get("declaresCaptcha"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let funding = crate::server::core::plugin_host::third_party::funding::parse_funding_value(
+        meta.get("funding"),
+    );
 
     let plugin = TaskPlugin {
         id: meta["id"].as_str().unwrap_or("").to_string(),
@@ -565,6 +660,7 @@ pub(crate) fn parse_single_file_for_version(
         signed: false,
         enabled: true,
         icon: meta["icon"].as_str().unwrap_or("").to_string(),
+        funding,
         default_cron: meta["defaultCron"].as_str().unwrap_or("0 9 * * *").to_string(),
         default_timezone: meta["defaultTimezone"]
             .as_str()

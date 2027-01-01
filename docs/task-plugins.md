@@ -471,6 +471,12 @@ export async function onAction(action, ctx) {
 
 ## 8. 协议与分发变更记录
 
+### 2027-01（3.8.0）：可选赞助链接
+
+- **变更内容**：`pack.json` 与 `@agent2api-task-plugin` 头部可声明最多 3 条白名单 `funding` 链接。服务器管理网页只在任务插件详情弹窗中显示链接。
+- **生效版本**：服务器 `3.8.0` 与内置 Skill `1.0.18`。
+- **兼容性与迁移**：既有脚本和 ZIP 无需修改。旧服务器忽略 `funding`。
+
 ### 3.7.7 最低主程序版本与目录兼容预检
 
 上游从 `3.7.7` 起提供本节契约，本定制服务器从纳入该同步切片的构建起采用。脚本头部及 ZIP 的 `pack.json` 新增可选 `minAppVersion`，接受 `min_app_version`。导入和安装分别按运行主程序版本核对两处门槛。目录读取最低版本，返回 `hostCompatible`、`upgradeAppRequired` 与 `compatibilityReason`，据此控制安装及更新。旧脚本、旧 ZIP 与 `schemaVersion: 1` 自定义源可继续读取。使用新 API 时在头部、包清单和目录同步实际最低版本。

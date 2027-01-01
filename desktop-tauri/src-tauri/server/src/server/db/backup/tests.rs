@@ -276,6 +276,25 @@ fn sql_export_preserves_blob_null_quotes_and_trigger_semantics() {
 }
 
 #[test]
+fn sql_export_normalizes_utf8_blob_values_only_in_the_kv_table() {
+    let source = Connection::open_in_memory().unwrap();
+    source.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE opaque(value BLOB);").unwrap();
+    source.execute(
+        "INSERT INTO kv(key,value) VALUES ('utf8',?1), ('binary',?2)",
+        rusqlite::params![br#"{"ok":true}"#.to_vec(), vec![0xFFu8, 0x00]],
+    ).unwrap();
+    source.execute("INSERT INTO opaque(value) VALUES (?1)", [br#"{"ok":true}"#.to_vec()]).unwrap();
+
+    let mut sql = Vec::new();
+    dump_sql_into(&source, &[], &mut sql).unwrap();
+    let sql = String::from_utf8(sql).unwrap();
+    assert!(sql.contains("('utf8', '{\"ok\":true}')"), "kv UTF-8 BLOB was not exported as text: {sql}");
+    assert!(sql.contains("('binary', X'FF00')"), "non-UTF8 kv BLOB lost its binary form: {sql}");
+    assert!(sql.contains("(X'7B226F6B223A747275657D')"), "non-kv BLOB should retain generic binary encoding: {sql}");
+}
+
+
+#[test]
 fn invalid_export_password_does_not_overwrite_an_existing_file() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path(), "db.sqlite");

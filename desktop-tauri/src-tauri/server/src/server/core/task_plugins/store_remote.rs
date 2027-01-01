@@ -277,6 +277,8 @@ fn push_task_store_item(
         "stars": item["stars"].as_u64().unwrap_or(0),
         "repository": item["repository"],
         "homepage": item["homepage"],
+        "funding": third_party::funding::parse_funding_value(item.get("funding")),
+        "fundingHidden": item.get("fundingHidden").and_then(Value::as_bool).unwrap_or(false),
         "page": item["page"],
         "notes": item["notes"],
         "publishedAt": item["publishedAt"],
@@ -898,6 +900,8 @@ export async function onSchedule() { return { message: "ok" }; }
                 "description": "demo",
                 "category": "scheduled_task",
                 "version": "2.0.0",
+                "funding": ["https://github.com/sponsors/demo"],
+                "fundingHidden": true,
                 "minAppVersion": "99.0.0",
                 "error": false,
                 "platforms": [{ "target": "task-script", "url": "https://example.com/task.zip", "size": 100 }]
@@ -907,6 +911,8 @@ export async function onSchedule() { return { message: "ok" }; }
         assert_eq!(store.len(), 1);
         assert_eq!(store[0]["hostCompatible"], false);
         assert_eq!(store[0]["upgradeAppRequired"], true);
+        assert_eq!(store[0]["funding"][0]["url"], "https://github.com/sponsors/demo");
+        assert_eq!(store[0]["fundingHidden"], true);
         assert_eq!(store[0]["updatable"], false);
         assert!(updates.is_empty());
     }

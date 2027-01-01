@@ -45,6 +45,7 @@
 
 - Set `"provider_category": "web"` for web-session / cookie-based providers (omit or `"agent"` for Agent CLI / IDE providers).
 - `id` must be lowercase alphanumeric + hyphens (`^[a-z0-9][a-z0-9-]*$`, ≤ 64 chars).
+- `funding` (optional from host `3.8.0`): one URL, an object with `url` and optional `label`, or an array of up to 3 links. Only GitHub Sponsors, Afdian, Ko-fi, Buy Me a Coffee, Open Collective, Patreon, Liberapay, and Polar URLs are accepted. The hosted server management panel displays valid links in the provider details dialog.
 
 ### `wasm.json`
 
@@ -173,6 +174,12 @@ cargo build --release --target wasm32-unknown-unknown
 Rename `target/wasm32-unknown-unknown/release/<crate>.wasm` to match `pack.json.entry["wasm32-unknown-unknown"]`, zip it together with `pack.json`, `wasm.json`, and `assets/` at ZIP root as `{id}-{version}-wasm32-unknown-unknown.zip`, and test via Agent2API **Plugins → More actions → Install from file**.
 
 ## 7. Protocol Change Log
+
+### `3.8.0` — Funding Links and Login Prompt Enhancements
+
+- **What changed**: Provider packs may declare optional allowlisted `funding` links. Login form prompts accept an optional `description` field, also read as `hint`. SMS login methods may declare up to 8 static non-secret prompts, excluding dynamic prompts, files, and reserved SMS field names. The server validates values at login start and passes non-empty values as `params.inputs` to `login.sms.send` and `login.sms.verify`. Optional, non-secret text inputs can be cleared or restored to their declared defaults in the hosted management panel.
+- **Effective from**: Agent2API server `3.8.0`, built-in plugin-builder Skill `1.0.18`.
+- **Compatibility and migration**: Existing plugins are compatible without changes. Older hosts ignore `funding` and prompt `description`. Older hosts reject SMS methods with `prompts`, so plugins using SMS extras must declare `min_app_version: 3.8.0` and require the upgraded host.
 
 ### Upstream 3.7.7 compatibility preflight and provider error declarations
 

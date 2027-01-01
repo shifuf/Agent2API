@@ -180,10 +180,13 @@ pub async fn responses_endpoint(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
-    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-    let streaming = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let model = parsed.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
-    super::stream_wait::response(responses_inner(state, headers, key_scope, key_identity, key_source, client_ip, body), streaming, WireProtocol::Responses, model).await
+    // Only HTTP may commit an early SSE response. WebSocket turns bind their own cancel handle.
+    super::stream_wait::http_response(
+        headers,
+        body,
+        WireProtocol::Responses,
+        |headers, body| responses_inner(state, headers, key_scope, key_identity, key_source, client_ip, body),
+    ).await
 }
 
 async fn responses_inner(
@@ -466,7 +469,11 @@ async fn responses_endpoint_inner(
                 if let Some(seconds) = error.retry_after_secs {
                     mapped = mapped.with_retry_after_seconds(seconds);
                 }
-                mapped.payload_response()
+                let response = mapped.payload_response();
+                if stream && cancel_handle.is_none() {
+                    return super::queued_sse::with_gateway_error(response, error, WireProtocol::Responses);
+                }
+                response
             });
             // 记账已完成（含手动终止的 408）：解除兜底并注销令牌
             guard.complete();
@@ -479,7 +486,7 @@ async fn responses_endpoint_inner(
 
 /// POST /v1/messages
 pub async fn messages_endpoint(
-    state: State<ServerState>,
+    State(state): State<ServerState>,
     headers: HeaderMap,
     key_scope: Option<Extension<KeyScope>>,
     key_identity: Option<Extension<crate::server::request_stats::ApiKeyIdentity>>,
@@ -487,12 +494,11 @@ pub async fn messages_endpoint(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
-    let streaming = serde_json::from_slice::<Value>(&body).ok().and_then(|body| body.get("stream").and_then(Value::as_bool)).unwrap_or(false);
-    super::stream_wait::response(messages_inner(state, headers, key_scope, key_identity, key_source, client_ip, body), streaming, WireProtocol::Anthropic, String::new()).await
+    messages_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, false).await
 }
 
 async fn messages_inner(
-    State(state): State<ServerState>,
+    state: ServerState,
     headers: HeaderMap,
     // R9：同 responses_endpoint（`Option` + 取不到 = 不限制）
     key_scope: Option<Extension<KeyScope>>,
@@ -500,8 +506,14 @@ async fn messages_inner(
     key_source: Option<Extension<Arc<crate::server::config::model_key_source::Source>>>,
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
+    desktop_mode: bool,
 ) -> Response {
-    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, false).await
+    super::stream_wait::http_response(
+        headers,
+        body,
+        WireProtocol::Anthropic,
+        |headers, body| messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, desktop_mode),
+    ).await
 }
 
 /// POST /claude-desktop/v1/messages —— Claude Desktop 3P 专用入口：
@@ -516,7 +528,7 @@ pub(crate) async fn claude_desktop_messages_endpoint(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
-    messages_endpoint_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, true).await
+    messages_inner(state, headers, key_scope, key_identity, key_source, client_ip, body, true).await
 }
 
 async fn messages_endpoint_inner(
@@ -589,7 +601,7 @@ async fn messages_endpoint_inner(
         Err(message) => {
             let error = GatewayError::bad_request(message);
             record_early_failure(&state, started_at, &pipeline::model_field_text(&raw), "", "anthropic", &source, &error);
-            return anthropic_error_response(&error);
+            return anthropic_error_response(&error, stream);
         }
     };
     // 第三参是这把 Key 的可用模型白名单（None = 不限制），与另两条入口同源。
@@ -600,7 +612,7 @@ async fn messages_endpoint_inner(
         Ok(model) => model,
         Err(error) => {
             record_early_failure(&state, started_at, &pipeline::model_field_text(&raw), &client_reasoning, "anthropic", &source, &error);
-            return anthropic_error_response(&error);
+            return anthropic_error_response(&error, stream);
         }
     };
     let user_agent = pipeline::user_agent_of(&headers);
@@ -787,7 +799,7 @@ async fn messages_endpoint_inner(
             logging::console_line("[Model]", &format!("❌ {message}"));
             let response = error_response(context, &error, |status, error| {
                 if let Some(response) = native_response::error_response(WireProtocol::Anthropic, status, error) { return response; }
-                anthropic_error_response_with_status(status, error)
+                anthropic_error_response(error, stream)
             });
             // 记账已完成（含手动终止的 408）：解除兜底并注销令牌
             guard.complete();
@@ -830,11 +842,8 @@ pub(super) async fn collect_stream(
 }
 
 /// Anthropic 形态的错误响应（`{type:"error", error:{type, message}}`）
-fn anthropic_error_response(error: &GatewayError) -> Response {
-    anthropic_error_response_with_status(error.http_status().as_u16(), error)
-}
-
-fn anthropic_error_response_with_status(status: u16, error: &GatewayError) -> Response {
+fn anthropic_error_response(error: &GatewayError, stream: bool) -> Response {
+    let status = error.http_status().as_u16();
     let kind = anthropic::error_kind_for_status(status);
     let mut detail = serde_json::Map::new();
     detail.insert("type".to_string(), json!(kind));
@@ -857,6 +866,9 @@ fn anthropic_error_response_with_status(status: u16, error: &GatewayError) -> Re
         if let Ok(value) = axum::http::HeaderValue::from_str(&seconds.to_string()) {
             response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
         }
+    }
+    if stream {
+        return super::queued_sse::with_gateway_error(response, error, WireProtocol::Anthropic);
     }
     response
 }

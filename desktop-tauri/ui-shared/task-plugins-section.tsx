@@ -40,6 +40,7 @@ import {
   useMediaQuery,
 } from '@ui'
 import { readFileAsDataUrl } from './file-read'
+import { PluginFundingStrip, resolvePluginFunding } from './plugins-details'
 import {
   PLUGIN_GRID_CLASS,
   PluginInstallButton,
@@ -834,6 +835,11 @@ export function TaskPluginsSection({
                   status: inspecting.statusFields.length,
                 })}
               </div>
+              <PluginFundingStrip
+                funding={resolvePluginFunding(inspectingStore?.funding, null, inspectingStore?.fundingHidden)}
+                onOpenExternal={onOpenExternal}
+                t={t}
+              />
             </DialogBody>
           ) : null}
           <DialogFooter>
@@ -930,6 +936,11 @@ export function TaskPluginsSection({
                   </div>
                 </div>
               ) : null}
+              <PluginFundingStrip
+                funding={resolvePluginFunding(storeInspect.funding, null, storeInspect.fundingHidden)}
+                onOpenExternal={onOpenExternal}
+                t={t}
+              />
             </DialogBody>
           ) : null}
           <DialogFooter>

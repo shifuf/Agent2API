@@ -69,7 +69,7 @@ pub fn models_response_with_provider(
         }
         for model in models {
             let id = model_id(&model);
-            if key_scope::allows_model(scope, &id) && claimed.insert(id.to_lowercase()) {
+            if key_scope::allows_catalog_model(scope, &provider, &id) && claimed.insert(id.to_lowercase()) {
                 out.push((provider.clone(), list_item(&model, &provider)));
             }
         }

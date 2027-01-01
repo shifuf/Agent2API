@@ -132,7 +132,7 @@ fn provider_prefixed_items(
             return;
         }
         let prefixed_id = format!("{prefix}/{raw_id}");
-        if !key_scope::allows_model(scope, &prefixed_id) && !key_scope::allows_model(scope, &raw_id) {
+        if !key_scope::allows_catalog_model(scope, provider, &prefixed_id) {
             return;
         }
         if !claimed.insert(prefixed_id.to_lowercase()) {
@@ -269,6 +269,12 @@ pub fn advertised_manifest_contains(store: &AccountStore, model: &str) -> bool {
     }
     // 兼容英文提供商标识前缀（例如 `raccoon/xxx` 对应目录里广告的 `小浣熊/xxx`）
     if let Some((target_provider, inner_model)) = split_provider_prefixed_model(model) {
+        let is_group = crate::server::config::routing_profiles()
+            .group_for_exact_model(model)
+            .is_some();
+        if is_group || !super::advertised_directed_model(&target_provider, &inner_model) {
+            return false;
+        }
         let label = super::super::label_of(&target_provider);
         let canonical = format!("{}/{inner_model}", label.trim());
         if snapshot.models.iter().any(|id| id.eq_ignore_ascii_case(&canonical)) {
@@ -322,7 +328,8 @@ fn collect_models_with_providers(
         for (provider, manifest) in &active {
             for (_, item) in public_builtin_items(&[(provider.clone(), manifest.clone())]) {
                 let id = model_id(&item);
-                if !id.is_empty() && key_scope::allows_model(scope, &id) && is_chat_catalog_item(&item) {
+                if !id.is_empty() && key_scope::allows_model(scope, &id) && is_chat_catalog_item(&item)
+                {
                     push_bare_owner(&mut bare_owners, &id, provider);
                 }
             }
@@ -338,7 +345,8 @@ fn collect_models_with_providers(
             for model in models {
                 let item = crate::server::core::models::list_item(&model, &provider);
                 let id = model_id(&item);
-                if !id.is_empty() && key_scope::allows_model(scope, &id) && is_chat_catalog_item(&item) {
+                if !id.is_empty() && key_scope::allows_model(scope, &id) && is_chat_catalog_item(&item)
+                {
                     push_bare_owner(&mut bare_owners, &id, &provider);
                 }
             }

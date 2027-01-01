@@ -172,6 +172,7 @@
   "支付宝": "Alipay",
   "支付宝收款码": "Alipay payment QR code",
   "支持作者": "Support the author",
+  "插件由社区作者维护，欢迎自愿支持开发": "This plugin is maintained by a community author. Voluntary support is welcome.",
   "收尾中": "Draining",
   "收起更新日志": "Hide changelog",
   "数据升级失败：{error}（旧数据仍在原处，下次启动会自动重试）": "Data migration failed: {error} (the old data is still in place; it will be retried automatically on the next launch)",

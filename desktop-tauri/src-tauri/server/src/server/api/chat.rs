@@ -76,14 +76,11 @@ pub async fn chat_completions(
     client_ip: Option<Extension<crate::server::request_stats::RequestClientIp>>,
     body: Bytes,
 ) -> Response {
-    let parsed = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-    let streaming = parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let model = parsed.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
-    super::stream_wait::response(
-        Box::pin(chat_completions_inner(state, headers, key_scope, key_identity, key_source, client_ip, body)),
-        streaming,
+    super::stream_wait::http_response(
+        headers,
+        body,
         crate::server::core::protocol::native::WireProtocol::Chat,
-        model,
+        |headers, body| chat_completions_inner(state, headers, key_scope, key_identity, key_source, client_ip, body),
     ).await
 }
 
@@ -403,6 +400,10 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
     let body = crate::server::core::providers::catalog::models_response(state.store(), scope.as_ref());
     // 异步刷新模型目录，不阻塞响应（对照 Node 的 `void refreshModelCatalog()`）
     spawn_catalog_refresh(&state);
+    models_for_client(&headers, body)
+}
+
+fn models_for_client(headers: &HeaderMap, body: Value) -> Response {
     // Anthropic 客户端（Claude Code / Claude Desktop）走同一路径，但它们
     // 只认 Anthropic 原生的列表形态（`type:"model"` + `display_name` +
     // 顶层 `has_more`/`first_id`/`last_id`），拿到 OpenAI 的
@@ -416,7 +417,36 @@ pub async fn list_models(State(state): State<ServerState>, headers: HeaderMap) -
     if headers.contains_key("anthropic-version") || headers.contains_key("x-api-key") {
         return json_response(anthropic_models_view(&body));
     }
+    // Explicit Anthropic headers take precedence over a Hermes user agent.
+    if crate::server::core::hermes_models::is_hermes_user_agent(headers) {
+        return raw_json(crate::server::core::hermes_models::hermes_models_view(&body));
+    }
     raw_json(body)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn hermes_models_respect_anthropic_headers_and_regular_clients() {
+    let catalog = json!({"object":"list", "data":[
+        {"id":"fixture", "name":"First"}, {"id":"fixture", "name":"Second"}
+    ]});
+    async fn read(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+    let mut headers = HeaderMap::new();
+    assert_eq!(read(models_for_client(&headers, catalog.clone())).await, catalog);
+    headers.insert("user-agent", "Hermes-Agent/1.2".parse().unwrap());
+    let hermes = read(models_for_client(&headers, catalog.clone())).await;
+    assert_eq!(hermes["object"], "list");
+    assert_eq!(hermes["data"], json!([catalog["data"][0]]));
+    for name in ["anthropic-version", "x-api-key"] {
+        let mut mixed = headers.clone();
+        mixed.insert(name, "fixture".parse().unwrap());
+        let view = read(models_for_client(&mixed, catalog.clone())).await;
+        assert_eq!(view, anthropic_models_view(&catalog));
+        assert_eq!(view["data"][1]["display_name"], "Second");
+    }
 }
 
 /// GET /claude-desktop/v1/models —— Claude Desktop 3P 专用模型发现入口。

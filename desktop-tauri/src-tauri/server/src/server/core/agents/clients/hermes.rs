@@ -14,7 +14,13 @@ use super::super::{
     files::{self, Change},
     validate, Model, Profile,
 };
-use super::{gemini, native_entry, native_id, remove, set};
+use super::{
+    gemini, native_entry, native_id, remove, set,
+};
+use super::hermes_models::{
+    collect_model_ids, collect_route_keys, normalize_route_model, provider_matches_route,
+    route_alias_ids,
+};
 
 const STANDALONE_CUSTOM_ID: &str = "custom";
 const CUSTOM_PROVIDER_PREFIX: &str = "custom:";
@@ -25,14 +31,6 @@ fn custom_selector(route: &str) -> String {
     } else {
         format!("{CUSTOM_PROVIDER_PREFIX}{route}")
     }
-}
-
-fn provider_matches_route(active_provider: &str, route: &str) -> bool {
-    let trimmed = active_provider.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    trimmed == route || trimmed.strip_prefix(CUSTOM_PROVIDER_PREFIX) == Some(route)
 }
 
 fn api_mode_of(protocol: &str) -> Option<&'static str> {
@@ -244,10 +242,12 @@ fn parse_provider_entry(
     key: &str,
     entry: &Value,
     env_text: &str,
+    root_value: &Value,
     model_section: &Value,
     active_provider: &str,
     active_model: &str,
     active_base_url: &str,
+    known_routes: &HashSet<String>,
 ) -> Option<Profile> {
     let fields = entry.as_object()?;
     let base_url = first_str(fields, &["base_url", "url", "api", "baseUrl"]);
@@ -268,16 +268,31 @@ fn parse_provider_entry(
         .or_else(|| fields.get("contextLength"))
         .and_then(Value::as_u64);
     profile.models = read_models(fields.get("models"), provider_context);
+    let native_model_ids = collect_model_ids(&profile.models, None);
+
+    for alias_id in route_alias_ids(root_value, key, active_provider, known_routes) {
+        if !profile.models.iter().any(|m| m.id == alias_id) {
+            profile.models.push(Model {
+                id: alias_id,
+                ..Default::default()
+            });
+        }
+    }
 
     let entry_model = first_str(fields, &["model", "default_model", "defaultModel"]);
-    let is_active = provider_matches_route(active_provider, key)
+    let matches_selector = provider_matches_route(active_provider, key);
+    let is_active = matches_selector
         || (active_provider == STANDALONE_CUSTOM_ID
             && !active_base_url.is_empty()
             && normalize_url(active_base_url) == normalize_url(base_url));
     if is_active && !active_model.is_empty() {
-        profile.model = active_model.to_string();
+        profile.model = if matches_selector {
+            normalize_route_model(active_model, key, &native_model_ids)
+        } else {
+            active_model.to_string()
+        };
     } else if !entry_model.is_empty() {
-        profile.model = entry_model.to_string();
+        profile.model = normalize_route_model(entry_model, key, &native_model_ids);
     } else if let Some(first) = profile.models.first() {
         profile.model = first.id.clone();
     }
@@ -309,6 +324,7 @@ pub fn read(path: &Path, value: &Value) -> Result<Vec<Profile>, String> {
     let model_section = value.get("model").cloned().unwrap_or(Value::Null);
     let (active_provider, active_model, active_base_url, active_api_mode, active_context) =
         read_model_section(value);
+    let known_routes = collect_route_keys(value);
 
     let mut profiles = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -319,10 +335,12 @@ pub fn read(path: &Path, value: &Value) -> Result<Vec<Profile>, String> {
                 key,
                 entry,
                 &env_text,
+                value,
                 &model_section,
                 &active_provider,
                 &active_model,
                 &active_base_url,
+                &known_routes,
             ) {
                 seen_keys.insert(key.clone());
                 profiles.push(profile);
@@ -341,10 +359,12 @@ pub fn read(path: &Path, value: &Value) -> Result<Vec<Profile>, String> {
                     key,
                     entry,
                     &env_text,
+                    value,
                     &model_section,
                     &active_provider,
                     &active_model,
                     &active_base_url,
+                    &known_routes,
                 ) {
                     seen_keys.insert(key.clone());
                     profiles.push(profile);
@@ -369,10 +389,12 @@ pub fn read(path: &Path, value: &Value) -> Result<Vec<Profile>, String> {
                     &key,
                     entry,
                     &env_text,
+                    value,
                     &model_section,
                     &active_provider,
                     &active_model,
                     &active_base_url,
+                    &known_routes,
                 ) {
                     seen_keys.insert(key);
                     profiles.push(profile);
@@ -468,6 +490,54 @@ fn default_context_of(profile: &Profile, default_model: &str) -> Option<u64> {
         .and_then(|model| model.context_window)
 }
 
+/// 在网关模式下将模型 ID 转换为 Hermes 无空格 `<safe_provider>/<model>`，
+/// 并去除已被带供应商条目覆盖的重复裸名（若用户显式将裸名设为默认模型则保留）。
+fn prepare_gateway_models(models: &[Model], default_model: &str) -> (Vec<Model>, String) {
+    let raw_default = default_model.trim();
+    let mut covered_bare = HashSet::new();
+    for model in models {
+        let orig_id = model.id.trim();
+        if let Some((_, inner_model)) =
+            crate::server::core::providers::catalog::split_provider_prefixed_model(orig_id)
+        {
+            covered_bare.insert(inner_model.to_lowercase());
+        }
+    }
+    let explicit_bare_default = !raw_default.is_empty()
+        && crate::server::core::providers::catalog::split_provider_prefixed_model(raw_default)
+            .is_none();
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(models.len());
+    for model in models {
+        let orig_id = model.id.trim();
+        if orig_id.is_empty() {
+            out.push(model.clone());
+            continue;
+        }
+        let is_prefixed =
+            crate::server::core::providers::catalog::split_provider_prefixed_model(orig_id)
+                .is_some();
+        if !is_prefixed {
+            let is_covered = covered_bare.contains(&orig_id.to_lowercase());
+            let is_default_bare = explicit_bare_default && orig_id.eq_ignore_ascii_case(raw_default);
+            if is_covered && !is_default_bare {
+                continue;
+            }
+        }
+        let mapped_id = crate::server::core::hermes_models::to_hermes_model_id(orig_id);
+        if !seen.insert(mapped_id.to_lowercase()) {
+            continue;
+        }
+        let mut next = model.clone();
+        next.id = mapped_id;
+        out.push(next);
+    }
+
+    let mapped_default = crate::server::core::hermes_models::to_hermes_model_id(raw_default);
+    (out, mapped_default)
+}
+
 fn apply_model_section(
     value: &mut Value,
     provider: &str,
@@ -513,18 +583,23 @@ pub fn write(
     if base.is_empty() {
         return Err("请填写 Hermes Agent 的接口基址".into());
     }
-    let default_model = default_model_of(profile);
-    let default_context = default_context_of(profile, &default_model);
+    let raw_default_model = default_model_of(profile);
+    let standalone_context = default_context_of(profile, &raw_default_model);
 
     // 若用户直接编辑导入的独立 model:（provider: custom）配置，则原地更新 model: 段
     if profile.native.source_id == STANDALONE_CUSTOM_ID {
+        let default_model = if profile.kind == "gateway" {
+            crate::server::core::hermes_models::to_hermes_model_id(&raw_default_model)
+        } else {
+            raw_default_model
+        };
         apply_model_section(
             value,
             STANDALONE_CUSTOM_ID,
             &default_model,
             &base,
             api_mode,
-            default_context,
+            standalone_context,
         )?;
         let existing_env = value
             .pointer("/model/key_env")
@@ -570,6 +645,50 @@ pub fn write(
         .and_then(|providers| providers.get(route.as_str()));
     let mut entry = native_entry(existing, &profile.native.entry)?;
 
+    let (active_provider, _, _, _, _) = read_model_section(value);
+    let mut known_routes = collect_route_keys(value);
+    known_routes.insert(route.clone());
+    let alias_ids: HashSet<String> =
+        route_alias_ids(value, &route, &active_provider, &known_routes)
+            .into_iter()
+            .collect();
+    let existing_native_ids = collect_model_ids(&[], entry.get("models"));
+    let filtered_models: Vec<Model> = profile
+        .models
+        .iter()
+        .filter(|model| {
+            let id = model.id.trim();
+            !alias_ids.contains(id) || existing_native_ids.contains(id)
+        })
+        .cloned()
+        .collect();
+    let candidate_native_ids = collect_model_ids(&filtered_models, entry.get("models"));
+    let normalized_default =
+        normalize_route_model(&raw_default_model, &route, &candidate_native_ids);
+    let (filtered_models, default_model) = if profile.kind == "gateway" {
+        prepare_gateway_models(&filtered_models, &normalized_default)
+    } else {
+        (filtered_models, normalized_default.clone())
+    };
+    let default_context = default_context_of(profile, &normalized_default)
+        .or_else(|| default_context_of(profile, &raw_default_model))
+        .or_else(|| {
+            filtered_models
+                .iter()
+                .find(|model| model.id.trim() == default_model)
+                .and_then(|model| model.context_window)
+        })
+        .or_else(|| {
+            entry
+                .get("models")
+                .and_then(|models| models.get(&default_model))
+                .and_then(|meta| {
+                    meta.get("context_length")
+                        .or_else(|| meta.get("contextLength"))
+                        .and_then(Value::as_u64)
+                })
+        });
+
     let display = profile.name.trim();
     if !display.is_empty() && display != route {
         set(&mut entry, &["name"], json!(display))?;
@@ -585,8 +704,8 @@ pub fn write(
         set(&mut entry, &["model"], json!(&default_model))?;
         remove(&mut entry, &["default_model"]);
     }
-    if !profile.models.is_empty() {
-        let models = model_entries(&profile.models, entry.get("models"))?;
+    if !filtered_models.is_empty() {
+        let models = model_entries(&filtered_models, entry.get("models"))?;
         set(&mut entry, &["models"], models)?;
     }
     if let Some(ctx) = default_context {

@@ -157,7 +157,9 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
         if ctx.routing.sticky_faults() { error.routing_retry_same_account = true; }
         ctx.telemetry.note_error_policy(json!({ "reason": "本次请求只允许原账号，未更换指定对象" })); return false;
     }
-    if decision.skips_provider() {
+    if decision.web_tools_incompatible {
+        error_policy::exclude_web_tools_target(service, providers, keys, target, tried, ctx.pinned_account, &ctx.routing);
+    } else if decision.skips_provider() {
         error_policy::exclude_provider(service, providers, keys.request_model(), &target.provider, tried, ctx.pinned_account, &ctx.routing);
     }
     {
@@ -427,7 +429,10 @@ pub(super) fn record_parallel_failure(
             }
         }
     }
-    let exclude_provider = if decision.skips_provider() {
+    let exclude_provider = if decision.web_tools_incompatible {
+        error_policy::exclude_web_tools_target(service, providers, keys, target, &mut exclude_keys, ctx.pinned_account, &ctx.routing);
+        None
+    } else if decision.skips_provider() {
         error_policy::exclude_provider(
             service,
             providers,

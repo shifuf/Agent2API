@@ -10,12 +10,14 @@ use axum::response::Response;
 use futures::{Stream, StreamExt};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use std::sync::Arc;
 use crate::server::core::key_usage::KeyUsageLease;
-use crate::server::core::runtime_capacity::{self as capacity, AcquireError, Class, MemoryBudget, Ticket};
+use crate::server::core::runtime_capacity::{
+    self as capacity, AcquireError, Class, MemoryBudget, Ticket,
+};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
 use crate::server::ServerState;
+use std::sync::Arc;
 
 struct Admitted<S> {
     inner: S,
@@ -47,44 +49,34 @@ pub async fn admit_request_turn(
     let limits = capacity::limits();
     let estimated = body_bytes.max(64 * 1024);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(limits.queue_wait_seconds);
-    let ticket = match capacity::acquire_detailed(
-        Class::Request,
-        "",
-        caller,
-        estimated,
-        deadline,
-        cancel,
-    )
-    .await
-    {
-        Ok(ticket) => ticket,
-        Err(AcquireError::Cancelled) => {
-            return Err(GatewayError::with_status(499, "容量等待已取消"));
-        }
-        Err(AcquireError::Rejected(rejection)) => {
-            logging::log_with_level(
-                "[Server]",
-                &format!(
-                    "⚠️ 网关容量拦截 (503 gateway_busy): 路径={path} 调用方={caller} {}",
-                    rejection.describe(),
-                ),
-                "warn",
-            );
-            return Err(
-                GatewayError::with_status(503, rejection.message())
+    let ticket =
+        match capacity::acquire_detailed(Class::Request, "", caller, estimated, deadline, cancel)
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(AcquireError::Cancelled) => {
+                return Err(GatewayError::with_status(499, "容量等待已取消"));
+            }
+            Err(AcquireError::Rejected(rejection)) => {
+                logging::log_with_level(
+                    "[Server]",
+                    &format!(
+                        "⚠️ 网关容量拦截 (503 gateway_busy): 路径={path} 调用方={caller} {}",
+                        rejection.describe(),
+                    ),
+                    "warn",
+                );
+                return Err(GatewayError::with_status(503, rejection.message())
                     .with_code("gateway_busy")
                     .with_reason(rejection.reason.code())
-                    .with_retry_after_seconds(rejection.retry_after_seconds()),
-            );
-        }
-    };
+                    .with_retry_after_seconds(rejection.retry_after_seconds()));
+            }
+        };
     let memory = MemoryBudget::new();
     let reserved = body_bytes.saturating_mul(4);
     if reserved > 0 {
         if let Err(error) = memory.grow(reserved) {
-            return Err(
-                GatewayError::with_status(503, error.message).with_code("gateway_busy"),
-            );
+            return Err(GatewayError::with_status(503, error.message).with_code("gateway_busy"));
         }
     }
     Ok(TurnAdmission {
@@ -127,7 +119,13 @@ pub async fn admit(State(state): State<ServerState>, mut request: Request, next:
         Class::Request
     } else {
         match req_path {
-            "/v1/chat/completions" | "/v1/responses" | "/v1/messages" | "/claude-desktop/v1/messages" => Class::Request,
+            "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/claude-desktop/v1/messages"
+            | "/hermes/v1/chat/completions"
+            | "/hermes/v1/responses"
+            | "/hermes/v1/messages" => Class::Request,
             // count_tokens 与工具端点同样把请求体整包读进内存：一样占并发票、记内存
             // 预算，否则它们绕过全部容量治理（路径与 `gateway_router` 的登记对应）。
             // `/mcp/vision` 不在此列：它在进程内调用 `/v1/chat/completions`
@@ -135,6 +133,7 @@ pub async fn admit(State(state): State<ServerState>, mut request: Request, next:
             // 并发票（`对话并发` 设为 1 时会等到排队超时）。外层只挂请求体上限。
             "/v1/messages/count_tokens"
             | "/claude-desktop/v1/messages/count_tokens"
+            | "/hermes/v1/messages/count_tokens"
             | "/skill/web-search/search"
             | "/skill/web-search/fetch"
             | "/api/web-search/search"
@@ -144,8 +143,11 @@ pub async fn admit(State(state): State<ServerState>, mut request: Request, next:
             _ => return next.run(request).await,
         }
     };
-    let caller = request.extensions().get::<crate::server::request_stats::ApiKeyIdentity>()
-        .map(|identity| identity.filter_value()).unwrap_or_else(|| "unknown".into());
+    let caller = request
+        .extensions()
+        .get::<crate::server::request_stats::ApiKeyIdentity>()
+        .map(|identity| identity.filter_value())
+        .unwrap_or_else(|| "unknown".into());
     let path = request.uri().path().to_string();
     if state.panel_events_stop.is_cancelled() {
         let error = GatewayError::with_status(503, "网关正在关闭，请稍后重试")
@@ -158,45 +160,53 @@ pub async fn admit(State(state): State<ServerState>, mut request: Request, next:
     }
     let limits = capacity::limits();
     let cancel = state.panel_events_stop.child_token();
-    let bytes = request.body().size_hint().upper().and_then(|bytes| usize::try_from(bytes).ok()).unwrap_or(64 * 1024);
+    let bytes = request
+        .body()
+        .size_hint()
+        .upper()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(64 * 1024);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(limits.queue_wait_seconds);
-    let ticket = match capacity::acquire_detailed(class, "", &caller, bytes, deadline, &cancel).await {
-        Ok(ticket) => ticket,
-        Err(AcquireError::Cancelled) => {
-            let error = GatewayError::with_status(499, "容量等待已取消");
-            return if path.starts_with("/v1beta/") {
-                super::gemini::gemini_error_response(&error)
-            } else {
-                error.payload_response()
-            };
-        }
-        Err(AcquireError::Rejected(rejection)) => {
-            logging::log_with_level(
-                "[Server]",
-                &format!(
-                    "⚠️ 网关容量拦截 (503 gateway_busy): 路径={path} 调用方={caller} {}",
-                    rejection.describe(),
-                ),
-                "warn",
-            );
-            let error = GatewayError::with_status(503, rejection.message())
-                .with_code("gateway_busy")
-                .with_reason(rejection.reason.code())
-                .with_retry_after_seconds(rejection.retry_after_seconds());
-            return if path.starts_with("/v1beta/") {
-                super::gemini::gemini_error_response(&error)
-            } else {
-                error.payload_response()
-            };
-        }
-    };
+    let ticket =
+        match capacity::acquire_detailed(class, "", &caller, bytes, deadline, &cancel).await {
+            Ok(ticket) => ticket,
+            Err(AcquireError::Cancelled) => {
+                let error = GatewayError::with_status(499, "容量等待已取消");
+                return if path.starts_with("/v1beta/") {
+                    super::gemini::gemini_error_response(&error)
+                } else {
+                    error.payload_response()
+                };
+            }
+            Err(AcquireError::Rejected(rejection)) => {
+                logging::log_with_level(
+                    "[Server]",
+                    &format!(
+                        "⚠️ 网关容量拦截 (503 gateway_busy): 路径={path} 调用方={caller} {}",
+                        rejection.describe(),
+                    ),
+                    "warn",
+                );
+                let error = GatewayError::with_status(503, rejection.message())
+                    .with_code("gateway_busy")
+                    .with_reason(rejection.reason.code())
+                    .with_retry_after_seconds(rejection.retry_after_seconds());
+                return if path.starts_with("/v1beta/") {
+                    super::gemini::gemini_error_response(&error)
+                } else {
+                    error.payload_response()
+                };
+            }
+        };
     let memory = MemoryBudget::new();
     let budget = memory.clone();
     let original = std::mem::replace(request.body_mut(), Body::empty());
     let body = original.into_data_stream().map(move |chunk| {
         let chunk = chunk.map_err(std::io::Error::other)?;
         let reserved = chunk.len().saturating_mul(4);
-        budget.grow(reserved).map_err(|error| std::io::Error::other(error.message))?;
+        budget
+            .grow(reserved)
+            .map_err(|error| std::io::Error::other(error.message))?;
         Ok::<_, std::io::Error>(chunk)
     });
     *request.body_mut() = Body::from_stream(body);

@@ -306,6 +306,12 @@ my-demo-provider-0.1.0-wasm32-unknown-unknown.zip
 
 ## 六、协议变更记录
 
+### 2027-01（3.8.0）：赞助链接与登录表单提示字段
+
+- **变更内容**：`pack.json` 可选 `funding` 接受单条 URL、含 `url` 和可选 `label` 的对象，或最多 3 条数组。只允许 GitHub Sponsors、爱发电、Ko-fi、Buy Me a Coffee、Open Collective、Patreon、Liberapay 与 Polar 的 HTTPS 白名单路径。登录 prompt 新增 `description`（可用 `hint`），最多 500 字符。`login.sms.v1` 最多允许 8 项静态非敏感 prompts，服务端将经校验的非空输入传给 send 与 verify 操作。
+- **生效版本**：服务器 `3.8.0` 与内置 Skill `1.0.18`。
+- **兼容性与迁移**：已有插件可继续使用。旧服务器忽略赞助链接与说明文案，但会拒绝 SMS `prompts`。使用该字段前先升级服务器，并在插件中设 `min_app_version` 为 `3.8.0`。
+
 ### 3.7.7 最低主程序版本、兼容预检与错误声明
 
 上游从 `3.7.7` 起提供这些契约，本定制服务器从纳入该同步切片的构建起采用。提供商 `pack.json.protocol` 与 `wasm.json.abi` 沿用 `1`，新增字段可缺省。

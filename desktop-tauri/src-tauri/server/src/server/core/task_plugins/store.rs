@@ -90,6 +90,8 @@ fn plugin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPlugin> {
     } else {
         serde_json::from_str::<PackInstallSource>(&source_info_raw).ok()
     };
+    let stored_script_body: String = row.get(17)?;
+    let (script_body, funding) = super::types::restore_funding_from_script_body(&stored_script_body);
     Ok(TaskPlugin {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -100,6 +102,7 @@ fn plugin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPlugin> {
         signed: row.get::<_, i64>(5)? != 0,
         enabled: row.get::<_, i64>(6)? != 0,
         icon: row.get(7)?,
+        funding,
         default_cron: row.get(8)?,
         default_timezone: row.get(9)?,
         default_timeout: row.get(10)?,
@@ -112,7 +115,7 @@ fn plugin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskPlugin> {
         actions: serde_json::from_str::<Vec<TaskActionDef>>(&actions_json).unwrap_or_default(),
         status_fields: serde_json::from_str::<Vec<TaskStatusFieldDef>>(&status_json)
             .unwrap_or_default(),
-        script_body: row.get(17)?,
+        script_body,
         created_at: row.get(18)?,
         updated_at: row.get(19)?,
     })
@@ -195,6 +198,8 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
         .as_ref()
         .and_then(|info| serde_json::to_string(info).ok())
         .unwrap_or_default();
+    let stored_script_body =
+        super::types::persist_funding_in_script_body(&plugin.script_body, &plugin.funding);
 
     let db = database()?;
     db.with(|conn| {
@@ -235,7 +240,7 @@ pub fn upsert_plugin(plugin: TaskPlugin, preserve_permissions: bool) -> Result<T
                 fields_json,
                 actions_json,
                 status_json,
-                plugin.script_body,
+                stored_script_body,
                 plugin.created_at,
                 plugin.updated_at,
                 source_info_json,

@@ -174,16 +174,23 @@ fn build_conn(conn: &Connection, exported_at: i64) -> Result<Snapshot, String> {
     let mut stmt = conn
         .prepare("SELECT key, value FROM kv ORDER BY key")
         .map_err(|error| format!("读取配置失败: {error}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
+    let mut rows = stmt
+        .query([])
         .map_err(|error| format!("读取配置失败: {error}"))?;
-    for row in rows {
-        let (key, value) = row.map_err(|error| format!("读取配置失败: {error}"))?;
-        if is_synced_kv_key(&key) {
-            kv.insert(key, value);
+    while let Some(row) = rows.next().map_err(|error| format!("读取配置失败: {error}"))? {
+        let key: String = row.get(0).map_err(|error| format!("读取配置键失败: {error}"))?;
+        if !is_synced_kv_key(&key) {
+            continue;
         }
+        let value_ref = row
+            .get_ref(1)
+            .map_err(|error| format!("读取配置项 {key} 失败: {error}"))?;
+        let Some(value) = crate::server::db::decode_kv_value_ref(value_ref)
+            .map_err(|error| format!("读取配置项 {key} 失败: {error}"))?
+        else {
+            continue;
+        };
+        kv.insert(key, value);
     }
 
     Ok(Snapshot {
@@ -566,6 +573,30 @@ mod tests {
         assert!(!is_synced_kv_key("panelOauth"));
         assert!(!is_synced_kv_key("panelOauthExternal"));
         assert!(!is_synced_kv_key("backgroundTaskState"));
+    }
+
+    #[test]
+    fn build_snapshot_decodes_utf8_blob_kv_and_rejects_binary_synced_value() {
+        let (db, _guard) = crate::server::db::test_temp::TempDb::open("cloud-sync-kv-blob");
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv(key,value) VALUES ('promptMode',?1)",
+                [br#"{"mode":"custom"}"#.to_vec()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO kv(key,value) VALUES ('logDir',?1)",
+                [vec![0xFFu8]],
+            ).unwrap();
+        }).unwrap();
+        let snapshot = db.with(|conn| build_conn(conn, 10)).unwrap().unwrap();
+        assert_eq!(snapshot.kv.get("promptMode").map(String::as_str), Some(r#"{"mode":"custom"}"#));
+        assert!(!snapshot.kv.contains_key("logDir"));
+
+        db.with(|conn| {
+            conn.execute("DELETE FROM kv WHERE key='promptMode'", []).unwrap();
+            conn.execute("INSERT INTO kv(key,value) VALUES ('promptMode',?1)", [vec![0xFFu8]]).unwrap();
+        }).unwrap();
+        assert!(db.with(|conn| build_conn(conn, 11)).unwrap().is_err());
     }
 
     #[test]

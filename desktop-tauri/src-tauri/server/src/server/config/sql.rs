@@ -81,26 +81,47 @@ pub(crate) const KEY_CONFIG_MIGRATED: &str = "configMigrated";
 /// 于是某次写配置就可能把别人的状态删掉或覆盖（`db::schema` 模块头讲的
 /// 「两类键名绝不能相撞」就是这条约束的另一面）。
 pub(crate) fn read_conn(conn: &Connection) -> rusqlite::Result<Map<String, Value>> {
+    read_conn_report(conn).map(|(raw, _)| raw)
+}
+
+/// Reads the config rows that can be decoded and returns non-reserved keys whose stored
+/// value has an unsupported SQLite type or invalid JSON.
+pub(crate) fn read_conn_report(
+    conn: &Connection,
+) -> rusqlite::Result<(Map<String, Value>, Vec<String>)> {
     crate::server::core::panel_oauth::migrate_legacy_storage(conn)?;
     let mut statement = conn.prepare("SELECT key, value FROM kv")?;
-    let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-    })?;
+    let mut rows = statement.query([])?;
     let mut raw = Map::new();
-    for row in rows {
-        let (key, value) = row?;
+    let mut skipped_keys = Vec::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
         if schema::is_reserved(&key) {
             continue;
         }
-        // 值不是合法 JSON（手工改库、别的写入方用了别的编码）→ 跳过这一项
-        // 而不是整份配置作废：跳过最坏是「这一项回落到默认值」，
-        // 整份作废会让用户看到的所有配置一起变回默认。
-        let Some(value) = value else { continue };
-        if let Ok(parsed) = serde_json::from_str::<Value>(&value) {
-            raw.insert(key, parsed);
+        let value_ref = match row.get_ref(1) {
+            Ok(value_ref) => value_ref,
+            Err(_) => {
+                skipped_keys.push(key);
+                continue;
+            }
+        };
+        let text = match crate::server::db::decode_kv_value_ref(value_ref) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(_) => {
+                skipped_keys.push(key);
+                continue;
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(parsed) => {
+                raw.insert(key, parsed);
+            }
+            Err(_) => skipped_keys.push(key),
         }
     }
-    Ok(raw)
+    Ok((raw, skipped_keys))
 }
 
 /// 运行期整份写：**逐键 UPSERT + 删掉新配置里已经没有的键**，整批一个事务。
@@ -231,22 +252,40 @@ fn upsert(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// 库里该删掉的配置键：非保留、非受保护、且不在新配置里。
+/// 库里该删掉的配置键：非保留、非受保护、值可读且不在新配置里。
+///
+/// 配置读取会跳过坏 JSON、NULL 和不支持的 SQLite 值以保住其余设置。
+/// 整份写回时再次检查行值，避免把这些未能进入快照的值误判为用户删除。
+/// 若本次写入包含该键，前面的 UPSERT 会先修复它，随后仍遵循普通差集删除语义。
 fn stale_keys(conn: &Connection, raw: &Map<String, Value>) -> Result<Vec<String>, String> {
     let mut statement = conn
-        .prepare("SELECT key FROM kv")
+        .prepare("SELECT key, value FROM kv")
         .map_err(|error| format!("读取配置键清单失败: {error}"))?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
+    let mut rows = statement
+        .query([])
         .map_err(|error| format!("读取配置键清单失败: {error}"))?;
     let mut stale: Vec<String> = Vec::new();
-    for row in rows {
-        let key = row.map_err(|error| format!("读取配置键清单失败: {error}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("读取配置键清单失败: {error}"))?
+    {
+        let key: String = row
+            .get(0)
+            .map_err(|error| format!("读取配置键清单失败: {error}"))?;
         if !schema::is_reserved(&key)
             && !PROTECTED_CONFIG_KEYS.contains(&key.as_str())
             && !raw.contains_key(&key)
         {
-            stale.push(key);
+            let value = row
+                .get_ref(1)
+                .map_err(|error| format!("读取配置键 {key} 的值失败: {error}"))?;
+            let decodable_json = crate::server::db::decode_kv_value_ref(value)
+                .ok()
+                .flatten()
+                .is_some_and(|text| serde_json::from_str::<Value>(&text).is_ok());
+            if decodable_json {
+                stale.push(key);
+            }
         }
     }
     Ok(stale)
@@ -277,13 +316,23 @@ pub(crate) fn marker_present_conn(conn: &Connection, marker: &str) -> rusqlite::
 /// 旧文件、又拿着迁移前那份不全的 raw**。虽然实际时序上不可能（迁移与配置
 /// 初始化都在 `bootstrap` 的单线程路径上），但一次取锁就没有这个问题，
 /// 且少一次锁往返。
-pub(super) fn read_snapshot(db: &Db) -> Option<(Map<String, Value>, bool)> {
-    db.with(|conn| {
-        let raw = read_conn(conn).ok()?;
-        let migrated = marker_present_conn(conn, KEY_CONFIG_MIGRATED).unwrap_or(false);
-        Some((raw, migrated))
-    })
-    .flatten()
+pub(super) struct SnapshotRead {
+    pub raw: Map<String, Value>,
+    pub migrated: bool,
+    pub skipped_keys: Vec<String>,
+}
+
+pub(super) fn read_snapshot(db: &Db) -> Result<SnapshotRead, String> {
+    match db.with(|conn| {
+        let (raw, skipped_keys) = read_conn_report(conn)
+            .map_err(|error| format!("读取配置表失败: {error}"))?;
+        let migrated = marker_present_conn(conn, KEY_CONFIG_MIGRATED)
+            .map_err(|error| format!("读取配置迁移标记失败: {error}"))?;
+        Ok(SnapshotRead { raw, migrated, skipped_keys })
+    }) {
+        Some(result) => result,
+        None => Err("数据库连接不可用".into()),
+    }
 }
 
 /// 写一份配置；库不可用按失败上报，由上层决定降级行为。

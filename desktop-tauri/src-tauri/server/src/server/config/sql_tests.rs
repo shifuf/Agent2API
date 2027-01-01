@@ -188,3 +188,110 @@ fn write_key_and_remove_updates_api_keys_and_cleans_legacy_key_without_touching_
         .unwrap();
     assert_eq!(reserved_after, "\"keep\"");
 }
+
+#[test]
+fn read_conn_report_decodes_sqlite_values_and_reports_only_bad_config_rows() {
+    let conn = database();
+    // Normal schema requires TEXT NOT NULL. Use a nullable compatibility table here to
+    // verify defensive handling of databases created with older schemas.
+    conn.execute_batch(
+        "ALTER TABLE kv RENAME TO kv_not_null;
+         CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO kv SELECT key, value FROM kv_not_null;
+         DROP TABLE kv_not_null;",
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO kv(key,value) VALUES ('text-setting','true'), ('null-setting',NULL), ('integer-setting',7), ('real-setting',1.5);",
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('utf8-blob-setting',?1)",
+        [br#"{"enabled":true}"#.to_vec()],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('invalid-blob-setting',?1)",
+        [vec![0xFFu8, 0xFE]],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('panelAdmin',?1)",
+        [vec![0xFFu8, 0xFE]],
+    ).unwrap();
+
+    let (raw, skipped) = read_conn_report(&conn).unwrap();
+
+    assert_eq!(raw.get("text-setting"), Some(&json!(true)));
+    assert_eq!(raw.get("integer-setting"), Some(&json!(7)));
+    assert_eq!(raw.get("real-setting"), Some(&json!(1.5)));
+    assert_eq!(raw.get("utf8-blob-setting"), Some(&json!({"enabled": true})));
+    assert!(!raw.contains_key("null-setting"));
+    assert_eq!(skipped, vec!["invalid-blob-setting"]);
+}
+
+#[test]
+fn full_write_preserves_skipped_malformed_values_while_applying_other_changes() {
+    let conn = database();
+    conn.execute_batch(
+        "INSERT INTO kv(key,value) VALUES ('valid-setting','1'), ('removed-setting','true'), ('broken-json','{invalid');",
+    )
+    .unwrap();
+    let invalid_blob = vec![0xFFu8, 0xFE, 0x00];
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('invalid-blob',?1)",
+        [invalid_blob.clone()],
+    )
+    .unwrap();
+
+    let (mut raw, skipped) = read_conn_report(&conn).unwrap();
+    assert_eq!(skipped, vec!["broken-json", "invalid-blob"]);
+    raw.remove("removed-setting");
+    raw.insert("valid-setting".into(), json!(2));
+    raw.insert("new-setting".into(), json!("saved"));
+
+    let deleted = write_conn(&conn, &raw).unwrap();
+
+    assert_eq!(deleted, vec!["removed-setting"]);
+    let valid: String = conn
+        .query_row("SELECT value FROM kv WHERE key='valid-setting'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(valid, "2");
+    let new_value: String = conn
+        .query_row("SELECT value FROM kv WHERE key='new-setting'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(new_value, r#""saved""#);
+
+    let broken_json: String = conn
+        .query_row("SELECT value FROM kv WHERE key='broken-json'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(broken_json, "{invalid");
+    let blob_type: String = conn
+        .query_row("SELECT typeof(value) FROM kv WHERE key='invalid-blob'", [], |row| row.get(0))
+        .unwrap();
+    let blob: Vec<u8> = conn
+        .query_row("SELECT value FROM kv WHERE key='invalid-blob'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blob_type, "blob");
+    assert_eq!(blob, invalid_blob);
+    assert!(!read_conn(&conn).unwrap().contains_key("removed-setting"));
+}
+
+#[test]
+fn healing_utf8_blob_storage_is_idempotent_and_preserves_non_utf8_blob() {
+    let conn = database();
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('utf8-blob',?1)",
+        [br#"{"ok":true}"#.to_vec()],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO kv(key,value) VALUES ('binary-blob',?1)",
+        [vec![0xFFu8, 0x00]],
+    ).unwrap();
+
+    assert_eq!(crate::server::db::heal_kv_utf8_blobs(&conn).unwrap(), 1);
+    assert_eq!(crate::server::db::heal_kv_utf8_blobs(&conn).unwrap(), 0);
+    let utf8_type: String = conn.query_row("SELECT typeof(value) FROM kv WHERE key='utf8-blob'", [], |row| row.get(0)).unwrap();
+    let binary_type: String = conn.query_row("SELECT typeof(value) FROM kv WHERE key='binary-blob'", [], |row| row.get(0)).unwrap();
+    let binary: Vec<u8> = conn.query_row("SELECT value FROM kv WHERE key='binary-blob'", [], |row| row.get(0)).unwrap();
+    assert_eq!(utf8_type, "text");
+    assert_eq!(binary_type, "blob");
+    assert_eq!(binary, vec![0xFFu8, 0x00]);
+}

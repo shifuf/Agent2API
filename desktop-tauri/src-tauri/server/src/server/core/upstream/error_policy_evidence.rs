@@ -327,6 +327,29 @@ mod tests {
     }
 
     #[test]
+    fn web_tools_unsupported_switches_without_cooldown_and_bad_request_still_stops() {
+        use crate::server::config::error_policy::{CooldownMode, ErrorAction};
+        let snapshot = ErrorPolicySnapshot::default();
+        for code in ["web_tools_budget_exceeded", "web_tools_unsupported"] {
+            let class = UpstreamErrorClass::Fatal { status: 400, message: code.into(), upstream_code: None };
+            let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(), "plugin", "model",
+                &class, 400, &json!({ "code": code }), true, false);
+            assert!(decision.web_tools_incompatible);
+            assert!(!decision.hard_stop);
+            assert!(decision.switches());
+            assert_eq!(decision.action, ErrorAction::SwitchProvider);
+            assert_eq!(decision.rule.cooldown, CooldownMode::None);
+            assert!(!decision.cooldown());
+        }
+        let invalid = UpstreamErrorClass::Fatal { status: 400, message: "bad shape".into(), upstream_code: None };
+        let decision = decide_with_declared(&snapshot, &DeclaredErrorPolicy::default(), "plugin", "model",
+            &invalid, 400, &json!({ "code": "web_tools_invalid_request" }), true, false);
+        assert!(decision.hard_stop);
+        assert!(!decision.web_tools_incompatible);
+        assert!(!decision.switches());
+    }
+
+    #[test]
     fn nested_402_in_429_is_classified_as_account_balance() {
         let snapshot = ErrorPolicySnapshot::default();
         let class = UpstreamErrorClass::QuotaLimited {

@@ -119,6 +119,8 @@ fn push_collector_store_item(
         "stars": item["stars"].as_u64().unwrap_or(0),
         "repository": item["repository"],
         "homepage": item["homepage"],
+        "funding": third_party::funding::parse_funding_value(item.get("funding")),
+        "fundingHidden": item.get("fundingHidden").and_then(Value::as_bool).unwrap_or(false),
         "page": item["page"],
         "notes": item["notes"],
         "publishedAt": item["publishedAt"],
@@ -614,6 +616,7 @@ mod tests {
             entry: "demo.wasm".into(),
             icons: None,
             homepage: None,
+            funding: Vec::new(),
             path_hint: String::new(),
             path_note: String::new(),
             default_enabled: true,
@@ -640,6 +643,8 @@ mod tests {
                 "description": "demo",
                 "category": "local_collector",
                 "version": "2.0.0",
+                "funding": ["https://github.com/sponsors/demo"],
+                "fundingHidden": true,
                 "protocol": 1,
                 "abi": 1,
                 "requires": ["collector.fs.v1", "collector.future.v1"],
@@ -656,6 +661,8 @@ mod tests {
         assert_eq!(store.len(), 1);
         assert_eq!(store[0]["hostCompatible"], false);
         assert_eq!(store[0]["upgradeAppRequired"], true);
+        assert_eq!(store[0]["funding"][0]["url"], "https://github.com/sponsors/demo");
+        assert_eq!(store[0]["fundingHidden"], true);
         assert_eq!(store[0]["updatable"], false);
         assert!(updates.is_empty());
     }
@@ -682,5 +689,19 @@ mod tests {
         assert_eq!(store[0]["upgradeAppRequired"], true);
         assert_eq!(store[0]["updatable"], false);
         assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn legacy_collector_registry_entry_defaults_funding_to_empty() {
+        let legacy = json!({
+            "id": "demo-col", "collectorId": "demo", "name": "Demo",
+            "description": "", "version": "1.0.0", "entry": "demo.wasm",
+            "icons": null, "homepage": null, "pathHint": "", "pathNote": "",
+            "defaultEnabled": true, "enabled": true, "signed": true, "verified": false,
+            "source": "official", "sha256": "", "installedAt": 0,
+            "requires": [], "allowedRoots": [], "memoryMib": 128
+        });
+        let parsed: InstalledCollectorPack = serde_json::from_value(legacy).expect("legacy registry row");
+        assert!(parsed.funding.is_empty());
     }
 }

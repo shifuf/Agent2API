@@ -62,7 +62,8 @@ function describeSmsError(cause: unknown, t: Props['t'], depth = 0): string {
 }
 
 export function SmsLoginInteraction({
-  flow, interaction, request, refresh, onBusy, openExternal, onStart, starting, startDisabled, remark, onRemarkChange, t,
+  flow, interaction, request, refresh, onBusy, openExternal, onStart, starting, startDisabled, remark, onRemarkChange,
+  t,
 }: Props) {
   const { sms } = interaction
   const { config } = sms
@@ -161,7 +162,8 @@ export function SmsLoginInteraction({
     try {
       await current.current.request('POST', '/api/session/login/interaction', {
         state: flow, interaction: interaction.id, action,
-        inputs: action === 'send' ? { phone, countryCode: country } : action === 'verify' ? { code, name: onRemarkChange ? (remark ?? '') : name } : {},
+        inputs: action === 'send' ? { phone, countryCode: country }
+          : action === 'verify' ? { code, name: onRemarkChange ? (remark ?? '') : name } : {},
         captcha: submittedCaptcha,
       })
       if (live()) { setCode(''); setCaptcha(null); setCaptchaGeneration(value => value + 1) }

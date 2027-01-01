@@ -733,9 +733,9 @@ export function DynamicProviderBlock({
       settings.setPane(settingsCheck.pane)
       throw new Error(settingsCheck.error)
     }
-    if (!controllerRef.current) throw new Error(t('共享登录桥不可用，请重新打开面板'))
     if (shared().wbWebLogin?.isActive?.()) throw new Error(loginView.hint || t('此提供商已有登录任务，请先完成或取消。'))
     setError('')
+    if (!controllerRef.current) throw new Error(t('共享登录桥不可用，请重新打开面板'))
     await (controllerRef.current.start() as unknown as Promise<unknown>)
     return false
   }

@@ -183,6 +183,12 @@ export async function onSchedule(ctx) {
 
 ## 6. Protocol & Distribution Changelog
 
+### `3.8.0`: Optional Allowlisted Creator Funding Links
+
+- **What changed**: Task plugins may declare up to 3 allowlisted `funding` links in `pack.json` or the task header. Valid links appear only in the hosted server management panel's task-plugin details dialog.
+- **Effective from**: Agent2API server `3.8.0`, built-in plugin-builder Skill `1.0.18`.
+- **Compatibility and migration**: Existing scripts and ZIP packages need no changes. Older hosts ignore `funding`.
+
 ### Upstream 3.7.7 minimum host version and catalog preflight
 
 Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Task script headers and ZIP `pack.json` accept optional `minAppVersion` / `min_app_version`, such as `"3.7.7"`. Import and installation validate both declarations against the running host version. Catalogs expose host compatibility and upgrade reasons, and exclude incompatible releases from install and update actions. Existing single-file scripts, ZIP packages and `schemaVersion: 1` sources remain readable. When using new host APIs, mirror the actual minimum version in the script header, package manifest and catalog entry.

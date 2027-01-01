@@ -49,3 +49,23 @@ test('managed and interactive metadata must be booleans and apply only to OAuth 
   assert.throws(() => metadata.parseMethods({ methods: [{ ...method, managedLogin: 'true' }] }, 'trae'))
   assert.throws(() => metadata.parseMethods({ methods: [{ ...method, type: 'api' }] }, 'trae'))
 })
+
+test('SMS metadata only allows optional non-secret static text prompts and preserves their values', () => {
+  const config = { phoneLabel: 'Phone', phonePlaceholder: 'Phone', countryCodes: [{ value: '86', label: '+86' }],
+    phoneMinLength: 11, phoneMaxLength: 11, codeMinLength: 4, codeMaxLength: 8,
+    resendAfterSeconds: 60, expiresAfterSeconds: 300 }
+  const prompt = { key: 'campaign', type: 'text', label: 'Campaign', optional: true, secret: false, options: [] }
+  const method = { methodIndex: 3, type: 'sms', label: 'SMS', sms: config, prompts: [prompt],
+    manualCallback: false, callbackInput: 'url', localOnly: false, embeddedOnly: false, browserMode: 'none' }
+  const parsed = metadata.parseMethods({ methods: [method] }).methods[0]
+  assert.deepEqual({ ...metadata.readInputs(parsed, { campaign: ' spring ' }) }, { campaign: 'spring' })
+  assert.deepEqual({ ...metadata.readInputs(parsed, {}) }, {})
+  for (const invalid of [
+    { ...prompt, optional: false }, { ...prompt, secret: true }, { ...prompt, default: 'x' },
+    { ...prompt, when: { key: 'other', op: 'eq', value: 'x' } },
+    { ...prompt, type: 'select', options: [{ value: 'x', label: 'X' }] },
+    { ...prompt, key: 'phone' },
+  ]) {
+    assert.throws(() => metadata.parseMethods({ methods: [{ ...method, prompts: [invalid] }] }))
+  }
+})

@@ -448,4 +448,36 @@ fn prepare_falls_back_for_unlisted_model_but_respects_known_non_emulated_model()
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn estimate_request_chars_matches_the_prepared_tool_prompt_and_budget() {
+    let request_body = sample_body();
+    let estimate = super::super::estimate_request_chars(&request_body).unwrap();
+    let profile = test_profile();
+    let prepared = request::prepare(&request_body, &profile).unwrap().unwrap();
+    let actual_chars = prepared.body["messages"][0]["content"].as_str().unwrap().chars().count();
+    assert_eq!(estimate.prompt_chars, Some(actual_chars));
+
+    let limit = profile_with_budget(actual_chars);
+    assert!(request::prepare(&request_body, &limit).is_ok());
+    let one_short = profile_with_budget(actual_chars - 1);
+    let error = request::prepare(&request_body, &one_short).err().unwrap();
+    assert_eq!(error.code.as_deref(), Some("web_tools_budget_exceeded"));
+}
+
+#[test]
+fn malformed_tool_shape_is_left_for_request_validation() {
+    let mut malformed = sample_body();
+    malformed["tools"][0]["type"] = json!("computer_use");
+    assert_eq!(super::super::estimate_request_chars(&malformed), None);
+    let error = request::prepare(&malformed, &test_profile()).err().unwrap();
+    assert_eq!(error.code.as_deref(), Some("web_tools_unsupported"));
+}
+
+fn profile_with_budget(max_prompt_chars: usize) -> Profile {
+    Profile::from_model(&json!({
+        "id": "web-model",
+        "toolEmulation": { "protocol": "tagged_json_v1", "maxPromptChars": max_prompt_chars }
+    })).unwrap()
+}
 }

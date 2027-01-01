@@ -13,6 +13,8 @@ pub struct RequestNeeds {
     #[serde(default)] pub tools: bool,
     #[serde(default)] pub images: bool,
     #[serde(default)] pub video: bool,
+    #[serde(default)] pub tool_chars: Option<usize>,
+    #[serde(default)] pub web_tool_prompt_chars: Option<usize>,
 }
 
 impl RequestNeeds {
@@ -31,6 +33,12 @@ impl RequestNeeds {
                     Some("video_url" | "input_video" | "video") => needs.video = true,
                     _ => {},
                 }
+            }
+        }
+        if needs.tools {
+            if let Some(chars) = crate::server::core::upstream::web_tools::estimate_request_chars(body) {
+                needs.tool_chars = (chars.tool_chars > 0).then_some(chars.tool_chars);
+                needs.web_tool_prompt_chars = chars.prompt_chars;
             }
         }
         needs
@@ -319,7 +327,25 @@ fn member_block_reason(
     if vision.is_some_and(|settings| settings.mode_for(&member.provider, &member.model).is_some()) {
         requirements.images = false;
     }
-    requirements.reason(item)
+    if let Some(reason) = requirements.reason(item) {
+        return Some(reason);
+    }
+    if requirements.tools {
+        let emulated = item.get("toolCallingMode").and_then(Value::as_str) == Some("emulated")
+            || (item.get("toolCallingMode").is_none() && crate::server::config::web_tools::enabled());
+        if emulated {
+            if let Some(profile) = crate::server::core::upstream::web_tools::Profile::from_model(item) {
+                let limit = profile.max_prompt_chars();
+                if let Some(chars) = requirements.tool_chars.filter(|&chars| chars > limit) {
+                    return Some(format!("工具声明约 {chars} 字符超出该成员网页工具预算 {limit}，已顺延"));
+                }
+                if let Some(chars) = requirements.web_tool_prompt_chars.filter(|&chars| chars > limit) {
+                    return Some(format!("网页工具请求约 {chars} 字符超出该成员预算 {limit}，已顺延"));
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn project_with_vision(group: &RoutingGroup, accounts: &[Value], needs: &RequestNeeds, scope: Option<&KeyScope>,
@@ -685,7 +711,7 @@ mod key_group_tests {
 
     #[test]
     fn unknown_capabilities_preserve_forwarding_but_explicit_denials_skip_members() {
-        let needs = RequestNeeds { tools: true, images: true, video: true };
+        let needs = RequestNeeds { tools: true, images: true, video: true, ..RequestNeeds::default() };
         assert_eq!(needs.reason(&json!({"id":"custom-unknown"})), None);
         for field in ["supportsToolCall", "supportsImages", "supportsVideo"] {
             let mut model = json!({"id":"explicit-denial"});
@@ -929,6 +955,30 @@ mod tests {
             ..follow
         };
         assert_eq!(order_member_accounts(&manual, &sorting), vec!["a1", "a2", "missing"]);
+    }
+
+    #[test]
+    fn web_tool_budget_blocks_emulated_member_only_at_strictly_greater_than_limit() {
+        let member = config::RoutingMember {
+            id: "m-web".into(), provider: "web-provider".into(), model: "web-model".into(), included: true,
+            frozen: false, accounts: vec!["a1".into()], excluded_accounts: Vec::new(), account_order_mode: None,
+            group: String::new(), account_scope: config::RoutingAccountScope::Selected, weight: 1,
+            effort: String::new(), levels: Vec::new(), fast: false,
+        };
+        let item = json!({ "id": "web-model", "supportsToolCall": true, "toolCallingMode": "emulated",
+            "toolEmulation": { "protocol": "tagged_json_v1", "maxPromptChars": 2048 } });
+        let mut exact = RequestNeeds::default();
+        exact.tools = true;
+        exact.tool_chars = Some(2048);
+        assert_eq!(member_block_reason(&member, Some(&item), true, true, &exact, None, None), None);
+
+        let mut over = exact.clone();
+        over.web_tool_prompt_chars = Some(2049);
+        let reason = member_block_reason(&member, Some(&item), true, true, &over, None, None).unwrap();
+        assert!(reason.contains("2049") && reason.contains("2048"));
+
+        let native = json!({ "id": "native-model", "supportsToolCall": true });
+        assert_eq!(member_block_reason(&member, Some(&native), true, true, &over, None, None), None);
     }
 
     #[test]

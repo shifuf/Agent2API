@@ -50,6 +50,7 @@ pub fn agent_cards_json(
                 "source": pack.source,
                 "sourceInfo": pack.effective_source(),
                 "homepage": pack.homepage,
+                "funding": pack.funding,
                 "iconUrl": icon_url,
                 "pathHint": pack.path_hint,
                 "pathNote": pack.path_note,

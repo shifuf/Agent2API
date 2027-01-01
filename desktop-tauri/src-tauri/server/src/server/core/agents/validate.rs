@@ -286,7 +286,9 @@ pub fn credential(profile: &Profile) -> Result<Option<String>, String> {
                 profile.claude_models.sonnet.as_str(), profile.claude_models.haiku.as_str(),
                 profile.claude_models.subagent.as_str(),
             ]);
-            if scope.as_ref().is_some_and(|scope| wanted.filter(|id| !id.is_empty()).any(|id| !scope.allows_model(id))) {
+            if scope.as_ref().is_some_and(|scope| {
+                wanted.filter(|id| !id.is_empty()).any(|id| !model_allowed_in_scope(scope, id))
+            }) {
                 return Err("所选网关 Key 不允许使用方案中的全部模型".into());
             }
             Ok(Some(key))
@@ -301,6 +303,25 @@ pub fn credential(profile: &Profile) -> Result<Option<String>, String> {
         }
         "env" => Ok(None),
         _ => Err("认证方式无效".into()),
+    }
+}
+
+fn model_allowed_in_scope(scope: &KeyScope, model: &str) -> bool {
+    if let Some((target_provider, inner_model)) =
+        crate::server::core::providers::catalog::split_provider_prefixed_model(model)
+    {
+        let equivalents = crate::server::core::key_scope::provider_model_equivalents(
+            model,
+            &target_provider,
+            &inner_model,
+        );
+        let refs: Vec<&str> = equivalents.iter().map(String::as_str).collect();
+        crate::server::core::key_scope::allows_model_equivalents(
+            Some(scope),
+            &refs,
+        )
+    } else {
+        crate::server::core::key_scope::allows_requested_model(Some(scope), model)
     }
 }
 
@@ -548,5 +569,77 @@ mod tests {
         direct.model = "deepseek-v4".into();
         direct.models[0].id = "deepseek-v4".into();
         assert!(profile(desktop, &direct).is_err());
+    }
+
+    #[test]
+    fn scoped_gateway_key_accepts_hermes_collapsed_provider_model_equivalent() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::scoped_gateway_key_accepts_hermes_collapsed_provider_model_equivalent"
+            ),
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::server::db::Db::open(&dir.path().join("agent2api.db")).unwrap();
+                crate::server::config::init(Some(db));
+                assert!(crate::server::config::set_routing(
+                    crate::server::config::RoutingPatch {
+                        provider_prefixed_models: Some(true),
+                        ..Default::default()
+                    }
+                ));
+                let provider = crate::server::core::custom_providers::create(&serde_json::json!({
+                    "name": "Team Model",
+                    "protocol": crate::server::core::custom_providers::PROTOCOL_CHAT_COMPLETIONS,
+                    "baseUrl": "https://team.example/v1"
+                })).unwrap();
+                let provider_id = provider["id"].as_str().unwrap().to_string();
+                crate::server::core::custom_providers::set_models(
+                    &provider_id,
+                    serde_json::json!([{"id":"hermes-key-deepseek","enabled":true}]),
+                    serde_json::json!([]),
+                ).unwrap();
+
+                let ctx = GatewayContext {
+                    base_url: "http://127.0.0.1:3065".into(),
+                    default_model: format!("hermes-key-deepseek/{provider_id}"),
+                    allow_remote_host: false,
+                    keys: vec![GatewayKeyRecord {
+                        id: "k-hermes".into(),
+                        name: "Hermes".into(),
+                        key: "sk-hermes".into(),
+                        allowed_models: vec![format!("hermes-key-deepseek/{provider_id}")],
+                        allowed_providers: Vec::new(),
+                        allowed_accounts: Vec::new(),
+                        allowed_routing_groups: Vec::new(),
+                        list_modes: KeyListModes::default(),
+                    }],
+                };
+
+                with_gateway_context(&ctx, || {
+                    let mut p = Profile::new(
+                        "h-1",
+                        "Agent2API",
+                        "openai_chat",
+                        "http://127.0.0.1:3065/hermes/v1",
+                    );
+                    p.kind = "gateway".into();
+                    p.auth_mode = "gateway".into();
+                    p.gateway_key_id = "k-hermes".into();
+                    p.model = "Team-Model/hermes-key-deepseek".into();
+                    p.models = vec![Model {
+                        id: "Team-Model/hermes-key-deepseek".into(),
+                        ..Default::default()
+                    }];
+                    let credential_result = credential(&p);
+                    assert!(credential_result.is_ok(), "Hermes 等效模型未通过 Key 权限校验: {credential_result:?}");
+
+                    let mut denied = p.clone();
+                    denied.model = "WorkBuddy-国内版/claude-opus-4-6".into();
+                    denied.models[0].id = "WorkBuddy-国内版/claude-opus-4-6".into();
+                    assert!(credential(&denied).is_err());
+                });
+            },
+        );
     }
 }

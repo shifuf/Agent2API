@@ -199,6 +199,15 @@ fn group_kind(kind: ResolveKind) -> config::routing_groups::RoutingGroupKind {
     match kind { ResolveKind::Chat=>K::Chat,ResolveKind::Image=>K::Image,ResolveKind::Embedding=>K::Embedding,ResolveKind::Rerank=>K::Rerank,ResolveKind::Decision=>K::Decision }
 }
 
+fn request_model_allowed(scope: Option<&KeyScope>, kind: ResolveKind, model: &str) -> bool {
+    match kind {
+        ResolveKind::Chat => key_scope::allows_model_or_group(scope, model),
+        ResolveKind::Image | ResolveKind::Embedding | ResolveKind::Rerank | ResolveKind::Decision => {
+            key_scope::allows_model(scope, model)
+        }
+    }
+}
+
 fn resolve_model_for(
     state: &ServerState,
     payload: &mut Value,
@@ -293,7 +302,7 @@ fn resolve_model_for(
             return Err(GatewayError::with_status(404, message).with_code("model_not_found"));
         }
     }
-    if !requested_model.is_empty() && !key_scope::allows_model(scope, &requested_model) {
+    if !requested_model.is_empty() && !request_model_allowed(scope, kind, &requested_model) {
         let message = if scope.is_some_and(KeyScope::restricts_routing_groups) {
             format!("模型 '{requested_model}' 不可用：不在这把网关 Key 的允许访问范围内")
         } else {

@@ -93,6 +93,9 @@ pub struct CollectorPackManifest {
     pub icons: Option<String>,
     #[serde(default)]
     pub homepage: Option<String>,
+    /// 签名清单可选声明赞助链接，落入注册表前经过允许平台验证。
+    #[serde(default)]
+    pub funding: Option<Value>,
     /// 该采集包要求的最低主程序语义化版本（可选；兼容 `min_app_version`）。
     #[serde(default, alias = "min_app_version")]
     pub min_app_version: Option<String>,
@@ -151,6 +154,9 @@ pub struct InstalledCollectorPack {
     pub entry: String,
     pub icons: Option<String>,
     pub homepage: Option<String>,
+    /// 注册表新字段可由旧文件平滑缺省为空。
+    #[serde(default)]
+    pub funding: Vec<super::super::plugin_host::third_party::funding::FundingLink>,
     pub path_hint: String,
     pub path_note: String,
     pub default_enabled: bool,
@@ -1074,6 +1080,12 @@ impl PreparedCollectorZip {
             entry: self.entry.clone(),
             icons: self.manifest.icons.clone(),
             homepage: self.manifest.homepage.clone(),
+            // Funding links are metadata from pack.json, which is outside the current
+            // collector signature payload. Keep the URL allowlist as the trust boundary
+            // and do not claim this field is authenticated by the package signature.
+            funding: super::super::plugin_host::third_party::funding::parse_funding_value(
+                self.manifest.funding.as_ref(),
+            ),
             path_hint: self.manifest.collector.path_hint.trim().to_string(),
             path_note: self.manifest.collector.path_note.trim().to_string(),
             default_enabled: self.manifest.collector.default_enabled,
@@ -1274,5 +1286,32 @@ mod tests {
         }))
         .expect("snake_case");
         assert_eq!(snake.min_app_version.as_deref(), Some("3.9.0"));
+
+        let legacy: CollectorPackManifest = serde_json::from_value(json!({
+            "id": "demo-col",
+            "name": "Demo",
+            "version": "1.0.0",
+            "category": "local_collector",
+            "protocol": 1,
+            "collector": { "id": "demo", "name": "Demo" },
+            "entry": { "wasm32-unknown-unknown": "demo.wasm" }
+        }))
+        .expect("legacy manifest");
+        assert!(legacy.funding.is_none());
+    }
+
+    #[test]
+    fn installed_collector_pack_defaults_funding_for_old_registry_data() {
+        let old = json!({
+            "id": "demo-col", "collectorId": "demo", "name": "Demo",
+            "description": "", "version": "1.0.0", "entry": "demo.wasm",
+            "icons": null, "homepage": null, "pathHint": "", "pathNote": "",
+            "defaultEnabled": true, "enabled": true, "signed": true, "verified": false,
+            "source": "official", "sourceInfo": { "kind": "official" },
+            "sha256": "", "installedAt": 0, "requires": [],
+            "allowedRoots": [], "memoryMib": 128
+        });
+        let pack: InstalledCollectorPack = serde_json::from_value(old).expect("legacy installed pack");
+        assert!(pack.funding.is_empty());
     }
 }

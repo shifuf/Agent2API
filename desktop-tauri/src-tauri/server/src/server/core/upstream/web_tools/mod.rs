@@ -45,6 +45,21 @@ impl Profile {
             && (1024..=1_000_000).contains(&profile.max_prompt_chars))
         .then_some(profile)
     }
+
+    pub fn max_prompt_chars(&self) -> usize {
+        self.max_prompt_chars
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestChars {
+    pub tool_chars: usize,
+    pub prompt_chars: Option<usize>,
+}
+
+/// Estimate the normalized tool definitions and prompt sent by web-tool emulation.
+pub fn estimate_request_chars(body: &Value) -> Option<RequestChars> {
+    request::estimate_chars(body)
 }
 
 /// The current handshake owns the contract. Cached model rows cannot grant it.
@@ -157,6 +172,14 @@ pub(super) fn invalid(message: impl Into<String>) -> GatewayError {
     let mut error = GatewayError::bad_request(message).with_code("web_tools_invalid_request");
     error.retry_forbidden = true; // A local request defect must not rotate accounts or channels.
     error
+}
+
+pub(super) fn budget_exceeded(message: impl Into<String>) -> GatewayError {
+    GatewayError::bad_request(message).with_code("web_tools_budget_exceeded")
+}
+
+pub(super) fn unsupported(message: impl Into<String>) -> GatewayError {
+    GatewayError::bad_request(message).with_code("web_tools_unsupported")
 }
 
 pub(super) fn failed(message: impl Into<String>) -> GatewayError {

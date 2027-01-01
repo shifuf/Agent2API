@@ -1279,6 +1279,7 @@ pub fn gateway_router(state: ServerState) -> Router {
 
     let open = Router::new()
         .route("/v1/models", get(api::chat::list_models))
+        .route("/hermes/v1/models", get(api::hermes::list_models))
         .route("/claude-desktop/v1/models", get(api::chat::list_claude_desktop_models))
         .route("/v1beta/models", get(api::gemini::list_models))
         .route("/v1/images/files/{id}", get(api::images::download))
@@ -1318,6 +1319,7 @@ pub fn gateway_router(state: ServerState) -> Router {
     let inference = Router::new()
         .route("/v1/chat/completions", post(api::chat::chat_completions))
         .route("/openai/v1/chat/completions", post(api::chat::chat_completions))
+        .route("/hermes/v1/chat/completions", post(api::chat::chat_completions))
         .route("/api/chat", post(api::ollama::chat))
         // GET 是 Responses 的 WebSocket 传输（Codex 会先试 wss），POST 仍是
         // 普通 HTTP 流式入口；两者共用同一套协议与转发链路。
@@ -1325,8 +1327,10 @@ pub fn gateway_router(state: ServerState) -> Router {
             "/v1/responses",
             get(api::responses_ws::responses_ws).post(api::protocol::responses_endpoint),
         )
+        .route("/hermes/v1/responses", post(api::protocol::responses_endpoint))
         .route("/v1/messages", post(api::protocol::messages_endpoint))
         .route("/claude-desktop/v1/messages", post(api::protocol::claude_desktop_messages_endpoint))
+        .route("/hermes/v1/messages", post(api::protocol::messages_endpoint))
         // GET /v1beta/models/{*spec} 与 POST /v1beta/models/{*spec} 共享同一通配路径，
         // 必须登记在同一个 Router 的同一条 route 上避免 matchit 合并冲突；
         // GET 在 require_api_key 中免拦截，由 get_model 自行做可选 KeyScope 鉴权。
@@ -1345,6 +1349,11 @@ pub fn gateway_router(state: ServerState) -> Router {
         )
         .route(
             "/claude-desktop/v1/messages/count_tokens",
+            post(api::chat::count_tokens)
+                .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
+        )
+        .route(
+            "/hermes/v1/messages/count_tokens",
             post(api::chat::count_tokens)
                 .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
         )
@@ -1482,6 +1491,7 @@ async fn cors(request: Request, next: Next) -> Response {
         && !path.starts_with("/v1/")
         && !path.starts_with("/v1beta/")
         && !path.starts_with("/claude-desktop/v1/")
+        && !path.starts_with("/hermes/v1/")
     {
         // The panel callback lands on /shifufadmin with a one-time OAuth ticket.
         let query = if path.starts_with("/api/panel/oauth/") || path == "/shifufadmin" {
@@ -1581,6 +1591,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     if path.starts_with("/v1/")
         || path.starts_with("/claude-desktop/v1/")
+        || path.starts_with("/hermes/v1/")
         || path == "/api/chat"
         || path == "/openai/v1/chat/completions"
     {
@@ -1591,6 +1602,7 @@ async fn require_api_key(mut request: Request, next: Next) -> Response {
             path == "/v1/responses" && *request.method() == Method::GET;
         let access = if path == "/v1/messages/count_tokens"
             || path == "/claude-desktop/v1/messages/count_tokens"
+            || path == "/hermes/v1/messages/count_tokens"
             || is_responses_ws_handshake
         {
             api::model_access::authenticate(request.headers(), "")
@@ -2045,6 +2057,12 @@ mod body_limit_tests {
     };
 
     const KEY: &str = "sk-body-limit-test";
+    const HERMES_INFERENCE_PATHS: [&str; 4] = [
+        "/hermes/v1/chat/completions",
+        "/hermes/v1/responses",
+        "/hermes/v1/messages",
+        "/hermes/v1/messages/count_tokens",
+    ];
 
     fn test_state() -> (ServerState, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("创建临时目录失败");
@@ -2184,9 +2202,11 @@ mod body_limit_tests {
             || {
                 crate::test_support::runtime().block_on(async {
                     let (router, _directory) = gateway();
-                    let body = count_tokens_body(api::chat::MAX_COUNT_TOKENS_BYTES + 1);
-                    let response = post(&router, "/v1/messages/count_tokens", body).await;
-                    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                    for path in ["/v1/messages/count_tokens", "/hermes/v1/messages/count_tokens"] {
+                        let body = count_tokens_body(api::chat::MAX_COUNT_TOKENS_BYTES + 1);
+                        let response = post(&router, path, body).await;
+                        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+                    }
                 });
             },
         );
@@ -2336,6 +2356,7 @@ mod body_limit_tests {
     /// （它为什么不占，见 `body_limits_vision_endpoint_is_not_admitted_twice`）。
     fn admitted_paths() -> Vec<&'static str> {
         let mut paths = vec!["/v1/chat/completions", "/v1/messages/count_tokens"];
+        paths.extend(HERMES_INFERENCE_PATHS);
         paths.extend(
             tool_routes()
                 .iter()
@@ -2383,6 +2404,52 @@ mod body_limit_tests {
                         "/mcp/vision 读请求体期间不该再占并发票：内部的模型调用已经占过"
                     );
                     assert_eq!(after, before, "没有占过就不该有残留");
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn hermes_routes_require_key_for_inference_and_support_public_discovery() {
+        crate::test_support::isolated(
+            concat!(module_path!(), "::hermes_routes_require_key_for_inference_and_support_public_discovery"),
+            || {
+                crate::test_support::runtime().block_on(async {
+                    let (router, _directory) = gateway();
+                    for key in [None, Some(KEY), Some("invalid-hermes-key")] {
+                        let mut request = Request::builder().uri("/hermes/v1/models");
+                        if let Some(key) = key {
+                            request = request.header("x-api-key", key);
+                        }
+                        let response = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                        if key == Some("invalid-hermes-key") {
+                            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                        } else {
+                            assert_eq!(response.status(), StatusCode::OK);
+                            let payload = json_body(response).await;
+                            assert_eq!(payload["object"], json!("list"));
+                            assert!(payload["data"].is_array());
+                        }
+                    }
+
+                    for path in HERMES_INFERENCE_PATHS {
+                        for key in [None, Some("invalid-hermes-key")] {
+                            let mut request = Request::builder().method(Method::POST).uri(path);
+                            if let Some(key) = key {
+                                request = request.header("x-api-key", key);
+                            }
+                            let response = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+                            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+                        }
+                    }
+
+                    let response = post(
+                        &router,
+                        "/hermes/v1/messages/count_tokens",
+                        r#"{"model":"fixture","messages":[{"role":"user","content":"Hi"}]}"#,
+                    ).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(json_body(response).await["estimated"], json!(true));
                 });
             },
         );

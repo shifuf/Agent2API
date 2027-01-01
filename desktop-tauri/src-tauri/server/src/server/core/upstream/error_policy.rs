@@ -24,6 +24,7 @@ pub(crate) struct ErrorDecision {
     pub interval_ms: u64,
     pub floor_ms: u64,
     pub model: String,
+    pub web_tools_incompatible: bool,
 }
 
 impl ErrorDecision {
@@ -75,8 +76,10 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let classified = evidence::match_classification(&declared.classifications, status, &codes);
     let mut kind = evidence::kind(provider, class, status, &code, &codes, &declared.classifications);
     let account_request_invalid = codes.iter().any(|candidate| candidate == "account_request_invalid");
+    let web_tools_incompatible = local && matches!(code.as_str(), "web_tools_budget_exceeded" | "web_tools_unsupported");
     if (kind == ErrorKind::Unknown || (matches!(status, 400 | 403 | 409) && kind == ErrorKind::BadRequest))
         && !(local && (account_request_invalid
+            || web_tools_incompatible
             || matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request")))
     {
         if let Some(inferred) = settings.infer_exception_kind(&declared.rules, status, &code_refs, provider, model) {
@@ -126,12 +129,16 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     let account_model = matches!(code.as_str(), "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account");
     let hard_stop = explicit_stop
         || evidence::hard_stop(status, &code, &codes)
-        || (rule_source != RuleSource::Override && !account_request_invalid && classified.is_some_and(|c| c.hard_stop))
+        || (rule_source != RuleSource::Override && !account_request_invalid && !web_tools_incompatible && classified.is_some_and(|c| c.hard_stop))
         || local && matches!(code.as_str(), "bad_params" | "plugin_request_too_large" | "web_tools_invalid_request")
         || local && status == 501 && !account_model && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
     let mut action = if hard_stop { ErrorAction::ReturnError } else { rule.action };
-    if account_model {
+    if web_tools_incompatible && rule_source != RuleSource::Override {
+        action = ErrorAction::SwitchProvider;
+        rule.cooldown = CooldownMode::None;
+        scope = CooldownScope::Model;
+    } else if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
     } else if account_request_invalid {
@@ -167,7 +174,7 @@ pub(crate) fn decide_with_declared(snapshot: &config::ErrorPolicySnapshot, decla
     ErrorDecision { rule, rule_source, kind, action, scope, reset_at, hard_stop, account_request_invalid, exception, model: model.to_string(),
         interval_ms, floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
             settings.cooldown_floor_seconds.saturating_mul(1000)
-        } else { 0 } }
+        } else { 0 }, web_tools_incompatible }
 }
 
 #[cfg(test)]
@@ -233,11 +240,13 @@ pub(crate) fn attach(error: &mut GatewayError, decision: &ErrorDecision) {
 }
 
 pub(crate) fn note(telemetry: &super::usage::RequestTelemetry, decision: &ErrorDecision, reason: Option<&str>) {
-    let action = match decision.action {
+    let action = if decision.web_tools_incompatible && decision.switches() {
+        "网页工具模拟能力或预算不兼容，顺延其他提供商（不冷却当前模型）"
+    } else { match decision.action {
         ErrorAction::SwitchAccount => "直接换账号", ErrorAction::RetryThenSwitch => "先重发，再换账号",
         ErrorAction::RefreshThenSwitch => "续期一次，失败再换号", ErrorAction::SwitchProvider => "跳过提供商",
         ErrorAction::ReturnError => "直接返回错误",
-    };
+    }};
     let time_source = if decision.deprioritizes() {
         "sink"
     } else if !decision.cooldown() {
@@ -284,6 +293,20 @@ pub(super) fn exclude_provider(service: &super::UpstreamService, providers: &[&s
     tried: &mut Vec<String>, pinned: Option<&str>, routing: &super::route_context::RequestRouting) {
     for account in super::rotate::scoped_accounts(service, providers, model, pinned, Some(routing), None) {
         if crate::server::core::routing::provider_of(&account) == provider {
+            let id = crate::server::core::routing_groups::attempt_key(&account);
+            if !tried.contains(&id) { tried.push(id); }
+        }
+    }
+}
+
+pub(super) fn exclude_web_tools_target(service: &super::UpstreamService, providers: &[&str],
+    keys: &super::rotate::CooldownKeys<'_>, target: &super::RouteTarget, tried: &mut Vec<String>,
+    pinned: Option<&str>, routing: &super::route_context::RequestRouting) {
+    let failed_model = target.account.as_ref().map(|account| keys.for_account(account))
+        .unwrap_or_else(|| keys.for_provider(&target.provider));
+    for account in super::rotate::scoped_accounts(service, providers, keys.request_model(), pinned, Some(routing), None) {
+        if crate::server::core::routing::provider_of(&account) == target.provider
+            && keys.for_account(&account).eq_ignore_ascii_case(&failed_model) {
             let id = crate::server::core::routing_groups::attempt_key(&account);
             if !tried.contains(&id) { tried.push(id); }
         }

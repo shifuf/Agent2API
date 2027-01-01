@@ -229,6 +229,12 @@ For third-party distribution: keep `pack.json` (`"category": "local_collector"`,
 
 ## 5. Protocol Changelog
 
+### `3.8.0`: Optional Allowlisted Creator Funding Links
+
+- **What changed**: Collector packs may declare up to 3 allowlisted `funding` links in `pack.json`. Links are normalized against the HTTPS platform and path allowlist. `pack.json` is outside the current collector signature payload, so funding does not claim package-signature authentication. Valid links appear only in the hosted server management panel's collector details dialog.
+- **Effective from**: Agent2API server `3.8.0`, built-in plugin-builder Skill `1.0.18`.
+- **Compatibility and migration**: Existing collectors need no changes. Older hosts ignore `funding`.
+
 ### Upstream 3.7.7 minimum host version and catalog preflight
 
 Upstream introduced these checks in 3.7.7. This custom server adopts them in builds containing the compatibility sync. Collector `pack.json` accepts optional `minAppVersion` with alias `min_app_version`, such as `"3.7.7"`. Installation, loading and catalogs check the minimum version, protocol, ABI and requested capabilities. Catalogs expose upgrade requirements and missing capabilities. Collector permission validation continues to reject network and write capabilities. Existing `protocol: 1` / `abi: 1` packages with the four read-only capabilities remain readable. Mirror the actual minimum version in package and catalog metadata when adopting a new host feature and distribute original signed archives.
